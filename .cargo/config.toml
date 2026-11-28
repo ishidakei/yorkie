@@ -16,11 +16,19 @@ xtask = "run --quiet -p xtask --"
 # with it the one-thread search measured +1.5 % faster, with identical search
 # output. LLVM's option names are not a stable interface: if a later LLVM drops
 # this one, the build fails rather than losing the alignment unnoticed.
+#
+# link-arg=-Wl,-z,separate-code: the executable code starts on a page boundary
+# of its own. Without it the code follows the read-only data in the same page,
+# so a few bytes more or less of constants move every function's offset within
+# its 4 KiB page, and a 128-byte move of identical code measured 0.5-0.6 %
+# slower one-thread search. With it the code's page offsets do not depend on the
+# size of the data; binary size and page faults measured the same.
 [build]
 rustflags = [
     "-C", "target-cpu=native",
     "-C", "jump-tables=no",
     "-C", "llvm-args=-align-all-functions=5",
+    "-C", "link-arg=-Wl,-z,separate-code",
 ]
 
 # Keeps a release that is yanked or found bad right after publication out of Cargo.lock.
