@@ -2,28 +2,34 @@
 //! engine's default build configuration.
 //!
 //! The reference is heavily `#define`-parameterised; this mirrors its default
-//! build: a plain 64-bit position key, and clusters of three 10-byte entries
-//! whose stored key fragment is the position key's low 16 bits. Those choices
-//! are load-bearing for search-node parity — the cluster size and the
+//! build: a plain 64-bit position key, and 32-byte clusters of three 8-byte
+//! entries whose three stored key fragments — each the position key's low 21
+//! bits — are packed into one 64-bit word at the head of the cluster, the
+//! layout the reference takes from Stockfish. Those choices are load-bearing
+//! for search-node parity — the cluster size and the
 //! `clusterCount = mb·2²⁰ / sizeof(Cluster)` arithmetic decide which positions
 //! collide, and the in-cluster replacement policy decides which entry survives,
 //! both of which feed into how many nodes qsearch visits.
 //!
+//! A probe compares the probing key's fragment against all three packed ones
+//! at once, with the borrow trick that finds a zero field in a word, and takes
+//! the lowest match: the same entry a scan in slot order would find first.
+//!
 //! # The `tt-entry16` feature
 //!
 //! The `tt-entry16` cargo feature, off by default, is the one sanctioned
-//! departure from that layout: it widens the entry to 16 bytes by storing the
-//! whole 64-bit key in place of the 16-bit fragment.
+//! departure from that layout: it stores the whole 64-bit key of each entry in
+//! place of the 21-bit fragment, which leaves room for two entries a cluster.
 //!
 //! | | default | `tt-entry16` |
 //! |---|---|---|
-//! | `TteKey` (the stored key) | `u16` — the hash's low 16 bits | `u64` — the whole hash |
-//! | `size_of::<TTEntry>()` | 10 | 16 |
+//! | `TteKey` (the stored key) | the hash's low 21 bits, three to a `u64` | `u64` — the whole hash, one `u64` per entry |
+//! | `size_of::<TTEntry>()` (the payload) | 8 | 8 |
 //! | `CLUSTER_SIZE` | 3 | 2 |
-//! | `size_of::<Cluster>()` | 32 (`3 × 10 + 2` padding) | 32 (`2 × 16`, no padding) |
+//! | `size_of::<Cluster>()` | 32 (`8` keys `+ 3 × 8`) | 32 (`2 × 8` keys `+ 2 × 8`) |
 //!
-//! Position identity is then full 64-bit equality rather than a 16-bit compare,
-//! so a hit is exact instead of carrying a ~1/65536 per-entry false-hit rate.
+//! Position identity is then full 64-bit equality rather than a 21-bit compare,
+//! so a hit is exact instead of carrying a ~1/2²¹ per-entry false-hit rate.
 //! The payload fields are byte-for-byte the same, the cluster stays 32 bytes,
 //! and the same byte budget therefore holds two thirds as many entries.
 //!
@@ -107,21 +113,35 @@
 //! # Threading
 //!
 //! The read/write path takes `&self`, so every worker hits the one table at
-//! once. Each entry field is an atomic accessed with [`Ordering::Relaxed`] —
-//! the Rust-sound equivalent of the reference's racy, lock-free `TTEntry`. On
-//! x86-64 that lowers to a plain `MOV`.
+//! once. The key word and each entry field is an atomic accessed with
+//! [`Ordering::Relaxed`] — the Rust-sound equivalent of the reference's racy,
+//! lock-free cluster. On x86-64 that lowers to a plain `MOV`.
 //!
 //! **An entry can tear.** Relaxed atomics make each *field* access indivisible,
-//! but an entry is six fields with no cross-field atomicity, so a concurrent
-//! write can land between this thread's field reads and `TTEntry::read` return
-//! an old key fragment beside a new value. The reference tolerates exactly this:
-//! a mismatched fragment reads back as a miss or a wrong-position hit, and the
-//! caller validates every TT move against the actual position anyway.
+//! but an entry is its key and five payload fields with no cross-field
+//! atomicity, so a concurrent write can land between this thread's reads and
+//! leave an old key fragment beside a new value. The reference tolerates
+//! exactly this: a mismatched fragment reads back as a miss or a wrong-position
+//! hit, and the caller validates every TT move against the actual position
+//! anyway. In the default layout the three fragments share one word, which a
+//! store rewrites whole from the copy it read: two stores racing into one
+//! cluster can undo each other's fragment, which again reads back as a miss.
 //!
 //! [`TranspositionTable::clear`] writes through the same shared reference, one
 //! relaxed store per field, so it is sound whatever else is running. It is
 //! still meant for the gap between games, when nothing else is: emptying
 //! entries a search is reading costs it nodes, not correctness.
+//!
+//! # Aging a decisive bound in place
+//!
+//! A store the replacement rule declines can still change the entry it was
+//! aimed at. When that entry holds the same position at depth 5 or more with a
+//! bound that is not exact and a decisive value — a mate or a proven loss — its
+//! depth is lowered by one, so a mate bound that keeps being reached without
+//! being confirmed loses its claim on the slot. This is the reference's
+//! secondary aging. The skip of an unchanged store (see the store's own
+//! documentation) acts only on a store the rule accepts, so it never stands in
+//! the way of this one.
 //!
 //! # The value marks (`verbose3`)
 //!
@@ -166,9 +186,7 @@
 
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU16;
-#[cfg(feature = "tt-entry16")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicI16, AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI16, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 /// The single memory ordering used for every entry field access.
 const REL: Ordering = Ordering::Relaxed;
@@ -202,6 +220,25 @@ pub const VALUE_NONE: Value = if crate::config::FLATTEN_WINNING_MATE {
 /// `tt_replace_depth_margin` setting. The reference's rule is 4.
 pub const REPLACE_DEPTH_MARGIN: Depth = crate::config::TT_REPLACE_DEPTH_MARGIN as Depth;
 
+/// `VALUE_INFINITE`, one below [`VALUE_NONE`] in either build. A stored value
+/// at or beyond it is no score.
+const VALUE_INFINITE: Value = VALUE_NONE - 1;
+
+/// `VALUE_TB_WIN_IN_MAX_PLY`: the smallest magnitude of a decisive value, a
+/// mate within the reference's `MAX_PLY` of 246. The search holds its own copy
+/// of this threshold to this one at compile time.
+pub const VALUE_DECISIVE: Value = 32000 - 246;
+
+/// Whether a stored value is decisive (`is_decisive`) and a score at all. A
+/// flat mate, in a build that scores one, lies between the two bounds.
+#[inline]
+fn is_decisive_score(v: Value) -> bool {
+    v.abs() < VALUE_INFINITE && v.abs() >= VALUE_DECISIVE
+}
+
+/// The shallowest stored depth secondary aging lowers: 5, the reference's.
+const AGING_MIN_DEPTH: Depth = 5;
+
 // The `genBound8` bit layout: `generation (5) | bound (2) << 5 | pv (1) << 7`.
 const GENERATION_BITS: u8 = 5;
 const GENERATION_MASK: u8 = (1 << GENERATION_BITS) - 1;
@@ -214,33 +251,43 @@ const PV_MASK: u8 = 1 << PV_SHIFT;
 // `cfg`-selected type or constant, so the rest of the module reads `TteKey` and
 // `CLUSTER_SIZE` and carries no `cfg` of its own.
 
-/// What position identity is checked on: the hash's low 16 bits, so a match is
-/// a 16-bit compare with a ~1/65536 per-entry false-hit rate.
+/// What position identity is checked on: the hash's low [`KEY_BITS`] bits, so
+/// a match is a 21-bit compare with a ~1/2²¹ per-entry false-hit rate.
 #[cfg(not(feature = "tt-entry16"))]
-type TteKey = u16;
-/// The atomic wrapper for [`TteKey`]; same size and alignment as the plain type.
+type TteKey = u32;
+/// Bits of the hash an entry keeps (`KeyBits`).
 #[cfg(not(feature = "tt-entry16"))]
-type AtomicTteKey = AtomicU16;
-/// Narrow `key` to what an entry stores — the low 16 bits.
+const KEY_BITS: u32 = 21;
+/// [`KEY_BITS`] as a mask (`KeyMask`).
+#[cfg(not(feature = "tt-entry16"))]
+const KEY_MASK: u64 = (1 << KEY_BITS) - 1;
+/// The lowest bit of each packed fragment (`KeyLsb`).
+#[cfg(not(feature = "tt-entry16"))]
+const KEY_LSB: u64 = 1 | 1 << KEY_BITS | 1 << (2 * KEY_BITS);
+/// The highest bit of each packed fragment (`KeyMsb`).
+#[cfg(not(feature = "tt-entry16"))]
+const KEY_MSB: u64 = KEY_LSB << (KEY_BITS - 1);
+/// Narrow `key` to what an entry stores — the low [`KEY_BITS`] bits.
 #[cfg(not(feature = "tt-entry16"))]
 #[inline]
 fn tte_key(key: u64) -> TteKey {
-    key as TteKey
+    (key & KEY_MASK) as TteKey
 }
-/// Number of entries per cluster (`TT_CLUSTER_SIZE == 3`).
+/// Number of entries per cluster (`ClusterSize == 3`).
 #[cfg(not(feature = "tt-entry16"))]
 const CLUSTER_SIZE: usize = 3;
-/// Trailing bytes that pad a [`Cluster`] out to 32 (`3 × 10 + 2`).
+/// The stored keys of one cluster: three fragments in one word, `entry[i]`'s
+/// at bit `KEY_BITS · i`. The word's top bit is never set.
 #[cfg(not(feature = "tt-entry16"))]
-const CLUSTER_PADDING: usize = 2;
+type ClusterKeys = AtomicU64;
 
 /// What position identity is checked on: under `tt-entry16` the whole 64-bit
 /// hash, so a match is exact.
 #[cfg(feature = "tt-entry16")]
 type TteKey = u64;
-/// The atomic wrapper for [`TteKey`]; same size and alignment as the plain type.
+/// The stored keys of one cluster: a whole word per entry.
 #[cfg(feature = "tt-entry16")]
-type AtomicTteKey = AtomicU64;
+type ClusterKeys = [AtomicU64; CLUSTER_SIZE];
 /// Narrow `key` to what an entry stores. That is the whole key, except at
 /// `verbose3`, where the stored key's top [`MARK_BITS`] bits are the value
 /// marks and the identity is the bits below them.
@@ -256,12 +303,10 @@ fn tte_key(key: u64) -> TteKey {
         key
     }
 }
-/// Entries per cluster: a 16-byte entry fits twice in the 32-byte cluster.
+/// Entries per cluster: an entry and its whole key take 16 bytes, which fit
+/// twice in the 32-byte cluster.
 #[cfg(feature = "tt-entry16")]
 const CLUSTER_SIZE: usize = 2;
-/// None needed — `2 × 16` is exactly 32.
-#[cfg(feature = "tt-entry16")]
-const CLUSTER_PADDING: usize = 0;
 
 /// Whether a stored key identifies the same position as `k`.
 ///
@@ -437,17 +482,15 @@ fn relative_age(gen_bound8: u8, curr_generation: u8) -> u8 {
     curr_generation.wrapping_sub(gen_bound8) & GENERATION_MASK
 }
 
-/// A single transposition-table entry — 10 bytes by default, 16 under
-/// `tt-entry16` — laid out field-for-field like the reference's `TTEntry`.
-/// `#[repr(C)]` pins the layout so a [`Cluster`] is exactly 32 bytes and the
-/// `clusterCount` arithmetic matches the reference. Every field is an atomic
-/// of the same size and alignment as its plain counterpart, so the entry can be
-/// shared across threads without changing its bytes.
+/// A single transposition-table entry's payload — 8 bytes in both layouts —
+/// laid out field-for-field like the reference's `TTEntry`. Its stored key is
+/// not in it but in the cluster's key word. `#[repr(C)]` pins the layout so a
+/// [`Cluster`] is exactly 32 bytes and the `clusterCount` arithmetic matches
+/// the reference. Every field is an atomic of the same size and alignment as
+/// its plain counterpart, so the entry can be shared across threads without
+/// changing its bytes.
 #[repr(C)]
 struct TTEntry {
-    /// The stored position key: the hash's low 16 bits (`TTE_KEY_TYPE`) by
-    /// default, the whole 64-bit hash under `tt-entry16`.
-    key: AtomicTteKey,
     /// `depth − DEPTH_NONE`; `0` means unoccupied.
     depth8: AtomicU8,
     /// Packed `generation | bound << 5 | pv << 7`.
@@ -469,7 +512,6 @@ impl TTEntry {
     #[cfg(any(miri, test))]
     const fn empty() -> TTEntry {
         TTEntry {
-            key: AtomicTteKey::new(0),
             depth8: AtomicU8::new(0),
             gen_bound8: AtomicU8::new(0),
             move16: AtomicU16::new(0),
@@ -491,7 +533,7 @@ impl TTEntry {
             depth: DEPTH_NONE + self.depth8.load(REL) as Depth,
             bound: Bound::from_u8((gen_bound8 & BOUND_MASK) >> BOUND_SHIFT),
             is_pv: (gen_bound8 & PV_MASK) != 0,
-            // The marks are not an entry field; [`Cluster::read`] fills them in
+            // The marks are not an entry field; [`ClusterRef::read`] fills them in
             // from wherever the layout keeps them.
             #[cfg(feature = "verbose3")]
             marks: ValueMarks::NONE,
@@ -519,7 +561,6 @@ impl TTEntry {
     /// caller can hold it exclusively.
     #[inline]
     fn reset(&self) {
-        self.key.store(0, REL);
         self.depth8.store(0, REL);
         self.gen_bound8.store(0, REL);
         self.move16.store(0, REL);
@@ -528,16 +569,14 @@ impl TTEntry {
     }
 }
 
-/// A cluster of [`CLUSTER_SIZE`] entries, padded to a round 32 bytes. Entries
-/// in one cluster share a hash slot; a collision spills into the following
-/// entries and is resolved by the replacement policy in `probe`.
+/// A cluster of [`CLUSTER_SIZE`] entries and their stored keys, a round 32
+/// bytes with nothing spare. Entries in one cluster share a hash slot; a
+/// collision spills into the following entries and is resolved by the
+/// replacement policy in `probe`. An all-zero `Cluster` is a valid empty one.
 #[repr(C)]
 struct Cluster {
+    keys: ClusterKeys,
     entry: [TTEntry; CLUSTER_SIZE],
-    /// Trailing bytes with nothing in them, in every build. An all-zero
-    /// `Cluster` is a valid empty one, so they stay zero for the life of the
-    /// table.
-    _padding: [u8; CLUSTER_PADDING],
 }
 
 impl Cluster {
@@ -547,8 +586,95 @@ impl Cluster {
     #[cfg(any(miri, test))]
     const fn empty() -> Cluster {
         Cluster {
+            #[cfg(not(feature = "tt-entry16"))]
+            keys: AtomicU64::new(0),
+            #[cfg(feature = "tt-entry16")]
+            keys: [const { AtomicU64::new(0) }; CLUSTER_SIZE],
             entry: [const { TTEntry::empty() }; CLUSTER_SIZE],
-            _padding: [0; CLUSTER_PADDING],
+        }
+    }
+
+    /// `slot`'s stored key.
+    #[inline]
+    fn key(&self, slot: usize) -> TteKey {
+        #[cfg(not(feature = "tt-entry16"))]
+        {
+            ((self.keys.load(REL) >> (KEY_BITS as usize * slot)) & KEY_MASK) as TteKey
+        }
+        #[cfg(feature = "tt-entry16")]
+        {
+            self.keys[slot].load(REL)
+        }
+    }
+
+    /// Store `k` as `slot`'s key, leaving the other slots' keys as they were
+    /// read here.
+    #[inline]
+    fn set_key(&self, slot: usize, k: TteKey) {
+        #[cfg(not(feature = "tt-entry16"))]
+        {
+            let shift = KEY_BITS as usize * slot;
+            let keys = self.keys.load(REL);
+            let diff = ((keys >> shift) ^ u64::from(k)) & KEY_MASK;
+            self.keys.store(keys ^ (diff << shift), REL);
+        }
+        #[cfg(feature = "tt-entry16")]
+        {
+            self.keys[slot].store(k, REL);
+        }
+    }
+
+    /// Empty every stored key.
+    #[inline]
+    fn reset_keys(&self) {
+        #[cfg(not(feature = "tt-entry16"))]
+        self.keys.store(0, REL);
+        #[cfg(feature = "tt-entry16")]
+        for key in &self.keys {
+            key.store(0, REL);
+        }
+    }
+
+    /// The slots whose stored key matches `k`, as a bit set (bit `i` for
+    /// `entry[i]`), all read from one load of the keys.
+    ///
+    /// In the default layout the lowest match is found for all three
+    /// fragments at once (the probe's SWAR step): `x − KEY_LSB` borrows
+    /// through a fragment of `x` only where that fragment is zero, and a
+    /// borrow from below can set a fragment's top bit only above the lowest
+    /// zero fragment, so the lowest bit of the result is exact. The slots
+    /// above it, which a probe reaches only when the lowest match is rejected,
+    /// are compared one by one.
+    #[inline]
+    fn matches(&self, k: TteKey) -> u32 {
+        #[cfg(not(feature = "tt-entry16"))]
+        {
+            let keys = self.keys.load(REL);
+            let xors = keys ^ KEY_LSB.wrapping_mul(u64::from(k));
+            let zero = xors.wrapping_sub(KEY_LSB) & !xors & KEY_MSB;
+            if zero == 0 {
+                return 0;
+            }
+            // The flagged bits are 20, 41 and 62, one per slot.
+            const _: () = assert!(KEY_BITS == 21);
+            let first = (zero.trailing_zeros() >> 4) as usize - 1;
+            let mut set = 1 << first;
+            for slot in first + 1..CLUSTER_SIZE {
+                if (keys >> (KEY_BITS as usize * slot)) & KEY_MASK == u64::from(k) {
+                    set |= 1 << slot;
+                }
+            }
+            set
+        }
+        #[cfg(feature = "tt-entry16")]
+        {
+            let mut set = 0;
+            for (slot, key) in self.keys.iter().enumerate() {
+                if key_matches(key.load(REL), k) {
+                    set |= 1 << slot;
+                }
+            }
+            set
         }
     }
 }
@@ -618,6 +744,7 @@ impl<'a> ClusterRef<'a> {
     /// Zero every entry, and with it every mark.
     #[inline]
     fn reset(self) {
+        self.cluster.reset_keys();
         for entry in &self.cluster.entry {
             entry.reset();
         }
@@ -651,6 +778,11 @@ impl<'a> ClusterRef<'a> {
     /// field then differed. A store that only rewrites the move leaves it
     /// alone. The table is shared, so the count lives with the caller rather
     /// than in here.
+    ///
+    /// A store the replacement condition declines ages the entry instead,
+    /// where the entry qualifies: see the module docs' "Aging a decisive bound
+    /// in place". That write is a lower depth, so it always changes the entry,
+    /// and it leaves the move, the marks and `updates` alone.
     ///
     /// The margin of the third condition is [`REPLACE_DEPTH_MARGIN`].
     #[inline]
@@ -718,7 +850,7 @@ impl<'a> ClusterRef<'a> {
         let k = k | (marks.bits() as TteKey) << MARK_SHIFT;
 
         let entry = &self.cluster.entry[slot];
-        let old_key = entry.key.load(REL);
+        let old_key = self.cluster.key(slot);
         let old_depth8 = entry.depth8.load(REL);
         let old_gen_bound8 = entry.gen_bound8.load(REL);
         let old_move16 = entry.move16.load(REL);
@@ -754,7 +886,9 @@ impl<'a> ClusterRef<'a> {
             #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
             let payload_unchanged = payload_unchanged && old_marks == marks;
             if !payload_unchanged {
-                entry.key.store(k, REL);
+                if old_key != k {
+                    self.cluster.set_key(slot, k);
+                }
                 entry.depth8.store(depth8, REL);
                 entry.gen_bound8.store(gen_bound8, REL);
                 entry.value16.store(v as i16, REL);
@@ -766,7 +900,21 @@ impl<'a> ClusterRef<'a> {
             {
                 *updates += 1;
             }
+        } else if old_depth8 as Depth + DEPTH_NONE >= AGING_MIN_DEPTH
+            && Bound::from_u8((old_gen_bound8 & BOUND_MASK) >> BOUND_SHIFT) != Bound::Exact
+            && is_decisive_score(old_value16 as Value)
+        {
+            entry.depth8.store(old_depth8 - 1, REL);
         }
+    }
+
+    /// Lower `slot`'s stored depth by `penalty`, to no lower than empty
+    /// (`TTWriter::penalize`).
+    #[inline]
+    fn penalize(self, slot: usize, penalty: Depth) {
+        let entry = &self.cluster.entry[slot];
+        let depth8 = (entry.depth8.load(REL) as Depth - penalty).max(0);
+        entry.depth8.store(depth8 as u8, REL);
     }
 }
 
@@ -776,8 +924,7 @@ impl Cluster {
     #[cfg(feature = "verbose1")]
     #[inline]
     fn holds_eval(&self, slot: usize, k: TteKey) -> bool {
-        let entry = &self.entry[slot];
-        key_matches(entry.key.load(REL), k) && entry.eval16.load(REL) as Value != VALUE_NONE
+        key_matches(self.key(slot), k) && self.entry[slot].eval16.load(REL) as Value != VALUE_NONE
     }
 
     /// The depth `slot` holds the position `k` names at, or `None` when it
@@ -786,7 +933,7 @@ impl Cluster {
     fn depth_of(&self, slot: usize, k: TteKey) -> Option<Depth> {
         let entry = &self.entry[slot];
         let depth8 = entry.depth8.load(REL);
-        (depth8 != 0 && key_matches(entry.key.load(REL), k)).then_some(depth8 as Depth + DEPTH_NONE)
+        (depth8 != 0 && key_matches(self.key(slot), k)).then_some(depth8 as Depth + DEPTH_NONE)
     }
 
     /// [`Self::depth_of`], with whether the entry was written in the
@@ -802,7 +949,7 @@ impl Cluster {
         let entry = &self.entry[slot];
         let depth8 = entry.depth8.load(REL);
         let current = relative_age(entry.gen_bound8.load(REL), curr_generation) == 0;
-        (depth8 != 0 && key_matches(entry.key.load(REL), k))
+        (depth8 != 0 && key_matches(self.key(slot), k))
             .then_some((depth8 as Depth + DEPTH_NONE, current))
     }
 }
@@ -818,39 +965,38 @@ impl ClusterRef<'_> {
         }
         #[cfg(feature = "tt-entry16")]
         {
-            ValueMarks::from_bits((self.cluster.entry[slot].key.load(REL) >> MARK_SHIFT) as u8)
+            ValueMarks::from_bits((self.cluster.key(slot) >> MARK_SHIFT) as u8)
         }
     }
 }
 
-// The `clusterCount` arithmetic assumes a 32-byte cluster, and `tt-entry16`'s
-// contract is precisely that its six extra bytes all go to the key and leave
-// the payload offsets unmoved. Both are statements about layout, so they are
-// checked at compile time, in every build.
+// The `clusterCount` arithmetic assumes a 32-byte cluster with no padding, and
+// `tt-entry16`'s contract is precisely that it differs only in how much key
+// each entry keeps, with the payload unmoved. Both are statements about
+// layout, so they are checked at compile time, in every build.
 const _: () = assert!(size_of::<Cluster>() == 32);
-const _: () = assert!(size_of::<TTEntry>() * CLUSTER_SIZE + CLUSTER_PADDING == 32);
-
-/// Size of the stored key, and hence the offset of every payload field after
-/// it: 2 by default, 8 under `tt-entry16`.
-const KEY_SIZE: usize = size_of::<TteKey>();
-
-const _: () = assert!(size_of::<TTEntry>() == if cfg!(feature = "tt-entry16") { 16 } else { 10 });
-const _: () = assert!(KEY_SIZE == if cfg!(feature = "tt-entry16") { 8 } else { 2 });
+const _: () = assert!(size_of::<ClusterKeys>() + size_of::<TTEntry>() * CLUSTER_SIZE == 32);
+const _: () =
+    assert!(size_of::<ClusterKeys>() == 8 * if cfg!(feature = "tt-entry16") { 2 } else { 1 });
 const _: () = assert!(CLUSTER_SIZE == if cfg!(feature = "tt-entry16") { 2 } else { 3 });
+const _: () = assert!(offset_of!(Cluster, keys) == 0);
+const _: () = assert!(offset_of!(Cluster, entry) == size_of::<ClusterKeys>());
 
-// The payload fields pack against the key with no interior padding in either
-// layout: under `tt-entry16` the `u64` key already leaves `move16` 2-aligned,
-// so `#[repr(C)]` inserts nothing.
+// Three fragments fit in the key word below its top bit, which the probe's
+// borrow trick needs free.
+#[cfg(not(feature = "tt-entry16"))]
+const _: () = assert!(KEY_BITS as usize * CLUSTER_SIZE < u64::BITS as usize);
+
 // The move a probe hands back costs no more than the two bytes the entry
 // stores: the niche of `NonZeroU16` carries the "no move" case.
 const _: () = assert!(size_of::<Option<NonZeroU16>>() == 2);
 
-const _: () = assert!(offset_of!(TTEntry, key) == 0);
-const _: () = assert!(offset_of!(TTEntry, depth8) == KEY_SIZE);
-const _: () = assert!(offset_of!(TTEntry, gen_bound8) == KEY_SIZE + 1);
-const _: () = assert!(offset_of!(TTEntry, move16) == KEY_SIZE + 2);
-const _: () = assert!(offset_of!(TTEntry, value16) == KEY_SIZE + 4);
-const _: () = assert!(offset_of!(TTEntry, eval16) == KEY_SIZE + 6);
+const _: () = assert!(size_of::<TTEntry>() == 8);
+const _: () = assert!(offset_of!(TTEntry, depth8) == 0);
+const _: () = assert!(offset_of!(TTEntry, gen_bound8) == 1);
+const _: () = assert!(offset_of!(TTEntry, move16) == 2);
+const _: () = assert!(offset_of!(TTEntry, value16) == 4);
+const _: () = assert!(offset_of!(TTEntry, eval16) == 6);
 
 // Every entry's marks fit in its cluster's mark word.
 #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
@@ -1173,7 +1319,7 @@ impl TranspositionTable {
     ///
     /// Returns `(found, data, writer)`, where `writer` targets the matching
     /// entry on a hit and the least-valuable entry to replace on a miss. By
-    /// default `found` may be a 16-bit key collision; under `tt-entry16` the
+    /// default `found` may be a 21-bit key collision; under `tt-entry16` the
     /// 64-bit match makes it exact.
     ///
     /// `fits` says whether a stored move rebuilds as a move in the probing
@@ -1218,15 +1364,15 @@ impl TranspositionTable {
         let view = self.cluster(ci);
         let cluster = view.cluster;
 
-        for (i, entry) in cluster.entry.iter().enumerate() {
-            if !key_matches(entry.key.load(REL), k) {
-                continue;
-            }
+        let mut matches = cluster.matches(k);
+        while matches != 0 {
+            let i = matches.trailing_zeros() as usize;
+            matches &= matches - 1;
             let data = view.read(i);
             if data.move16.is_some_and(|m| !fits(m)) {
                 continue;
             }
-            let found = entry.is_occupied();
+            let found = cluster.entry[i].is_occupied();
             return (
                 found,
                 data,
@@ -1296,6 +1442,13 @@ impl TranspositionTable {
             #[cfg(feature = "verbose1")]
             updates,
         );
+    }
+
+    /// Lower the stored depth of the entry [`Self::locate`] captured by
+    /// `penalty`, to no lower than empty (`TTWriter::penalize`).
+    #[inline]
+    pub fn penalize_at(&self, slot: TtSlot, penalty: Depth) {
+        self.cluster(slot.cluster).penalize(slot.entry, penalty);
     }
 
     /// Whether the entry [`Self::locate`] captured holds the position `key`
@@ -1384,6 +1537,13 @@ impl<'a> TTWriter<'a> {
             updates,
         );
     }
+
+    /// Lower the targeted entry's stored depth by `penalty`, to no lower than
+    /// empty (`TTWriter::penalize`).
+    #[inline]
+    pub fn penalize(self, penalty: Depth) {
+        self.cluster.penalize(self.slot, penalty);
+    }
 }
 
 #[cfg(test)]
@@ -1439,15 +1599,16 @@ mod static_table_tests {
             .take(4096)
             .chain(tt.clusters.iter().skip(CLUSTER_COUNT - 4096));
         for cluster in edges {
-            for e in &cluster.entry {
+            for (slot, e) in cluster.entry.iter().enumerate() {
                 assert!(!e.is_occupied());
-                assert_eq!(e.key.load(REL), 0);
+                assert_eq!(cluster.key(slot), 0);
                 assert_eq!(e.gen_bound8.load(REL), 0);
                 assert_eq!(e.move16.load(REL), 0);
                 assert_eq!(e.value16.load(REL), 0);
                 assert_eq!(e.eval16.load(REL), 0);
             }
-            assert_eq!(cluster._padding, [0u8; CLUSTER_PADDING]);
+            #[cfg(not(feature = "tt-entry16"))]
+            assert_eq!(cluster.keys.load(REL), 0, "the key word's spare bit too");
         }
     }
 
@@ -1614,15 +1775,15 @@ mod save_tests {
 
     /// The store with no comparison against the entry's contents: the move is
     /// written whenever the store carries one or the entry holds another
-    /// position, and every payload field whenever the replacement condition
-    /// holds.
+    /// position, every payload field whenever the replacement condition holds,
+    /// and the reference's secondary aging whenever it does not.
     fn save_unconditionally<const MARGIN: Depth>(cluster: &OwnedCluster, s: Store) {
         #[cfg(all(feature = "verbose3", feature = "tt-entry16"))]
         let k = s.k | (s.marks.bits() as TteKey) << MARK_SHIFT;
         #[cfg(not(all(feature = "verbose3", feature = "tt-entry16")))]
         let k = s.k;
         let entry = &cluster.entry[0];
-        let old_key = entry.key.load(REL);
+        let old_key = cluster.key(0);
         let old_depth8 = entry.depth8.load(REL);
         let old_gen_bound8 = entry.gen_bound8.load(REL);
         if s.m != 0 || !key_matches(old_key, k) {
@@ -1633,7 +1794,7 @@ mod save_tests {
             || s.d - DEPTH_NONE + 2 * s.pv as Depth > old_depth8 as Depth - MARGIN
             || relative_age(old_gen_bound8, s.generation) != 0
         {
-            entry.key.store(k, REL);
+            cluster.set_key(0, k);
             entry.depth8.store((s.d - DEPTH_NONE) as u8, REL);
             entry.gen_bound8.store(
                 s.generation | (s.b as u8) << BOUND_SHIFT | (s.pv as u8) << PV_SHIFT,
@@ -1643,20 +1804,33 @@ mod save_tests {
             entry.eval16.store(s.ev as i16, REL);
             #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
             cluster.marks.set(0, s.marks);
+        } else {
+            let old_value = entry.value16.load(REL) as Value;
+            if old_depth8 as Depth + DEPTH_NONE >= 5
+                && Bound::from_u8((old_gen_bound8 & BOUND_MASK) >> BOUND_SHIFT) != Bound::Exact
+                && old_value.abs() < VALUE_NONE - 1
+                && (old_value >= 31754 || old_value <= -31754)
+            {
+                entry
+                    .depth8
+                    .store((old_depth8 as i32 - 1).max(0) as u8, REL);
+            }
         }
     }
 
-    /// Every stored bit of a cluster: each entry's six fields, then the marks
-    /// word where the layout has one (0 where it does not).
+    /// Every stored bit of a cluster: each entry's key and five payload
+    /// fields, then the marks word where the layout has one (0 where it does
+    /// not).
     type Contents = (Vec<(TteKey, u8, u8, u16, i16, i16)>, u16);
 
     fn contents(cluster: &OwnedCluster) -> Contents {
         let entries = cluster
             .entry
             .iter()
-            .map(|e| {
+            .enumerate()
+            .map(|(slot, e)| {
                 (
-                    e.key.load(REL),
+                    cluster.key(slot),
                     e.depth8.load(REL),
                     e.gen_bound8.load(REL),
                     e.move16.load(REL),
@@ -1750,7 +1924,7 @@ mod save_tests {
                     ..shallow
                 },
             );
-            assert!(key_matches(cluster.entry[0].key.load(REL), other()));
+            assert!(key_matches(cluster.key(0), other()));
             assert_eq!(cluster.read(0).depth, 1);
         }
         all::<0>();
@@ -1867,7 +2041,7 @@ mod save_tests {
                     ..base()
                 },
             );
-            assert!(key_matches(cluster.entry[0].key.load(REL), other()));
+            assert!(key_matches(cluster.key(0), other()));
             let data = cluster.read(0);
             assert_eq!(
                 data.move16,
@@ -1876,6 +2050,135 @@ mod save_tests {
             );
             assert_eq!(data.depth, 1, "moves {first_move}, {second_move}");
         }
+    }
+
+    /// An entry of value `v`, bound `b` and depth `d`, then a non-exact store
+    /// of the same position at depth 1, which margin 0 declines over any entry
+    /// of depth 1 or more: what that store leaves of the entry's depth.
+    fn aged_depth(v: Value, b: Bound, d: Depth) -> Depth {
+        let (cluster, _) = check_at::<0>(
+            Store { v, b, d, ..base() },
+            Store {
+                v,
+                b: Bound::Lower,
+                d: 1,
+                ..base()
+            },
+        );
+        assert_eq!(cluster.read(0).value, v, "the store was declined");
+        cluster.read(0).depth
+    }
+
+    #[test]
+    fn a_declined_store_ages_a_decisive_bound_by_one() {
+        for v in [VALUE_DECISIVE, 31999, -VALUE_DECISIVE, -31998] {
+            for b in [Bound::Lower, Bound::Upper, Bound::None] {
+                assert_eq!(aged_depth(v, b, 10), 9, "value {v}, bound {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_bound_or_a_value_that_is_not_decisive_is_not_aged() {
+        assert_eq!(aged_depth(31999, Bound::Exact, 10), 10);
+        for v in [0, VALUE_DECISIVE - 1, -(VALUE_DECISIVE - 1)] {
+            assert_eq!(aged_depth(v, Bound::Lower, 10), 10, "value {v}");
+        }
+        // The miss sentinel lies beyond infinity: it is no score.
+        assert_eq!(aged_depth(VALUE_NONE, Bound::Lower, 10), 10);
+    }
+
+    /// At the reference's margin 4, a store at depth 1 is declined over an
+    /// entry of depth 10 and ages it.
+    #[test]
+    fn the_reference_margin_ages_too() {
+        let (cluster, _) = check(
+            Store { v: 31999, ..base() },
+            Store {
+                v: 31999,
+                d: 1,
+                ..base()
+            },
+        );
+        assert_eq!(cluster.read(0).depth, 9);
+    }
+
+    #[test]
+    fn aging_starts_at_depth_five() {
+        assert_eq!(aged_depth(31999, Bound::Lower, 5), 4);
+        assert_eq!(aged_depth(31999, Bound::Lower, 4), 4);
+    }
+
+    /// Aging acts on the entry's own position only: a store of another
+    /// position replaces the entry instead.
+    #[test]
+    fn a_store_of_another_position_replaces_rather_than_ages() {
+        let (cluster, _) = check(
+            Store { v: 31999, ..base() },
+            Store {
+                k: other(),
+                d: 1,
+                ..base()
+            },
+        );
+        assert!(key_matches(cluster.key(0), other()));
+        assert_eq!(cluster.read(0).depth, 1);
+    }
+
+    #[test]
+    fn penalize_lowers_the_depth_and_stops_at_empty() {
+        let cluster = OwnedCluster::empty();
+        save::<4>(&cluster, base());
+        cluster.view().penalize(0, 3);
+        assert_eq!(cluster.read(0).depth, base().d - 3);
+        assert_eq!(cluster.read(0).value, base().v, "the payload stays");
+        cluster.view().penalize(0, 100);
+        assert!(!cluster.entry[0].is_occupied());
+        assert_eq!(cluster.key(0), this(), "the key stays");
+    }
+
+    /// Every slot's key is stored and read back on its own, and the match set
+    /// names exactly the slots holding a key, whichever of them hold it.
+    #[test]
+    fn each_slot_keeps_its_own_key_and_matches_exactly() {
+        #[cfg(not(feature = "tt-entry16"))]
+        let keys: [TteKey; 6] = [0, 1, KEY_MASK as TteKey, 0x10_0000, 0x0f_ffff, 0x0b_cdef];
+        #[cfg(feature = "tt-entry16")]
+        let keys: [TteKey; 6] = [
+            0,
+            1,
+            tte_key(u64::MAX),
+            1 << 40,
+            0x0f_ffff,
+            tte_key(1 << 60),
+        ];
+        let cluster = OwnedCluster::empty();
+        for pattern in 0..keys.len().pow(CLUSTER_SIZE as u32) {
+            let mut stored = [0; CLUSTER_SIZE];
+            let mut p = pattern;
+            for (slot, s) in stored.iter_mut().enumerate() {
+                *s = keys[p % keys.len()];
+                p /= keys.len();
+                cluster.set_key(slot, *s);
+            }
+            for (slot, &s) in stored.iter().enumerate() {
+                assert_eq!(cluster.key(slot), s, "pattern {pattern}, slot {slot}");
+            }
+            for &k in &keys {
+                let expected = stored
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &s)| s == k)
+                    .fold(0, |set, (slot, _)| set | 1 << slot);
+                assert_eq!(
+                    cluster.matches(k),
+                    expected,
+                    "pattern {pattern}, key {k:#x}"
+                );
+            }
+        }
+        #[cfg(not(feature = "tt-entry16"))]
+        assert_eq!(cluster.keys.load(REL) >> 63, 0, "the spare bit stays clear");
     }
 }
 

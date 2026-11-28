@@ -15,10 +15,10 @@
 //!
 //! ```text
 //! cluster_index_pre_side = mul_hi64(key, CLUSTER_COUNT) = key >> (64 - CLUSTER_BITS)
-//! in_cluster_key_frag    = key & 0xffff
+//! in_cluster_key_frag    = key & 0x1f_ffff
 //! ```
 //!
-//! The top `CLUSTER_BITS` bits select the cluster and the low 16 are the stored
+//! The top `CLUSTER_BITS` bits select the cluster and the low 21 are the stored
 //! key fragment — disjoint ranges, so [`key`] sets each independently. The side
 //! to move is OR-ed into cluster-index bit 0, so fixing `hi` **and** `side`
 //! keeps a family of keys in one cluster while the fragment varies.
@@ -48,6 +48,12 @@ use yorkie_storage::{Bound, CLUSTER_COUNT, DEPTH_NONE, TT_ALIGN, TTData, Transpo
 
 /// Entries per 32-byte cluster, restating the crate-private `CLUSTER_SIZE`.
 const CLUSTER_ENTRIES: usize = if cfg!(feature = "tt-entry16") { 2 } else { 3 };
+
+/// Bits of the key the default layout keeps in an entry.
+const TAG_BITS: u32 = 21;
+
+/// [`TAG_BITS`] as a mask.
+const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
 
 /// How many key bits select a cluster.
 const CLUSTER_BITS: u32 = CLUSTER_COUNT.trailing_zeros();
@@ -96,8 +102,8 @@ fn key_mid(hi: u64, mid: u64, frag: u16) -> u64 {
         "this addressing model needs a power-of-two cluster count, got {CLUSTER_COUNT}"
     );
     assert!(hi < (1 << CLUSTER_BITS));
-    assert!(mid < (1 << (CLUSTER_SHIFT - 16)));
-    (hi << CLUSTER_SHIFT) | (mid << 16) | frag as u64
+    assert!(mid < (1 << (CLUSTER_SHIFT - TAG_BITS)));
+    (hi << CLUSTER_SHIFT) | (mid << TAG_BITS) | frag as u64
 }
 
 /// The probe predicate of a caller for which every stored move rebuilds.
@@ -478,6 +484,85 @@ fn save_preserves_move_when_new_move_absent() {
     assert_eq!(data.depth, 12, "depth refreshed");
 }
 
+/// The replacement rule and the aging, run through one store sequence that
+/// reads the same in both layouts: the cluster is filled to however many
+/// entries it holds, the shallowest of them is the victim of a new position
+/// one search later, and a declined store ages the mate bound beside it by one
+/// ply in either layout.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn the_replacement_rule_and_the_aging_are_the_same_in_both_layouts() {
+    const MATE_BOUND: i32 = 31990;
+    let tt = fresh_tt();
+    let side = 1;
+    let hi = 777;
+    let family: Vec<u64> = (0..CLUSTER_ENTRIES as u16)
+        .map(|i| key(hi, 0x100 + i))
+        .collect();
+    // Slot 0 shallow, slot 1 a deep mate bound, any further slot deeper still.
+    for (i, &k) in family.iter().enumerate() {
+        let (depth, value) = match i {
+            0 => (6, 0),
+            1 => (20, MATE_BOUND),
+            _ => (30, 0),
+        };
+        store(&tt, k, side, value, false, Bound::Lower, depth, 0x10, 0);
+    }
+
+    // A shallow store of the mate bound's own position is declined, and ages
+    // it instead.
+    store(
+        &tt,
+        family[1],
+        side,
+        MATE_BOUND,
+        false,
+        Bound::Lower,
+        1,
+        0x10,
+        0,
+    );
+    let (found, data, _) = tt.probe(family[1], side, any);
+    assert!(found);
+    assert_eq!(data.value, MATE_BOUND, "the store was declined");
+    assert_eq!(data.depth, 19, "and aged the bound by one");
+
+    // The same store over a bound that is not decisive changes nothing.
+    store(&tt, family[0], side, 0, false, Bound::Lower, 1, 0x10, 0);
+    assert_eq!(tt.probe(family[0], side, any).1.depth, 6);
+
+    // One search later a new position takes the shallowest entry.
+    tt.new_search();
+    let newcomer = key(hi, 0x200);
+    store(&tt, newcomer, side, 5, false, Bound::Lower, 3, 0x20, 0);
+    assert!(tt.probe(newcomer, side, any).0);
+    assert!(!tt.probe(family[0], side, any).0, "the depth-6 entry went");
+    for &k in &family[1..] {
+        assert!(tt.probe(k, side, any).0, "the deeper entries stay");
+    }
+}
+
+/// `penalize` lowers the depth of the entry a probe found, by whatever it is
+/// given, and an entry penalised to nothing is empty.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn penalize_lowers_the_found_entrys_depth() {
+    let tt = fresh_tt();
+    let side = 0;
+    let k = key(55, 0x0abc);
+    store(&tt, k, side, 7, false, Bound::Lower, 12, 0x11, 7);
+
+    let (_, _, slot) = tt.locate(k, side, any);
+    tt.penalize_at(slot, 2);
+    let (found, data, w) = tt.probe(k, side, any);
+    assert!(found);
+    assert_eq!(data.depth, 10);
+    assert_eq!(data.value, 7, "the payload stays");
+
+    w.penalize(100);
+    assert!(!tt.probe(k, side, any).0, "nothing is left of the entry");
+}
+
 /// Probe `k` through `fits` and store a lower bound through the writer the
 /// probe returned, whether it hit or missed.
 #[cfg(not(feature = "tt-entry16"))]
@@ -527,7 +612,7 @@ fn a_match_whose_move_does_not_fit_is_a_miss() {
     assert_eq!(data.value, 77);
 }
 
-/// Two positions in one cluster under one 16-bit tag: what the default
+/// Two positions in one cluster under one 21-bit tag: what the default
 /// layout's probe makes of the collision. A `tt-entry16` build tells them
 /// apart by the whole key, so the collision does not arise there.
 #[cfg(not(feature = "tt-entry16"))]
@@ -854,17 +939,17 @@ fn tt_generation_zero() -> u8 {
 mod wide_key_identity {
     use super::*;
 
-    /// Keys sharing their low 16 bits but landing in **different** clusters:
+    /// Keys sharing their tag bits but landing in **different** clusters:
     /// neither can be reached by probing the other.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn equal_low_16_bits_in_different_clusters_do_not_alias() {
+    fn equal_tags_in_different_clusters_do_not_alias() {
         let tt = fresh_tt();
         let side = 0;
 
         let a = key(10, 0xBEEF);
         let b = key(20, 0xBEEF);
-        assert_eq!(a as u16, b as u16, "the pair shares its low 16 bits");
+        assert_eq!(a & TAG_MASK, b & TAG_MASK, "the pair shares its tag bits");
 
         store(&tt, a, side, 111, false, Bound::Exact, 9, 0x11, 111);
         assert!(!tt.probe(b, side, any).0, "b must not read a's entry");
@@ -882,24 +967,24 @@ mod wide_key_identity {
         );
     }
 
-    /// Keys sharing their low 16 bits **and** their cluster, differing only in
-    /// the middle bits neither the index nor a 16-bit fragment reads.
+    /// Keys sharing their tag bits **and** their cluster, differing only in
+    /// the middle bits neither the index nor a 21-bit fragment reads.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn same_cluster_and_low_16_bits_do_not_alias() {
+    fn same_cluster_and_tag_do_not_alias() {
         let tt = fresh_tt();
         let side = 0;
 
         let a = key_mid(300, 0, 0xABCD);
         let b = key_mid(300, 1, 0xABCD);
         assert_ne!(a, b);
-        assert_eq!(a as u16, b as u16, "the pair shares its low 16 bits");
+        assert_eq!(a & TAG_MASK, b & TAG_MASK, "the pair shares its tag bits");
         assert_eq!(a >> CLUSTER_SHIFT, b >> CLUSTER_SHIFT, "and its cluster");
 
         store(&tt, a, side, 111, false, Bound::Exact, 9, 0x11, 111);
         assert!(
             !tt.probe(b, side, any).0,
-            "a 64-bit key must not be matched by a sibling that differs above bit 16"
+            "a 64-bit key must not be matched by a sibling that differs above the tag bits"
         );
 
         store(&tt, b, side, 222, true, Bound::Lower, 12, 0x22, 222);
@@ -944,24 +1029,24 @@ mod wide_key_identity {
     }
 }
 
-/// Identity in the default layout, where a hit is a 16-bit match and a
+/// Identity in the default layout, where a hit is a 21-bit match and a
 /// same-cluster sibling *does* alias. This is the reference's behaviour, and
 /// the reason the search validates every TT move against the position.
 #[cfg(not(feature = "tt-entry16"))]
 mod narrow_key_identity {
     use super::*;
 
-    /// Keys sharing their low 16 bits but landing in different clusters still
+    /// Keys sharing their tag bits but landing in different clusters still
     /// do not alias: this half of identity is layout-independent.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn equal_low_16_bits_in_different_clusters_do_not_alias() {
+    fn equal_tags_in_different_clusters_do_not_alias() {
         let tt = fresh_tt();
         let side = 0;
 
         let a = key(10, 0xBEEF);
         let b = key(20, 0xBEEF);
-        assert_eq!(a as u16, b as u16, "the pair shares its low 16 bits");
+        assert_eq!(a & TAG_MASK, b & TAG_MASK, "the pair shares its tag bits");
 
         store(&tt, a, side, 111, false, Bound::Exact, 9, 0x11, 111);
         assert!(!tt.probe(b, side, any).0, "b must not read a's entry");
@@ -979,11 +1064,11 @@ mod narrow_key_identity {
         );
     }
 
-    /// Keys sharing their cluster and their low 16 bits **do** alias here —
-    /// the ~1/65536-per-entry false hit the reference lives with.
+    /// Keys sharing their cluster and their tag bits **do** alias here — the
+    /// ~1/2²¹-per-entry false hit the reference lives with.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn same_cluster_and_low_16_bits_alias() {
+    fn same_cluster_and_tag_alias() {
         let tt = fresh_tt();
         let side = 0;
 
@@ -994,7 +1079,7 @@ mod narrow_key_identity {
         store(&tt, a, side, 111, false, Bound::Exact, 9, 0x11, 111);
 
         let (found_b, data_b, _) = tt.probe(b, side, any);
-        assert!(found_b, "a 16-bit key cannot tell b from a");
+        assert!(found_b, "a 21-bit key cannot tell b from a");
         assert_eq!(data_b.value, 111, "b reads a's payload");
 
         // Writing through b lands in the same entry, so a now reads b's data.

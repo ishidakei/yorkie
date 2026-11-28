@@ -89,6 +89,9 @@ const VALUE_NONE: Value = none_for(FLATTEN);
 // The table's miss sentinel is the search's, and the search's orderings all
 // hold in both builds.
 const _: () = assert!(VALUE_NONE == yorkie_storage::VALUE_NONE);
+// The table ages a stored bound whose value it judges decisive by its own copy
+// of the threshold.
+const _: () = assert!(VALUE_TB_WIN_IN_MAX_PLY == yorkie_storage::tt::VALUE_DECISIVE);
 const _: () = assert!(VALUE_MATE < VALUE_MATE_FLAT && VALUE_MATE_FLAT <= VALUE_INFINITE);
 const _: () = assert!(!FLATTEN || VALUE_MATE_FLAT < VALUE_INFINITE);
 
