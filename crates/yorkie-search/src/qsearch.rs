@@ -389,6 +389,54 @@ fn root_move_order(a: &RootMove, b: &RootMove) -> std::cmp::Ordering {
     }
 }
 
+/// The depth of a late move's reduced search at `ply`: `new_depth` less the
+/// reduction `r` (in 1/1024 plies), at least one ply, plus one at a PV node. A
+/// negative reduction may take the move past `new_depth` by at most two plies,
+/// and only while `ply` is below twice the iteration's `root_depth`, so that
+/// these extensions cannot feed on each other deep in the tree.
+fn reduced_depth(new_depth: i32, r: i32, ply: i32, root_depth: i32, pv_node: bool) -> i32 {
+    let extension_cap = if ply < 2 * root_depth { 2 } else { 0 };
+    (new_depth + (-r / 1024).min(extension_cap)).max(1) + pv_node as i32
+}
+
+/// Whether a completed iteration whose best score is `now` has lost the mate
+/// the search already stood on, `kept`: `kept` is a mate score, for either
+/// side, and `now` is further from deciding the game. A flat mate counts as a
+/// mate, and is never further from deciding it than a mate at any distance.
+///
+/// The reference also counts a `now` that is only a bound. A completed
+/// iteration's best score here is always exact: the aspiration loop ends only
+/// on a value inside its window.
+fn forgets_mate(kept: Value, now: Value) -> bool {
+    kept != -VALUE_INFINITE && is_decisive(kept) && now.abs() < kept.abs()
+}
+
+/// Puts `kept` back at the head of `root_moves`, with its PV and its score: its
+/// root move moves to the front and the ones before it each step back one, as
+/// the reference's `move_to_front` does, and keeps its own statistics.
+fn restore_root_move(root_moves: &mut [RootMove], kept: &RootMove) {
+    let at = root_moves
+        .iter()
+        .position(|rm| rm.mv == kept.mv)
+        .expect("the kept move is a root move");
+    root_moves[..=at].rotate_right(1);
+    let head = &mut root_moves[0];
+    head.pv.clear();
+    head.pv.extend_from_slice(&kept.pv);
+    head.score = kept.score;
+    head.uci_score = kept.score;
+    #[cfg(feature = "verbose3")]
+    {
+        head.marks = kept.marks;
+        head.causes = kept.causes;
+    }
+    #[cfg(feature = "verbose2")]
+    {
+        head.score_lowerbound = false;
+        head.score_upperbound = false;
+    }
+}
+
 /// The reference's fail-high/low PV-output gate, as a pure predicate so it can
 /// be unit-tested. The `nodes > 10_000_000` conjunct and the `root_depth < 3`
 /// disjunct are easy to drop when reading the condition informally; both are
@@ -872,10 +920,16 @@ pub struct QSearch<N: NetworkParams> {
     /// nodes tie-break (`ss->ply + 2 >= rootDepth`). [`Self::run_root`] sets it
     /// per iteration; default `1`.
     root_depth: i32,
-    /// `lastIterationPV` — the previous iteration's PV, consulted to seed
-    /// `ss->followPV` from iteration 2 on. Cleared per `go`, then assigned at the
-    /// end of each iterative-deepening iteration.
+    /// `lastIterationIdxPV` — the PV the line being searched had at the start
+    /// of this iteration, which seeds `ss->followPV`. On iteration 1 that is
+    /// the line's move alone. Cleared per `go`, then assigned before each line's
+    /// aspiration search.
     last_iteration_pv: Vec<Move>,
+    /// Every root move's PV as it stood at the start of this iteration, for the
+    /// lines after the first of a multi-line search (see
+    /// [`Self::follow_previous_pv`]).
+    #[cfg(feature = "verbose2")]
+    previous_pvs: Vec<(Move, Vec<Move>)>,
 
     /// Time / node / stop controls. Empty by default (the
     /// fixed-depth parity path); the driver sets it via [`Self::set_control`]
@@ -1385,8 +1439,10 @@ impl<N: NetworkParams> QSearch<N> {
             root_delta: ROOT_DELTA_FULL,
             root_depth: 1,
             // Reserved to the longest PV a root move can hold, so the copy each
-            // completed iteration makes into it never grows the buffer.
+            // line's search makes into it never grows the buffer.
             last_iteration_pv: Vec::with_capacity(MAX_PLY as usize + 1),
+            #[cfg(feature = "verbose2")]
+            previous_pvs: Vec::new(),
             control: SearchControl::default(),
             entering_king: EnteringKingConfig::default(),
             #[cfg(feature = "verbose2")]
@@ -3212,6 +3268,14 @@ impl<N: NetworkParams> QSearch<N> {
             for rm in root_moves.iter_mut() {
                 rm.previous_score = rm.score;
             }
+            // Each line follows its own move's PV from the iteration before.
+            // Line 0 is searched first, so its move's PV is still that one when
+            // its search starts; a later line's move may have been searched by
+            // the lines before it, so every move's PV is kept as it stands now.
+            #[cfg(feature = "verbose2")]
+            if multi_pv > 1 {
+                self.snapshot_previous_pvs(root_moves);
+            }
 
             #[cfg(feature = "verbose2")]
             {
@@ -3230,6 +3294,7 @@ impl<N: NetworkParams> QSearch<N> {
             #[cfg(feature = "verbose2")]
             for pv_idx in 0..multi_pv {
                 self.pv_idx = pv_idx;
+                self.follow_previous_pv(root_moves, pv_idx);
                 iter_best_value = self.aspiration_search(
                     &mut work,
                     root_moves,
@@ -3260,8 +3325,11 @@ impl<N: NetworkParams> QSearch<N> {
                 }
             } // MultiPV loop
             #[cfg(not(feature = "verbose2"))]
-            let iter_best_value =
-                self.aspiration_search(&mut work, root_moves, root_depth, search_again_counter);
+            let iter_best_value = {
+                self.last_iteration_pv.clear();
+                self.last_iteration_pv.extend_from_slice(&root_moves[0].pv);
+                self.aspiration_search(&mut work, root_moves, root_depth, search_again_counter)
+            };
 
             #[cfg(feature = "verbose2")]
             {
@@ -3282,12 +3350,29 @@ impl<N: NetworkParams> QSearch<N> {
 
             // End of a completed iteration (the reference's `if
             // (!threads.stop)` block).
-            if self.last_iteration_pv.is_empty() || root_moves[0].pv[0] != self.last_iteration_pv[0]
+            //
+            // `completed_best` is the reference's `lastBestPV` and
+            // `lastBestScore`: the move, PV and score this search stands on.
+            if completed_best
+                .as_ref()
+                .is_none_or(|best| root_moves[0].pv[0] != best.pv[0])
             {
                 last_best_move_depth = root_depth;
             }
-            self.last_iteration_pv.clear();
-            self.last_iteration_pv.extend_from_slice(&root_moves[0].pv);
+            // A proved mate that a deeper iteration scores as anything less
+            // decisive is kept, with the PV that proves it: the deeper search
+            // lost it, it did not refute it.
+            let forgotten_mate = completed_best
+                .as_ref()
+                .is_some_and(|best| forgets_mate(best.score, root_moves[0].score));
+            if forgotten_mate {
+                let best = completed_best.as_ref().expect("a mate to keep");
+                restore_root_move(root_moves, best);
+                #[cfg(feature = "verbose2")]
+                {
+                    uci_pv_sent = false;
+                }
+            }
             match completed_best.as_mut() {
                 Some(slot) => slot.clone_from(&root_moves[0]),
                 None => completed_best = Some(root_moves[0].clone()),
@@ -3501,6 +3586,39 @@ impl<N: NetworkParams> QSearch<N> {
             #[cfg(feature = "verbose2")]
             pv_lines: completed_lines,
             time_reduction,
+        }
+    }
+
+    /// Records every root move's PV as it stands at the start of an iteration,
+    /// reusing the buffers of the iteration before.
+    #[cfg(feature = "verbose2")]
+    fn snapshot_previous_pvs(&mut self, root_moves: &[RootMove]) {
+        self.previous_pvs.truncate(root_moves.len());
+        if self.previous_pvs.len() < root_moves.len() {
+            self.previous_pvs
+                .resize_with(root_moves.len(), || (root_moves[0].mv, Vec::new()));
+        }
+        for ((mv, pv), rm) in self.previous_pvs.iter_mut().zip(root_moves) {
+            *mv = rm.mv;
+            pv.clear();
+            pv.extend_from_slice(&rm.pv);
+        }
+    }
+
+    /// Points `ss->followPV` at the PV that line `pv_idx`'s move had at the
+    /// start of this iteration.
+    #[cfg(feature = "verbose2")]
+    fn follow_previous_pv(&mut self, root_moves: &[RootMove], pv_idx: usize) {
+        let line = &mut self.last_iteration_pv;
+        line.clear();
+        if pv_idx == 0 {
+            line.extend_from_slice(&root_moves[0].pv);
+        } else if let Some((_, pv)) = self
+            .previous_pvs
+            .iter()
+            .find(|(mv, _)| *mv == root_moves[pv_idx].mv)
+        {
+            line.extend_from_slice(pv);
         }
     }
 
@@ -5176,6 +5294,9 @@ impl<N: NetworkParams> QSearch<N> {
             // Step 16. Make the move. The accumulator delta must be taken
             // from the pre-move position.
             let acc_delta = DirtyMove::from_move(pos, mv);
+            // Read *before* this move's node increment, so `rm.effort` counts
+            // the move's own node with its subtree.
+            let node_count = self.nodes;
             self.nodes += 1;
             #[cfg(feature = "dupstats")]
             self.node_hist.count(
@@ -5192,10 +5313,6 @@ impl<N: NetworkParams> QSearch<N> {
                 ContinuationCorrectionHistory::plane_index(moved_piece, mv.to_sq());
             self.push_accumulator(pos, mv, &acc_delta);
             new_depth += extension;
-
-            // Read *after* this move's node increment, so `rm.effort` sums
-            // only the subtree below the move.
-            let node_count = self.nodes;
 
             if self.stack[s].tt_pv {
                 r -= params::LMR_TTPV_BASE.get()
@@ -5264,7 +5381,7 @@ impl<N: NetworkParams> QSearch<N> {
             let node_marks = self.held();
             let mut value: Value = best_value;
             if depth >= 2 && move_count > 1 && !wide {
-                let d = ((new_depth - r / 1024).min(new_depth + 2)).max(1) + pv_node as i32;
+                let d = reduced_depth(new_depth, r, ply, self.root_depth, pv_node);
                 self.stack[s].reduction = new_depth - d;
                 self.pv_node = false;
                 self.set_read_tt(true);
@@ -6814,14 +6931,11 @@ mod tests {
         );
     }
 
-    /// A root move's `effort` leaves out the node its own move adds: the count
-    /// is read after the increment for that move, so over one depth-1 iteration
-    /// the efforts sum to the nodes searched less one per root move. Wrong by
-    /// one node per root move per search of it; the effort feeds time
-    /// management only.
+    /// A root move's `effort` counts the node its own move adds, so over one
+    /// depth-1 iteration the efforts sum to every node searched.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_root_moves_effort_misses_its_own_node_today() {
+    fn a_root_moves_effort_counts_its_own_node() {
         let p = pos(STARTPOS_SFEN);
         let _tt = fresh_tt();
         let net = zero_net();
@@ -6831,7 +6945,71 @@ mod tests {
         let root_moves = std::mem::take(&mut q.last_root_moves);
         assert!(root_moves.len() > 1);
         let efforts: u64 = root_moves.iter().map(|rm| rm.effort).sum();
-        assert_eq!(efforts + root_moves.len() as u64, out.nodes);
+        assert_eq!(efforts, out.nodes);
+    }
+
+    /// A reduction takes depth off, down to one ply; a negative one adds at most
+    /// two plies, and none from twice the root depth on.
+    #[test]
+    fn a_reduced_search_extends_by_two_at_most_and_not_deep_in_the_tree() {
+        assert_eq!(reduced_depth(8, 3 * 1024, 3, 10, false), 5);
+        assert_eq!(reduced_depth(8, 3 * 1024 + 1023, 3, 10, false), 5);
+        assert_eq!(reduced_depth(2, 9 * 1024, 3, 10, false), 1);
+        assert_eq!(reduced_depth(2, 9 * 1024, 3, 10, true), 2);
+        assert_eq!(reduced_depth(8, -1024, 3, 10, false), 9);
+        assert_eq!(reduced_depth(8, -5 * 1024, 3, 10, false), 10);
+        assert_eq!(reduced_depth(8, -5 * 1024, 19, 10, false), 10);
+        assert_eq!(reduced_depth(8, -5 * 1024, 20, 10, false), 8);
+        assert_eq!(reduced_depth(8, -1024, 20, 10, true), 9);
+        assert_eq!(reduced_depth(8, 1024, 20, 10, false), 7);
+    }
+
+    /// A mate the search stands on is lost only to a score further from
+    /// deciding the game, for either side; a flat win counts as a mate.
+    #[test]
+    fn a_mate_is_forgotten_only_for_a_less_decisive_score() {
+        assert!(!forgets_mate(-VALUE_INFINITE, 0));
+        assert!(!forgets_mate(500, 0));
+        assert!(!forgets_mate(VALUE_MAX_EVAL, 0));
+        assert!(forgets_mate(mate_in(5), 300));
+        assert!(forgets_mate(mate_in(5), mate_in(7)));
+        assert!(!forgets_mate(mate_in(5), mate_in(5)));
+        assert!(!forgets_mate(mate_in(5), mate_in(3)));
+        assert!(forgets_mate(mated_in(4), -300));
+        assert!(forgets_mate(mated_in(4), mated_in(6)));
+        assert!(!forgets_mate(mated_in(4), mated_in(2)));
+        assert!(forgets_mate(mated_in(4), 0));
+        assert!(forgets_mate(VALUE_MATE_FLAT, mate_in(3)));
+        assert!(!forgets_mate(VALUE_MATE_FLAT, VALUE_MATE_FLAT));
+        assert!(!forgets_mate(mate_in(3), VALUE_MATE_FLAT));
+    }
+
+    /// The kept move comes back to the front with its PV and score; the moves
+    /// it passes each step back one, and the rest stay where they were.
+    #[test]
+    fn a_kept_mate_is_restored_at_the_front() {
+        let p = pos(STARTPOS_SFEN);
+        let moves = legal_moves(&p);
+        let mut root_moves: Vec<RootMove> =
+            moves.iter().take(4).copied().map(RootMove::new).collect();
+        for (rm, score) in root_moves.iter_mut().zip([300, 200, 100, 50]) {
+            rm.score = score;
+            rm.uci_score = score;
+            rm.previous_score = score - 1;
+        }
+        let mut kept = RootMove::new(moves[2]);
+        kept.pv.extend([moves[0], moves[1]]);
+        kept.score = mate_in(5);
+        kept.uci_score = mate_in(5);
+
+        restore_root_move(&mut root_moves, &kept);
+        let order: Vec<Move> = root_moves.iter().map(|rm| rm.mv).collect();
+        assert_eq!(order, [moves[2], moves[0], moves[1], moves[3]]);
+        assert_eq!(root_moves[0].pv, kept.pv);
+        assert_eq!(root_moves[0].score, mate_in(5));
+        assert_eq!(root_moves[0].uci_score, mate_in(5));
+        assert_eq!(root_moves[0].previous_score, 99, "its own statistics stay");
+        assert_eq!(root_moves[1].score, 300);
     }
 
     /// White to move with one legal move, K9a-8a, after which black mates with
