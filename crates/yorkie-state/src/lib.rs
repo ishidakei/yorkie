@@ -31,7 +31,8 @@ pub use move_::{
     write_usi_move,
 };
 pub use packed_sfen::{
-    PACKED_SFEN_LEN, PackedSfen, PackedSfenError, position_from_packed_sfen, sfen_pack,
+    IncrementalPackedSfen, PACKED_SFEN_LEN, PackedSfen, PackedSfenError, position_from_packed_sfen,
+    sfen_pack,
 };
 pub use piece::{Piece, PieceKind};
 pub use position::{HistoryIndex, Position, RepetitionState, Undo};

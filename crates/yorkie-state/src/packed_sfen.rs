@@ -16,13 +16,32 @@
 //! the 256 bits budget for exactly two of them: a position missing a king needs
 //! one more board bit than fits, so it has no encoding here, and the decoder
 //! rejects the square value that would claim one.
+//!
+//! Every field is a whole prefix code of at most 8 bits (a run of hand or
+//! piece-box copies is up to 63), so [`sfen_pack`] appends codes from tables
+//! into 64-bit words rather than writing the stream a bit at a time.
+//! [`IncrementalPackedSfen`] keeps the same 32 bytes up to date move by move,
+//! forwards and backwards, without re-encoding.
 
 use core::fmt;
 
 use crate::color::Color;
+use crate::hand::Hand;
 use crate::piece::{Piece, PieceKind};
 use crate::position::Position;
 use crate::square::Square;
+
+mod bits;
+mod incremental;
+
+pub use incremental::IncrementalPackedSfen;
+
+#[cfg(test)]
+mod agreement;
+#[cfg(test)]
+mod bitwise;
+#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+mod measure;
 
 /// Length in bytes of a [`PackedSfen`].
 pub const PACKED_SFEN_LEN: usize = 32;
@@ -59,42 +78,7 @@ const HAND_ORDER: [PieceKind; 7] = [
 /// Starting piece-box counts. A king is never boxed.
 const PIECE_BOX_START: [i32; 7] = [18, 4, 4, 4, 4, 2, 2];
 
-/// LSB-first bit writer over the fixed 32-byte buffer.
-struct BitWriter {
-    data: PackedSfen,
-    cursor: usize,
-}
-
-impl BitWriter {
-    fn new() -> Self {
-        Self {
-            data: [0; PACKED_SFEN_LEN],
-            cursor: 0,
-        }
-    }
-
-    #[inline]
-    fn write_one_bit(&mut self, b: bool) {
-        let byte = self.cursor / 8;
-        // An over-populated illegal position would otherwise index past the
-        // end. Dropping the overflow bits keeps the encoder total; its output
-        // is only meaningful for legal inputs anyway.
-        if b && byte < PACKED_SFEN_LEN {
-            self.data[byte] |= 1 << (self.cursor & 7);
-        }
-        self.cursor += 1;
-    }
-
-    #[inline]
-    fn write_n_bit(&mut self, d: u32, n: u32) {
-        for i in 0..n {
-            self.write_one_bit((d & (1 << i)) != 0);
-        }
-    }
-}
-
-/// LSB-first bit reader over the fixed 32-byte buffer, the inverse of
-/// [`BitWriter`].
+/// LSB-first bit reader over the fixed 32-byte buffer.
 struct BitReader<'a> {
     data: &'a PackedSfen,
     cursor: usize,
@@ -132,7 +116,7 @@ impl<'a> BitReader<'a> {
 }
 
 /// The on-board and hand Huffman code of a raw piece kind (`huffman_table[]`).
-fn huffman_board(kind: PieceKind) -> (u32, u32) {
+const fn huffman_board(kind: PieceKind) -> (u32, u32) {
     match kind {
         PieceKind::Pawn => (0x01, 2),
         PieceKind::Lance => (0x03, 4),
@@ -143,13 +127,13 @@ fn huffman_board(kind: PieceKind) -> (u32, u32) {
         PieceKind::Rook => (0x3f, 6),
         // A king is encoded by its square, not the Huffman stream, and never
         // sits in a hand.
-        PieceKind::King => unreachable!("king is not Huffman-coded as a board/hand piece"),
+        PieceKind::King => panic!("king is not Huffman-coded as a board/hand piece"),
     }
 }
 
 /// The piece-box Huffman code of a raw piece kind
 /// (`huffman_table_piecebox[]`).
-fn huffman_piece_box(kind: PieceKind) -> (u32, u32) {
+const fn huffman_piece_box(kind: PieceKind) -> (u32, u32) {
     match kind {
         PieceKind::Pawn => (0x02, 2),
         PieceKind::Lance => (0x09, 4),
@@ -158,42 +142,300 @@ fn huffman_piece_box(kind: PieceKind) -> (u32, u32) {
         PieceKind::Gold => (0x1b, 5),
         PieceKind::Bishop => (0x2f, 6),
         PieceKind::Rook => (0x3f, 6),
-        PieceKind::King => unreachable!("king is never in the piece box"),
+        PieceKind::King => panic!("king is never in the piece box"),
     }
 }
 
-/// A board piece, Huffman-coded (`write_board_piece_to_stream`): code, then a
+/// One complete code of the stream: `len` bits, the first of them in bit 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Code {
+    bits: u8,
+    len: u8,
+}
+
+impl Code {
+    const NONE: Code = Code { bits: 0, len: 0 };
+
+    /// `self` followed by the single bit `bit`.
+    const fn push(self, bit: bool) -> Code {
+        Code {
+            bits: self.bits | (bit as u8) << self.len,
+            len: self.len + 1,
+        }
+    }
+
+    const fn from_huffman((code, bits): (u32, u32)) -> Code {
+        Code {
+            bits: code as u8,
+            len: bits as u8,
+        }
+    }
+}
+
+/// The table index of a piece: kind, then the promotion flag in bit 3 and the
+/// colour in bit 4.
+const fn piece_index(piece: Piece) -> usize {
+    piece.kind as usize | (piece.promoted as usize) << 3 | (piece.color as usize) << 4
+}
+
+const HAND_ORDER_KINDS: usize = HAND_ORDER.len();
+
+/// A board piece's code (`write_board_piece_to_stream`): the Huffman code, a
 /// promote bit except for gold, then a colour bit.
-fn write_board_piece(w: &mut BitWriter, piece: Piece) {
-    let (code, bits) = huffman_board(piece.kind);
-    w.write_n_bit(code, bits);
-    if piece.kind != PieceKind::Gold {
-        w.write_one_bit(piece.promoted);
+const fn board_code(kind: PieceKind, promoted: bool, color: Color) -> Code {
+    let mut c = Code::from_huffman(huffman_board(kind));
+    if !matches!(kind, PieceKind::Gold) {
+        c = c.push(promoted);
     }
-    w.write_one_bit(piece.color == Color::White);
+    c.push(matches!(color, Color::White))
 }
 
-/// A hand piece, Huffman-coded (`write_hand_piece_to_stream`): the board code
-/// with its low bit dropped, then a forced-unpromoted bit except for gold, then
-/// a colour bit.
-fn write_hand_piece(w: &mut BitWriter, kind: PieceKind, color: Color) {
+/// A hand piece's code (`write_hand_piece_to_stream`): the board code with its
+/// low bit dropped, a promote bit that is always zero except for gold, then a
+/// colour bit.
+const fn hand_code(kind: PieceKind, color: Color) -> Code {
     let (code, bits) = huffman_board(kind);
-    w.write_n_bit(code >> 1, bits - 1);
-    if kind != PieceKind::Gold {
-        w.write_one_bit(false);
+    let mut c = Code::from_huffman((code >> 1, bits - 1));
+    if !matches!(kind, PieceKind::Gold) {
+        c = c.push(false);
     }
-    w.write_one_bit(color == Color::White);
+    c.push(matches!(color, Color::White))
 }
 
-/// A piece-box piece, Huffman-coded (`write_piecebox_piece_to_stream`): the
-/// piece-box code, then a zero colour bit except for gold, which encodes its
-/// colour implicitly.
-fn write_piece_box_piece(w: &mut BitWriter, kind: PieceKind) {
-    let (code, bits) = huffman_piece_box(kind);
-    w.write_n_bit(code, bits);
-    if kind != PieceKind::Gold {
-        w.write_one_bit(false);
+/// A piece-box piece's code (`write_piecebox_piece_to_stream`): the piece-box
+/// code, then a zero colour bit except for gold, which encodes its colour
+/// implicitly.
+const fn piece_box_code(kind: PieceKind) -> Code {
+    let c = Code::from_huffman(huffman_piece_box(kind));
+    if matches!(kind, PieceKind::Gold) {
+        c
+    } else {
+        c.push(false)
     }
+}
+
+/// The board code of every [`piece_index`]; kings, promoted golds and the
+/// unused indices keep the zero-length entry.
+const BOARD_CODES: [Code; 32] = {
+    let mut t = [Code::NONE; 32];
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        let kind = HAND_ORDER[k];
+        let mut c = 0;
+        while c < 2 {
+            let color = if c == 0 { Color::Black } else { Color::White };
+            let plain = Piece::new(kind, color);
+            t[piece_index(plain)] = board_code(kind, false, color);
+            if let Some(promoted) = Piece::promoted(kind, color) {
+                t[piece_index(promoted)] = board_code(kind, true, color);
+            }
+            c += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Hand codes, `[colour][kind]`.
+const HAND_CODES: [[Code; HAND_ORDER_KINDS]; 2] = {
+    let mut t = [[Code::NONE; HAND_ORDER_KINDS]; 2];
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        t[0][k] = hand_code(HAND_ORDER[k], Color::Black);
+        t[1][k] = hand_code(HAND_ORDER[k], Color::White);
+        k += 1;
+    }
+    t
+};
+
+/// Piece-box codes, by kind.
+const PIECE_BOX_CODES: [Code; HAND_ORDER_KINDS] = {
+    let mut t = [Code::NONE; HAND_ORDER_KINDS];
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        t[k] = piece_box_code(HAND_ORDER[k]);
+        k += 1;
+    }
+    t
+};
+
+/// [`PIECE_BOX_START`] as one byte per kind, the layout of [`kind_counts`].
+const PIECE_BOX_START_BYTES: u64 = {
+    let mut v = 0;
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        v |= (PIECE_BOX_START[k] as u64) << (8 * k);
+        k += 1;
+    }
+    v
+};
+
+/// A hand's counts as one byte per kind, in [`PieceKind::index`] order.
+#[inline(always)]
+fn kind_counts(hand: &Hand) -> u64 {
+    let c = hand.counts();
+    u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], 0])
+}
+
+/// LSB-first writer of whole codes into four 64-bit words. A full word is
+/// stored once; every bit past 256 lands in a fifth word that is thrown away,
+/// so an over-populated position truncates exactly as the bit-by-bit writer
+/// does.
+struct CodeWriter {
+    out: [u64; 5],
+    acc: u64,
+    fill: u32,
+    word: usize,
+}
+
+impl CodeWriter {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            out: [0; 5],
+            acc: 0,
+            fill: 0,
+            word: 0,
+        }
+    }
+
+    /// Append the `len` low bits of `bits`; `len < 64` and nothing above it set.
+    #[inline(always)]
+    fn put(&mut self, bits: u64, len: u32) {
+        debug_assert!(len < 64 && bits >> len == 0);
+        self.acc |= bits << self.fill;
+        self.fill += len;
+        if self.fill >= 64 {
+            self.out[self.word.min(4)] = self.acc;
+            self.word += 1;
+            self.fill -= 64;
+            // The bits of `bits` that did not fit; nothing when `fill` is 0.
+            self.acc = bits >> (len - self.fill);
+        }
+    }
+
+    #[inline(always)]
+    fn put_code(&mut self, c: Code) {
+        self.put(u64::from(c.bits), u32::from(c.len));
+    }
+
+    /// `n` copies of `c`, as few appends as fit 63 bits.
+    #[inline(always)]
+    fn put_repeated(&mut self, c: Code, n: u8) {
+        let len = u32::from(c.len);
+        let per = 63 / len;
+        let mut left = u32::from(n);
+        while left > 0 {
+            let k = left.min(per);
+            let mut bits = 0u64;
+            for i in 0..k {
+                bits |= u64::from(c.bits) << (i * len);
+            }
+            self.put(bits, k * len);
+            left -= k;
+        }
+    }
+
+    fn bits_written(&self) -> usize {
+        self.word * 64 + self.fill as usize
+    }
+
+    #[inline(always)]
+    fn finish(mut self) -> [u64; 4] {
+        self.out[self.word.min(4)] = self.acc;
+        [self.out[0], self.out[1], self.out[2], self.out[3]]
+    }
+}
+
+/// The 32 bytes of four little-endian words.
+#[inline(always)]
+fn words_to_bytes(w: [u64; 4]) -> PackedSfen {
+    let mut b = [0; PACKED_SFEN_LEN];
+    for (chunk, w) in b.as_chunks_mut::<8>().0.iter_mut().zip(w) {
+        *chunk = w.to_le_bytes();
+    }
+    b
+}
+
+/// The four little-endian words of 32 bytes.
+#[inline(always)]
+fn bytes_to_words(b: &PackedSfen) -> [u64; 4] {
+    let mut w = [0; 4];
+    for (w, chunk) in w.iter_mut().zip(b.as_chunks::<8>().0) {
+        *w = u64::from_le_bytes(*chunk);
+    }
+    w
+}
+
+/// The king-square field: the first king of `color` in square order, or
+/// `SQ_NB` when it has none.
+#[inline(always)]
+fn king_field(pos: &Position, color: Color) -> u64 {
+    pos.king_square(color)
+        .map_or(Square::COUNT as u64, |sq| u64::from(sq.index()))
+}
+
+/// The encoding as four little-endian words, and how many bits it asked for.
+#[inline(always)]
+fn pack_words(pos: &Position) -> ([u64; 4], usize) {
+    let mut w = CodeWriter::new();
+    w.put(
+        u64::from(pos.side_to_move() == Color::White)
+            | king_field(pos, Color::Black) << 1
+            | king_field(pos, Color::White) << 8,
+        15,
+    );
+
+    // One byte per kind: at most 79 on the board plus 36 in the hands.
+    let mut counts = 0u64;
+    for square in pos.board().squares() {
+        match square {
+            None => w.put(0, 1),
+            Some(p) if p.kind == PieceKind::King => {}
+            Some(p) => {
+                w.put_code(BOARD_CODES[piece_index(*p)]);
+                counts += 1 << (8 * p.kind.index());
+            }
+        }
+    }
+
+    for (c, color) in [Color::Black, Color::White].into_iter().enumerate() {
+        let hand = pos.hand(color);
+        counts += kind_counts(hand);
+        for (k, kind) in HAND_ORDER.into_iter().enumerate() {
+            let n = hand.count(kind);
+            if n > 0 {
+                w.put_repeated(HAND_CODES[c][k], n);
+            }
+        }
+    }
+
+    if counts != PIECE_BOX_START_BYTES {
+        for (k, &start) in PIECE_BOX_START.iter().enumerate() {
+            let leftover = start - i32::from((counts >> (8 * k)) as u8);
+            if leftover > 0 {
+                w.put_repeated(PIECE_BOX_CODES[k], leftover as u8);
+            }
+        }
+    }
+
+    let len = w.bits_written();
+    (w.finish(), len)
+}
+
+/// Pack a [`Position`] into its 32-byte [`PackedSfen`], bit-identical to the
+/// reference `Position::sfen_pack`.
+///
+/// Positions outside the piece complement (a missing king, more copies of a
+/// kind than the set holds) are packed the same way and their stream cut at
+/// bit 256, as the reference's writer cuts it.
+pub fn sfen_pack(pos: &Position) -> PackedSfen {
+    let (words, len) = pack_words(pos);
+    debug_assert_eq!(
+        len, PACKED_SFEN_BITS,
+        "packed sfen must be exactly 256 bits for a legal position"
+    );
+    words_to_bytes(words)
 }
 
 /// The kind a board code identifies, if `(code, bits)` is one. Every board code
@@ -213,7 +455,7 @@ fn hand_kind_of_code(code: u32, bits: u32) -> Option<PieceKind> {
     })
 }
 
-/// One board square, the inverse of [`write_board_piece`]. `None` is an empty
+/// One board square, the inverse of [`board_code`]. `None` is an empty
 /// square.
 fn read_board_piece(r: &mut BitReader) -> Result<Option<Piece>, PackedSfenError> {
     let mut code = 0;
@@ -243,9 +485,9 @@ fn read_board_piece(r: &mut BitReader) -> Result<Option<Piece>, PackedSfenError>
     }))
 }
 
-/// One hand or piece-box entry, the inverse of [`write_hand_piece`] and
-/// [`write_piece_box_piece`]. The promote bit a hand piece writes as zero is
-/// what tells the two apart.
+/// One hand or piece-box entry, the inverse of [`hand_code`] and
+/// [`piece_box_code`]. The promote bit a hand piece writes as zero is what
+/// tells the two apart.
 fn read_hand_piece(r: &mut BitReader) -> Result<HandEntry, PackedSfenError> {
     let mut code = 0;
     let mut bits = 0;
@@ -297,69 +539,6 @@ fn read_color(r: &mut BitReader) -> Result<Color, PackedSfenError> {
     } else {
         Color::Black
     })
-}
-
-/// Locate a colour's king, or `SQ_NB` when it is absent.
-fn king_square(pos: &Position, color: Color) -> u32 {
-    for index in 0..Square::COUNT as u8 {
-        let sq = Square::from_index(index).expect("index < COUNT");
-        if let Some(p) = pos.board().get(sq)
-            && p.kind == PieceKind::King
-            && p.color == color
-        {
-            return sq.index() as u32;
-        }
-    }
-    Square::COUNT as u32
-}
-
-/// Pack a [`Position`] into its 32-byte [`PackedSfen`], bit-identical to the
-/// reference `Position::sfen_pack`.
-pub fn sfen_pack(pos: &Position) -> PackedSfen {
-    let mut w = BitWriter::new();
-
-    w.write_one_bit(pos.side_to_move() == Color::White);
-
-    w.write_n_bit(king_square(pos, Color::Black), 7);
-    w.write_n_bit(king_square(pos, Color::White), 7);
-
-    // Board pieces, the kings already emitted, plus piece-box bookkeeping.
-    let mut box_count = PIECE_BOX_START;
-    for index in 0..Square::COUNT as u8 {
-        let sq = Square::from_index(index).expect("index < COUNT");
-        match pos.board().get(sq) {
-            Some(p) if p.kind == PieceKind::King => {}
-            Some(p) => {
-                write_board_piece(&mut w, p);
-                box_count[p.kind.index()] -= 1;
-            }
-            None => w.write_one_bit(false),
-        }
-    }
-
-    for color in [Color::Black, Color::White] {
-        for kind in HAND_ORDER {
-            let n = pos.hand(color).count(kind);
-            for _ in 0..n {
-                write_hand_piece(&mut w, kind, color);
-            }
-            box_count[kind.index()] -= i32::from(n);
-        }
-    }
-
-    // The piece box: everything left over.
-    for kind in HAND_ORDER {
-        let leftover = box_count[kind.index()].max(0);
-        for _ in 0..leftover {
-            write_piece_box_piece(&mut w, kind);
-        }
-    }
-
-    debug_assert_eq!(
-        w.cursor, 256,
-        "packed sfen must be exactly 256 bits for a legal position"
-    );
-    w.data
 }
 
 /// Why a [`PackedSfen`] does not decode.
@@ -495,6 +674,7 @@ pub fn position_from_packed_sfen(packed: &PackedSfen) -> Result<Position, Packed
 mod tests {
     use std::collections::HashMap;
 
+    use super::bitwise::{BitWriter, write_hand_piece};
     use super::*;
     use crate::move_::Move;
     use crate::text::test_text::{parse_sfen_str as parse_sfen, sfen_string as format_sfen};

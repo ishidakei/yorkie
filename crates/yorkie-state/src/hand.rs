@@ -24,6 +24,11 @@ impl Hand {
         }
     }
 
+    /// The count of every droppable kind, indexed by [`PieceKind::index`].
+    pub(crate) const fn counts(&self) -> [u8; HAND_KINDS] {
+        self.0
+    }
+
     pub fn increment(&mut self, kind: PieceKind) {
         if let Some(idx) = Self::slot(kind) {
             let cap = MAX_BY_KIND[idx];

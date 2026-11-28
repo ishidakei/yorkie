@@ -1,0 +1,248 @@
+//! The word-at-a-time encoder against the bit-by-bit one, on every position
+//! set the tests can reach: perft trees, fixture games, handicap and mate
+//! problem shapes, random legal games, and random boards that ignore the piece
+//! complement and the kings altogether.
+
+mod incremental;
+
+use super::bitwise::sfen_pack_bitwise;
+use super::*;
+use crate::move_::Move;
+use crate::text::test_text::{parse_sfen_str as parse_sfen, sfen_string};
+
+/// Deterministic xorshift64*, so a failure replays.
+pub(super) struct Rng(u64);
+
+impl Rng {
+    pub(super) fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub(super) fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    pub(super) fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// The roots of the perft fixtures.
+pub(super) const PERFT_ROOTS: [&str; 6] = [
+    "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+    "4k4/9/4r4/9/9/9/4K3B/9/9 b RG2gs2n3p 1",
+    "k8/1P7/G8/1N2P4/9/9/9/9/8K b 2PG2pg 1",
+    "l7l/1r1sg2k1/2nppgsp1/p1p3p1p/1p2N4/2P1P1P2/PPSP1PB1P/3GG1SR1/LN2K3L b BNPp 1",
+    "4k4/3P3+PL/2N2PR2/1L2BNS2/4N4/9/9/9/4K4 b - 1",
+    "9/4k4/9/9/9/9/9/4K4/9 b 9P9p 1",
+];
+
+/// Handicap starts: the odds pieces sit in the piece box.
+pub(super) const HANDICAP_ROOTS: [&str; 4] = [
+    "lnsgkgsn1/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
+    "lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
+    "1nsgkgsn1/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
+    "4k4/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
+];
+
+/// The search fixtures: each a root, the moves played from it, and the
+/// principal variation the search recorded after them.
+const SEARCH_FIXTURES: [&str; 26] = [
+    include_str!("../../../../tests/fixtures/search/check-evasion.json"),
+    include_str!("../../../../tests/fixtures/search/drop-heavy.json"),
+    include_str!("../../../../tests/fixtures/search/mid-game-tactical.json"),
+    include_str!("../../../../tests/fixtures/search/promotion-zone-edges.json"),
+    include_str!("../../../../tests/fixtures/search/sennichite.json"),
+    include_str!("../../../../tests/fixtures/search/startpos.json"),
+    include_str!("../../../../tests/fixtures/search-depth1/check-evasion.json"),
+    include_str!("../../../../tests/fixtures/search-depth1/drop-heavy.json"),
+    include_str!("../../../../tests/fixtures/search-depth1/mid-game-tactical.json"),
+    include_str!("../../../../tests/fixtures/search-depth1/promotion-zone-edges.json"),
+    include_str!("../../../../tests/fixtures/search-depth1/sennichite.json"),
+    include_str!("../../../../tests/fixtures/search-depth1/startpos.json"),
+    include_str!("../../../../tests/fixtures/search-depth2/startpos-7g7f.json"),
+    include_str!("../../../../tests/fixtures/search-depth5/check-evasion.json"),
+    include_str!("../../../../tests/fixtures/search-depth5/drop-heavy.json"),
+    include_str!("../../../../tests/fixtures/search-depth5/mid-game-tactical.json"),
+    include_str!("../../../../tests/fixtures/search-depth5/promotion-zone-edges.json"),
+    include_str!("../../../../tests/fixtures/search-depth5/sennichite.json"),
+    include_str!("../../../../tests/fixtures/search-depth5/startpos.json"),
+    include_str!("../../../../tests/fixtures/search-depth8/check-evasion.json"),
+    include_str!("../../../../tests/fixtures/search-depth8/drop-heavy.json"),
+    include_str!("../../../../tests/fixtures/search-depth8/mid-game-tactical.json"),
+    include_str!("../../../../tests/fixtures/search-depth8/promotion-zone-edges.json"),
+    include_str!("../../../../tests/fixtures/search-depth8/sennichite.json"),
+    include_str!("../../../../tests/fixtures/search-depth8/startpos.json"),
+    include_str!("../../../../tests/fixtures/search-depth16/startpos.json"),
+];
+
+/// The fixture games: every search fixture's root followed by its moves and
+/// then its principal variation, as the root and the moves.
+pub(super) fn fixture_games() -> Vec<(Position, Vec<Move>)> {
+    SEARCH_FIXTURES
+        .iter()
+        .map(|text| {
+            let json: serde_json::Value = serde_json::from_str(text).unwrap();
+            let root = parse_sfen(json["sfen"].as_str().unwrap()).unwrap();
+            let mut pos = root.clone();
+            let mut line = Vec::new();
+            let empty = Vec::new();
+            let played = json["moves"].as_array().unwrap_or(&empty);
+            for usi in played.iter().chain(json["pv"].as_array().unwrap()) {
+                let m =
+                    crate::move_::parse_usi_move(usi.as_str().unwrap().as_bytes(), &pos).unwrap();
+                pos.do_move(m);
+                line.push(m);
+            }
+            (root, line)
+        })
+        .collect()
+}
+
+pub(super) fn legal_moves(pos: &Position) -> Vec<Move> {
+    let mut out = Vec::with_capacity(128);
+    pos.generate_legal_all(&mut out);
+    out
+}
+
+/// Every position of a perft walk to `depth`, the root included.
+pub(super) fn perft_positions(root: &str, depth: u32) -> Vec<Position> {
+    fn walk(pos: &mut Position, depth: u32, out: &mut Vec<Position>) {
+        out.push(pos.clone());
+        if depth == 0 {
+            return;
+        }
+        for m in legal_moves(pos) {
+            let undo = pos.do_move(m);
+            walk(pos, depth - 1, out);
+            pos.undo_move(m, undo);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&mut parse_sfen(root).unwrap(), depth, &mut out);
+    out
+}
+
+/// One random legal game of at most `plies` moves from `root`, as the moves
+/// played.
+pub(super) fn random_game(root: &Position, rng: &mut Rng, plies: usize) -> Vec<Move> {
+    let mut pos = root.clone();
+    let mut line = Vec::new();
+    for _ in 0..plies {
+        let moves = legal_moves(&pos);
+        if moves.is_empty() {
+            break;
+        }
+        let m = moves[rng.below(moves.len())];
+        pos.do_move(m);
+        line.push(m);
+    }
+    line
+}
+
+/// A board of random pieces at random density, kings optional and possibly
+/// doubled, with random hands: nothing about it need be legal or within the
+/// piece complement.
+fn random_board(rng: &mut Rng) -> Position {
+    const KINDS: [PieceKind; 8] = [
+        PieceKind::Pawn,
+        PieceKind::Lance,
+        PieceKind::Knight,
+        PieceKind::Silver,
+        PieceKind::Gold,
+        PieceKind::Bishop,
+        PieceKind::Rook,
+        PieceKind::King,
+    ];
+    let mut pos = Position::empty();
+    let density = rng.below(100);
+    {
+        let mut board = pos.board_mut();
+        for index in 0..Square::COUNT as u8 {
+            if rng.below(100) >= density {
+                continue;
+            }
+            let kind = KINDS[rng.below(KINDS.len())];
+            let color = if rng.next() & 1 == 0 {
+                Color::Black
+            } else {
+                Color::White
+            };
+            let piece = if kind.can_promote() && rng.next() & 1 == 0 {
+                Piece::promoted(kind, color).unwrap()
+            } else {
+                Piece::new(kind, color)
+            };
+            board.set(Square::from_index(index).unwrap(), Some(piece));
+        }
+    }
+    for color in [Color::Black, Color::White] {
+        for kind in HAND_ORDER {
+            for _ in 0..rng.below(5) {
+                pos.hand_mut(color).increment(kind);
+            }
+        }
+    }
+    if rng.next() & 1 == 0 {
+        pos.set_side_to_move(Color::White);
+    }
+    pos
+}
+
+#[track_caller]
+fn assert_same(pos: &Position) {
+    let (bitwise, bitwise_len) = sfen_pack_bitwise(pos);
+    let (words, len) = pack_words(pos);
+    assert_eq!(words_to_bytes(words), bitwise, "{}", sfen_string(pos));
+    assert_eq!(len, bitwise_len, "{}", sfen_string(pos));
+}
+
+#[test]
+fn matches_the_bitwise_writer_on_perft_trees() {
+    let depth = if cfg!(miri) { 1 } else { 2 };
+    for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
+        for pos in perft_positions(root, depth) {
+            assert_same(&pos);
+            assert_eq!(sfen_pack(&pos), sfen_pack_bitwise(&pos).0);
+        }
+    }
+}
+
+#[test]
+fn matches_the_bitwise_writer_on_fixture_games() {
+    for (mut pos, line) in fixture_games() {
+        assert_same(&pos);
+        for m in line {
+            pos.do_move(m);
+            assert_same(&pos);
+        }
+    }
+}
+
+#[test]
+fn matches_the_bitwise_writer_on_random_legal_games() {
+    let (games, plies) = if cfg!(miri) { (2, 20) } else { (200, 256) };
+    let mut rng = Rng::new(1);
+    for (i, root) in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS).enumerate() {
+        let root = parse_sfen(root).unwrap();
+        for _ in 0..games / 10 + usize::from(i == 0) * games {
+            let mut pos = root.clone();
+            for m in random_game(&root, &mut rng, plies) {
+                pos.do_move(m);
+                assert_same(&pos);
+            }
+        }
+    }
+}
+
+#[test]
+fn matches_the_bitwise_writer_off_the_piece_complement() {
+    let n = if cfg!(miri) { 20 } else { 20_000 };
+    let mut rng = Rng::new(2);
+    for _ in 0..n {
+        assert_same(&random_board(&mut rng));
+    }
+}

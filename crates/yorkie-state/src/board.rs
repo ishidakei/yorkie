@@ -90,6 +90,11 @@ impl Board {
         self.squares[sq.index() as usize]
     }
 
+    /// Every square in index order.
+    pub(crate) const fn squares(&self) -> &[Option<Piece>; Square::COUNT] {
+        &self.squares
+    }
+
     pub fn set(&mut self, sq: Square, piece: Option<Piece>) {
         let i = sq.index() as usize;
         if let Some(old) = self.squares[i] {
