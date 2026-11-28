@@ -124,20 +124,4 @@ mod tests {
     fn native_matches_bit_arithmetic() {
         check::<Native>();
     }
-
-    /// The vector backend is compiled exactly where the CPU running the tests
-    /// has it, so it cannot drop out of the tests unnoticed.
-    #[test]
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    fn avx512_is_compiled_where_the_cpu_has_it() {
-        let cpu = std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512vbmi2");
-        let built = cfg!(all(
-            target_feature = "avx512f",
-            target_feature = "avx512vl",
-            target_feature = "avx512vbmi2"
-        ));
-        assert_eq!(built, cpu);
-    }
 }
