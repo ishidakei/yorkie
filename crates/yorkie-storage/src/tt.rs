@@ -31,6 +31,33 @@
 //! build's nor the reference's.** Both exact identity and the smaller entry
 //! count move which probes hit, and nothing here promises otherwise.
 //!
+//! # Which layout follows the reference
+//!
+//! The default layout is the reference's, and it is the one the search is held
+//! to node for node. The fixture tests that compare the search against counts
+//! captured from the reference — `depth1_parity.rs` through
+//! `depth16_parity.rs`, `dupstats.rs`, `spread.rs` and the exact parts of
+//! `defer.rs`, all in `yorkie-search/tests/` — compile only without
+//! `tt-entry16`. Where the reference's table changes, the default layout
+//! changes with it.
+//!
+//! `tt-entry16` is a second layout outside that comparison. It shares with the
+//! default everything except how much of the key an entry keeps, and so how
+//! many entries a cluster holds: the payload fields and their encoding, the
+//! replacement rule with its `tt_replace_depth_margin`, the aging, and the
+//! cluster index with the side to move in its bit 0. Both layouts run the same
+//! code for these, so the search calls the same operations on either, and the
+//! two builds differ in which probes hit and in nothing else. A rule kept in
+//! one layout only would make `tt-entry16` a different search for reasons
+//! other than its exactness.
+//!
+//! What pins `tt-entry16` is layout tests rather than fixtures: the
+//! compile-time assertions and the unit tests of this module, and
+//! `yorkie-storage/tests/tt_basic.rs`, whose store, probe, replacement and
+//! aging walk-throughs run against each layout's own cluster size. A build with
+//! every feature on includes `tt-entry16`, so that build runs every other test
+//! of the workspace, the book search's among them, against this layout.
+//!
 //! # Layering
 //!
 //! The Storage layer must not depend on the State layer, so this module speaks
@@ -111,12 +138,21 @@
 //! them.
 //!
 //! The two layouts keep them in different places, because only one of them has
-//! a spare byte:
+//! bits to spare inside an entry. A default entry's stored key is all hash, and
+//! the default cluster is kept byte for byte the same with and without
+//! `verbose3`, so no arrangement of its bytes has to leave room for the marks:
 //!
 //! | | default | `tt-entry16` |
 //! |---|---|---|
-//! | where the bits live | the cluster's two padding bytes, as an `AtomicU16` holding three bits per entry | the stored key's top three bits |
-//! | what they cost | nothing — the bytes were padding | nothing — the cluster index has already checked those bits |
+//! | where the bits live | a mark table of their own beside the clusters, one `AtomicU16` per cluster holding three bits per entry | the stored key's top three bits |
+//! | what they cost | two bytes per cluster, in a `verbose3` build only | nothing — the cluster index has already checked those bits |
+//!
+//! The mark table is indexed like the cluster array and declared like it, as
+//! zero-filled storage stated to the assembler. Its size follows `usi_hash`
+//! too, so it is far storage (see [`large_page_bss!`](crate::large_page_bss)):
+//! wherever a link places it, it cannot push the table out of the code's
+//! reach. That costs a load of its address at each access, which only a
+//! `verbose3` build pays.
 //!
 //! A `tt-entry16` hit stays exact: the cluster a key maps to is decided by its
 //! top bits and a probe reads that cluster alone, so two keys differing only
@@ -331,8 +367,8 @@ impl ValueMarks {
         self.move_limit |= other.move_limit;
     }
 
-    /// The flags packed into [`MARK_BITS`] bits, for whichever spare bits the
-    /// entry layout keeps them in.
+    /// The flags packed into [`MARK_BITS`] bits, for wherever the entry layout
+    /// keeps them.
     #[inline]
     fn bits(self) -> u8 {
         self.path_dep as u8 | (self.decl_rule as u8) << 1 | (self.move_limit as u8) << 2
@@ -498,16 +534,10 @@ impl TTEntry {
 #[repr(C)]
 struct Cluster {
     entry: [TTEntry; CLUSTER_SIZE],
-    /// Trailing bytes with nothing in them. An all-zero `Cluster` is a valid
-    /// empty one, so they stay zero for the life of the table.
-    #[cfg(any(not(feature = "verbose3"), feature = "tt-entry16"))]
+    /// Trailing bytes with nothing in them, in every build. An all-zero
+    /// `Cluster` is a valid empty one, so they stay zero for the life of the
+    /// table.
     _padding: [u8; CLUSTER_PADDING],
-    /// The entries' [`ValueMarks`], [`MARK_BITS`] bits each, `entry[i]`'s
-    /// starting at bit `MARK_BITS · i`. It occupies the two bytes the cluster
-    /// has to spare, and is 2-aligned there, so the cluster is still 32 bytes
-    /// and no entry moves.
-    #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-    marks: AtomicU16,
 }
 
 impl Cluster {
@@ -518,24 +548,68 @@ impl Cluster {
     const fn empty() -> Cluster {
         Cluster {
             entry: [const { TTEntry::empty() }; CLUSTER_SIZE],
-            #[cfg(any(not(feature = "verbose3"), feature = "tt-entry16"))]
             _padding: [0; CLUSTER_PADDING],
-            #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-            marks: AtomicU16::new(0),
         }
     }
+}
 
+/// One cluster's [`ValueMarks`] in the default layout, [`MARK_BITS`] bits per
+/// entry, `entry[i]`'s starting at bit `MARK_BITS · i`. It lives in the
+/// [`MarkTable`], at the cluster's own index, not in the cluster.
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+#[repr(transparent)]
+struct MarkWord(AtomicU16);
+
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+impl MarkWord {
+    /// No marks: the all-zero pattern the mark table starts as.
+    #[cfg(any(miri, test))]
+    const fn empty() -> MarkWord {
+        MarkWord(AtomicU16::new(0))
+    }
+
+    /// `slot`'s marks.
+    #[inline]
+    fn get(&self, slot: usize) -> ValueMarks {
+        ValueMarks::from_bits((self.0.load(REL) >> (MARK_BITS * slot)) as u8 & MARK_MASK)
+    }
+
+    /// Write `slot`'s marks, leaving its neighbours' bits alone: every entry in
+    /// the cluster shares this word, and their writers race. The read-modify-
+    /// write is one atomic update rather than a clear and a set, so no reader
+    /// sees a neighbour's field half-written.
+    #[inline]
+    fn set(&self, slot: usize, marks: ValueMarks) {
+        let shift = MARK_BITS * slot;
+        let field = u16::from(marks.bits()) << shift;
+        let mask = u16::from(MARK_MASK) << shift;
+        let _ = self.0.try_update(REL, REL, |w| Some((w & !mask) | field));
+    }
+}
+
+/// A cluster together with what of its state lives outside it: in the default
+/// layout at `verbose3`, its `MarkWord`; in every other build, nothing. The
+/// operations that read or write an entry's marks with its payload go through
+/// this rather than through the cluster alone.
+#[derive(Clone, Copy)]
+struct ClusterRef<'a> {
+    cluster: &'a Cluster,
+    #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+    marks: &'a MarkWord,
+}
+
+impl<'a> ClusterRef<'a> {
     /// Decode `slot`'s payload (`TTEntry::read`), including the marks, which
     /// are not an entry field.
     #[inline]
-    fn read(&self, slot: usize) -> TTData {
+    fn read(self, slot: usize) -> TTData {
         #[cfg(not(feature = "verbose3"))]
         {
-            self.entry[slot].read()
+            self.cluster.entry[slot].read()
         }
         #[cfg(feature = "verbose3")]
         {
-            let mut data = self.entry[slot].read();
+            let mut data = self.cluster.entry[slot].read();
             data.marks = self.marks(slot);
             data
         }
@@ -543,12 +617,12 @@ impl Cluster {
 
     /// Zero every entry, and with it every mark.
     #[inline]
-    fn reset(&self) {
-        for entry in &self.entry {
+    fn reset(self) {
+        for entry in &self.cluster.entry {
             entry.reset();
         }
         #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-        self.marks.store(0, REL);
+        self.marks.0.store(0, REL);
     }
 
     /// Store a new node's data into `slot`, possibly overwriting an older
@@ -582,7 +656,7 @@ impl Cluster {
     #[inline]
     #[expect(clippy::too_many_arguments)]
     fn save(
-        &self,
+        self,
         slot: usize,
         k: TteKey,
         v: Value,
@@ -624,7 +698,7 @@ impl Cluster {
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     fn save_with_margin(
-        &self,
+        self,
         margin: Depth,
         slot: usize,
         k: TteKey,
@@ -643,7 +717,7 @@ impl Cluster {
         #[cfg(all(feature = "verbose3", feature = "tt-entry16"))]
         let k = k | (marks.bits() as TteKey) << MARK_SHIFT;
 
-        let entry = &self.entry[slot];
+        let entry = &self.cluster.entry[slot];
         let old_key = entry.key.load(REL);
         let old_depth8 = entry.depth8.load(REL);
         let old_gen_bound8 = entry.gen_bound8.load(REL);
@@ -686,7 +760,7 @@ impl Cluster {
                 entry.value16.store(v as i16, REL);
                 entry.eval16.store(ev as i16, REL);
                 #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-                self.set_marks(slot, marks);
+                self.marks.set(slot, marks);
             }
             #[cfg(feature = "verbose1")]
             {
@@ -694,7 +768,9 @@ impl Cluster {
             }
         }
     }
+}
 
+impl Cluster {
     /// Whether `slot` holds the position `k` names with a static eval in it.
     /// The key and the eval are each read once.
     #[cfg(feature = "verbose1")]
@@ -732,33 +808,18 @@ impl Cluster {
 }
 
 #[cfg(feature = "verbose3")]
-impl Cluster {
-    /// `slot`'s value marks.
+impl ClusterRef<'_> {
+    /// `slot`'s value marks, from wherever the layout keeps them.
     #[inline]
-    fn marks(&self, slot: usize) -> ValueMarks {
+    fn marks(self, slot: usize) -> ValueMarks {
         #[cfg(not(feature = "tt-entry16"))]
         {
-            ValueMarks::from_bits((self.marks.load(REL) >> (MARK_BITS * slot)) as u8 & MARK_MASK)
+            self.marks.get(slot)
         }
         #[cfg(feature = "tt-entry16")]
         {
-            ValueMarks::from_bits((self.entry[slot].key.load(REL) >> MARK_SHIFT) as u8)
+            ValueMarks::from_bits((self.cluster.entry[slot].key.load(REL) >> MARK_SHIFT) as u8)
         }
-    }
-
-    /// Write `slot`'s marks, leaving its neighbours' bits alone: every entry in
-    /// the cluster shares this word, and their writers race. The read-modify-
-    /// write is one atomic update rather than a clear and a set, so no reader
-    /// sees a neighbour's field half-written.
-    #[cfg(not(feature = "tt-entry16"))]
-    #[inline]
-    fn set_marks(&self, slot: usize, marks: ValueMarks) {
-        let shift = MARK_BITS * slot;
-        let field = u16::from(marks.bits()) << shift;
-        let mask = u16::from(MARK_MASK) << shift;
-        let _ = self
-            .marks
-            .fetch_update(REL, REL, |w| Some((w & !mask) | field));
     }
 }
 
@@ -791,11 +852,7 @@ const _: () = assert!(offset_of!(TTEntry, move16) == KEY_SIZE + 2);
 const _: () = assert!(offset_of!(TTEntry, value16) == KEY_SIZE + 4);
 const _: () = assert!(offset_of!(TTEntry, eval16) == KEY_SIZE + 6);
 
-// The mark word sits in the cluster's spare bytes, where its 2-byte alignment
-// is satisfied, so the cluster neither grows nor shifts an entry, and every
-// entry's field fits inside it.
-#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-const _: () = assert!(offset_of!(Cluster, marks) == size_of::<TTEntry>() * CLUSTER_SIZE);
+// Every entry's marks fit in its cluster's mark word.
 #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
 const _: () = assert!(MARK_BITS * CLUSTER_SIZE <= u16::BITS as usize);
 
@@ -927,6 +984,55 @@ static TABLE: TranspositionTable = TranspositionTable {
 /// storage is clusters and nothing else.
 static GENERATION8: AtomicU8 = AtomicU8::new(0);
 
+/// The default layout's value marks at `verbose3`: one [`MarkWord`] per
+/// cluster, `words[i]` holding cluster `i`'s. See the module docs for why they
+/// are not in the cluster.
+///
+/// Aligned like the table, which the storage macro requires of anything it
+/// declares; the alignment rounds the object up to a whole huge page.
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+#[repr(C, align(2097152))]
+struct MarkTable {
+    words: [MarkWord; CLUSTER_COUNT],
+}
+
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+const _: () = assert!(align_of::<MarkTable>() == TT_ALIGN);
+
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+crate::large_page_bss! {
+    /// The mark table's storage: zero bytes, stated to the assembler for the
+    /// reason the cluster array's are. Far, because its size follows
+    /// `usi_hash` (see the module docs).
+    fn mark_table_storage() -> *mut MarkTable = far "yorkie_transposition_marks";
+}
+
+/// The mark table for a miri build, which can neither assemble the storage
+/// above nor take its address. Empty, as the assembled storage starts.
+#[cfg(all(miri, feature = "verbose3", not(feature = "tt-entry16")))]
+static MARK_TABLE: MarkTable = MarkTable {
+    words: [const { MarkWord::empty() }; CLUSTER_COUNT],
+};
+
+/// The one mark table.
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+#[inline]
+fn mark_table() -> &'static MarkTable {
+    #[cfg(not(miri))]
+    {
+        // SAFETY: `mark_table_storage` addresses `size_of::<MarkTable>()` zero
+        // bytes defined in this binary, aligned to the type's alignment. Every
+        // byte of the type is an atomic, so any bit pattern is a valid value of
+        // it, and every access goes through a shared reference. Nothing else in
+        // the process names the symbol, so no `&mut` to it can exist.
+        unsafe { &*mark_table_storage() }
+    }
+    #[cfg(miri)]
+    {
+        &MARK_TABLE
+    }
+}
+
 // The clusters lead the object and its size is a whole number of alignment
 // units, so the table's address and size describe the huge-page-aligned region
 // a placement call names, with no arithmetic in between. These hold whatever
@@ -984,8 +1090,18 @@ impl TranspositionTable {
     /// no smaller region to clear, since the size is fixed for the process.
     pub fn clear(&self) {
         GENERATION8.store(0, REL);
-        for cluster in &self.clusters {
-            cluster.reset();
+        for ci in 0..CLUSTER_COUNT {
+            self.cluster(ci).reset();
+        }
+    }
+
+    /// Cluster `ci`, with what of its state lives outside it.
+    #[inline]
+    fn cluster(&self, ci: usize) -> ClusterRef<'_> {
+        ClusterRef {
+            cluster: &self.clusters[ci],
+            #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+            marks: &mark_table().words[ci],
         }
     }
 
@@ -1075,7 +1191,7 @@ impl TranspositionTable {
         (
             found,
             data,
-            TTWriter::new(&self.clusters[slot.cluster], slot.entry),
+            TTWriter::new(self.cluster(slot.cluster), slot.entry),
         )
     }
 
@@ -1099,17 +1215,18 @@ impl TranspositionTable {
         let ci = cluster_index(key, side_to_move);
         let k = tte_key(key);
         let generation = GENERATION8.load(REL);
-        let cluster = &self.clusters[ci];
+        let view = self.cluster(ci);
+        let cluster = view.cluster;
 
-        for i in 0..CLUSTER_SIZE {
-            if !key_matches(cluster.entry[i].key.load(REL), k) {
+        for (i, entry) in cluster.entry.iter().enumerate() {
+            if !key_matches(entry.key.load(REL), k) {
                 continue;
             }
-            let data = cluster.read(i);
+            let data = view.read(i);
             if data.move16.is_some_and(|m| !fits(m)) {
                 continue;
             }
-            let found = cluster.entry[i].is_occupied();
+            let found = entry.is_occupied();
             return (
                 found,
                 data,
@@ -1164,7 +1281,7 @@ impl TranspositionTable {
         #[cfg(feature = "verbose3")] marks: ValueMarks,
         #[cfg(feature = "verbose1")] updates: &mut u64,
     ) {
-        self.clusters[slot.cluster].save(
+        self.cluster(slot.cluster).save(
             slot.entry,
             tte_key(key),
             value,
@@ -1222,13 +1339,13 @@ pub struct TtSlot {
 /// cluster and a slot in it rather than the entry alone, because an entry's
 /// value marks can live outside the entry.
 pub struct TTWriter<'a> {
-    cluster: &'a Cluster,
+    cluster: ClusterRef<'a>,
     slot: usize,
 }
 
 impl<'a> TTWriter<'a> {
     #[inline]
-    fn new(cluster: &'a Cluster, slot: usize) -> Self {
+    fn new(cluster: ClusterRef<'a>, slot: usize) -> Self {
         TTWriter { cluster, slot }
     }
 
@@ -1330,11 +1447,40 @@ mod static_table_tests {
                 assert_eq!(e.value16.load(REL), 0);
                 assert_eq!(e.eval16.load(REL), 0);
             }
-            #[cfg(any(not(feature = "verbose3"), feature = "tt-entry16"))]
             assert_eq!(cluster._padding, [0u8; CLUSTER_PADDING]);
-            #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-            assert_eq!(cluster.marks.load(REL), 0);
         }
+    }
+
+    /// The mark table's first and last 4096 words, for the reason
+    /// [`the_table_starts_empty_from_end_to_end`] reads the clusters'.
+    #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+    #[test]
+    fn the_mark_table_starts_empty_from_end_to_end() {
+        let words = &mark_table().words;
+        assert_eq!(words.len(), CLUSTER_COUNT, "one word per cluster");
+        for word in words
+            .iter()
+            .take(4096)
+            .chain(words.iter().skip(CLUSTER_COUNT - 4096))
+        {
+            assert_eq!(word.0.load(REL), 0);
+        }
+    }
+
+    /// The mark table and the cluster array are separate objects: storing
+    /// marks touches no cluster byte, which is what lets the cluster be laid
+    /// out the same with and without `verbose3`.
+    #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+    #[test]
+    fn the_mark_table_lies_outside_the_cluster_array() {
+        let (tt_addr, tt_bytes) = TranspositionTable::shared().backing_region();
+        let marks_addr = std::ptr::from_ref(mark_table()).addr();
+        let marks_bytes = size_of::<MarkTable>();
+        assert_eq!(marks_addr % TT_ALIGN, 0);
+        assert!(
+            marks_addr + marks_bytes <= tt_addr || tt_addr + tt_bytes <= marks_addr,
+            "the mark table overlaps the clusters"
+        );
     }
 
     #[test]
@@ -1352,6 +1498,47 @@ mod static_table_tests {
                 assert_eq!(ci & 1, side as usize, "bit 0 carries the side to move");
             }
         }
+    }
+}
+
+/// A cluster of a test's own, with the mark word it would have beside it in the
+/// table, so a test can store into it without touching the shared table.
+#[cfg(test)]
+struct OwnedCluster {
+    cluster: Cluster,
+    #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+    marks: MarkWord,
+}
+
+#[cfg(test)]
+impl OwnedCluster {
+    fn empty() -> OwnedCluster {
+        OwnedCluster {
+            cluster: Cluster::empty(),
+            #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+            marks: MarkWord::empty(),
+        }
+    }
+
+    fn view(&self) -> ClusterRef<'_> {
+        ClusterRef {
+            cluster: &self.cluster,
+            #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+            marks: &self.marks,
+        }
+    }
+
+    fn read(&self, slot: usize) -> TTData {
+        self.view().read(slot)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for OwnedCluster {
+    type Target = Cluster;
+
+    fn deref(&self) -> &Cluster {
+        &self.cluster
     }
 }
 
@@ -1404,10 +1591,10 @@ mod save_tests {
         }
     }
 
-    fn save<const MARGIN: Depth>(cluster: &Cluster, s: Store) {
+    fn save<const MARGIN: Depth>(cluster: &OwnedCluster, s: Store) {
         #[cfg(feature = "verbose1")]
         let mut updates = 0;
-        cluster.save_with_margin(
+        cluster.view().save_with_margin(
             MARGIN,
             0,
             s.k,
@@ -1429,7 +1616,7 @@ mod save_tests {
     /// written whenever the store carries one or the entry holds another
     /// position, and every payload field whenever the replacement condition
     /// holds.
-    fn save_unconditionally<const MARGIN: Depth>(cluster: &Cluster, s: Store) {
+    fn save_unconditionally<const MARGIN: Depth>(cluster: &OwnedCluster, s: Store) {
         #[cfg(all(feature = "verbose3", feature = "tt-entry16"))]
         let k = s.k | (s.marks.bits() as TteKey) << MARK_SHIFT;
         #[cfg(not(all(feature = "verbose3", feature = "tt-entry16")))]
@@ -1455,7 +1642,7 @@ mod save_tests {
             entry.value16.store(s.v as i16, REL);
             entry.eval16.store(s.ev as i16, REL);
             #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-            cluster.set_marks(0, s.marks);
+            cluster.marks.set(0, s.marks);
         }
     }
 
@@ -1463,7 +1650,7 @@ mod save_tests {
     /// word where the layout has one (0 where it does not).
     type Contents = (Vec<(TteKey, u8, u8, u16, i16, i16)>, u16);
 
-    fn contents(cluster: &Cluster) -> Contents {
+    fn contents(cluster: &OwnedCluster) -> Contents {
         let entries = cluster
             .entry
             .iter()
@@ -1479,7 +1666,7 @@ mod save_tests {
             })
             .collect();
         #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
-        let marks = cluster.marks.load(REL);
+        let marks = cluster.marks.0.load(REL);
         #[cfg(not(all(feature = "verbose3", not(feature = "tt-entry16"))))]
         let marks = 0;
         (entries, marks)
@@ -1489,9 +1676,9 @@ mod save_tests {
     /// [`Cluster::save`] and one through [`save_unconditionally`], both with
     /// depth margin `MARGIN`, checking after each store that the two hold the
     /// same. Returns the first cluster and its contents from before `second`.
-    fn check_at<const MARGIN: Depth>(first: Store, second: Store) -> (Cluster, Contents) {
-        let skipping = Cluster::empty();
-        let unconditional = Cluster::empty();
+    fn check_at<const MARGIN: Depth>(first: Store, second: Store) -> (OwnedCluster, Contents) {
+        let skipping = OwnedCluster::empty();
+        let unconditional = OwnedCluster::empty();
         save::<MARGIN>(&skipping, first);
         save_unconditionally::<MARGIN>(&unconditional, first);
         assert_eq!(contents(&skipping), contents(&unconditional));
@@ -1503,7 +1690,7 @@ mod save_tests {
     }
 
     /// [`check_at`] with the reference's margin, whatever the config sets.
-    fn check(first: Store, second: Store) -> (Cluster, Contents) {
+    fn check(first: Store, second: Store) -> (OwnedCluster, Contents) {
         check_at::<4>(first, second)
     }
 
@@ -1717,7 +1904,7 @@ mod store_count_tests {
     /// store counted: 0 or 1.
     #[expect(clippy::too_many_arguments)]
     fn store(
-        cluster: &Cluster,
+        cluster: &OwnedCluster,
         k: TteKey,
         pv: bool,
         b: Bound,
@@ -1727,7 +1914,7 @@ mod store_count_tests {
         generation: u8,
     ) -> u64 {
         let mut updates = 0;
-        cluster.save_with_margin(
+        cluster.view().save_with_margin(
             4,
             0,
             k,
@@ -1747,8 +1934,8 @@ mod store_count_tests {
 
     /// A cluster whose slot 0 holds `this()` at depth 10 in generation 0, with
     /// a static eval of 50.
-    fn holding_depth_10() -> Cluster {
-        let cluster = Cluster::empty();
+    fn holding_depth_10() -> OwnedCluster {
+        let cluster = OwnedCluster::empty();
         assert_eq!(
             store(&cluster, this(), false, Bound::Lower, 10, 7, 50, 0),
             1
@@ -1758,7 +1945,7 @@ mod store_count_tests {
 
     #[test]
     fn a_store_into_an_empty_entry_counts() {
-        let cluster = Cluster::empty();
+        let cluster = OwnedCluster::empty();
         assert_eq!(store(&cluster, this(), false, Bound::Upper, 1, 0, 0, 0), 1);
     }
 
@@ -1826,7 +2013,7 @@ mod store_count_tests {
     /// store itself: whether the entry already held this position's eval is
     /// decided by the entry as it was, whether or not the store then replaces
     /// the payload.
-    fn eval_store(cluster: &Cluster, generation: u8) -> (bool, u64) {
+    fn eval_store(cluster: &OwnedCluster, generation: u8) -> (bool, u64) {
         let duplicate = cluster.holds_eval(0, this());
         let updates = store(
             cluster,
@@ -1851,7 +2038,7 @@ mod store_count_tests {
 
     #[test]
     fn an_entry_without_an_eval_is_not_a_duplicate() {
-        let cluster = Cluster::empty();
+        let cluster = OwnedCluster::empty();
         assert_eq!(
             store(&cluster, this(), false, Bound::Lower, 10, 7, VALUE_NONE, 0),
             1
@@ -1861,7 +2048,7 @@ mod store_count_tests {
 
     #[test]
     fn an_entry_for_another_position_is_not_a_duplicate() {
-        let cluster = Cluster::empty();
+        let cluster = OwnedCluster::empty();
         assert_eq!(
             store(&cluster, other(), false, Bound::Lower, 10, 7, 50, 0),
             1
