@@ -265,17 +265,91 @@ fn an_out_of_range_value_is_an_error() {
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn an_unlisted_combo_choice_is_an_error() {
-    let err = compile(&default_with(
-        "book_file",
-        Some("book_file = \"my_book.db\""),
-    ))
-    .expect_err("must fail");
-    assert!(
-        err.contains("`book_file` = \"my_book.db\" is not one of: no_book,"),
-        "the message must list the choices: {err}"
-    );
+fn book_file_takes_any_ybb_file_name() {
+    for name in [
+        // Every name the reference's `BookFile` combo lists.
+        "standard_book.ybb",
+        "yaneura_book1.ybb",
+        "yaneura_book2.ybb",
+        "yaneura_book3.ybb",
+        "yaneura_book4.ybb",
+        "user_book1.ybb",
+        "user_book2.ybb",
+        "user_book3.ybb",
+        "book.ybb",
+        // Any other name, the extension matched without regard to case as the
+        // engine matches it.
+        "opening-2026.ybb",
+        "my.book.ybb",
+        "SHOUT.YBB",
+        // The sentinel inside a longer name is an ordinary file: the engine
+        // compares the whole name against `no_book`.
+        "no_book.ybb",
+        // A name shaped like a member of a numbered series is a base of its
+        // own: the engine probes `book-000-000.ybb`, … and then the file itself.
+        "book-000.ybb",
+    ] {
+        let out = compile(&default_with(
+            "book_file",
+            Some(&format!("book_file = \"{name}\"")),
+        ))
+        .unwrap_or_else(|e| panic!("`{name}` must be accepted: {e}"));
+        assert!(
+            out.contains(&format!("pub const BOOK_FILE: &str = \"{name}\";")),
+            "`{name}` must be generated as written:\n{out}"
+        );
+    }
 
+    let out = compile(&default_with("book_file", Some("book_file = \"no_book\"")))
+        .expect("the bookless sentinel is accepted");
+    assert!(out.contains("pub const BOOK_FILE: &str = \"no_book\";"));
+}
+
+#[cfg_attr(miri, ignore)]
+#[test]
+fn book_file_refuses_what_the_reader_cannot_open() {
+    for (value, why) in [
+        ("", "is empty"),
+        (
+            "books/main.ybb",
+            "is a path, not a file name (`book_dir` names the directory)",
+        ),
+        ("/abs/main.ybb", "is a path, not a file name"),
+        (
+            "my_book.db",
+            "has the extension `.db`, which the book reader does not open",
+        ),
+        ("main.ykb", "has the extension `.ykb`"),
+        ("no_book2", "has no `.ybb` extension"),
+        ("No_Book", "has no `.ybb` extension"),
+        (".ybb", "has no `.ybb` extension"),
+        ("book.", "has no `.ybb` extension"),
+    ] {
+        let err = compile(&default_with(
+            "book_file",
+            Some(&format!("book_file = \"{value}\"")),
+        ))
+        .expect_err(&format!("`{value}` must be refused"));
+        assert!(
+            err.contains(&format!("`book_file` = \"{value}\" {why}")),
+            "the message must name the key, the value and the reason: {err}"
+        );
+        assert!(
+            err.contains("\"no_book\" for no book, or the name of a `.ybb` file inside `book_dir`"),
+            "the message must say what the key accepts: {err}"
+        );
+    }
+
+    let err = compile(&default_with("book_file", Some("book_file = 1"))).expect_err("must fail");
+    assert!(
+        err.contains("`book_file` must be a string, got integer"),
+        "message: {err}"
+    );
+}
+
+#[cfg_attr(miri, ignore)]
+#[test]
+fn an_unlisted_combo_choice_is_an_error() {
     let err = compile(&default_with(
         "entering_king_rule",
         Some("entering_king_rule = \"CSARule99\""),

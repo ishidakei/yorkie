@@ -175,8 +175,10 @@ book_moves = 10000
 # Percentage chance of ignoring the book on any one probe (`BookIgnoreRate`).
 book_ignore_rate = 0
 
-# Book file and directory (`BookFile` / `BookDir`). `no_book` is bookless; every
-# other choice names a `.ybb` file.
+# Book file and directory (`BookFile` / `BookDir`). `book_file` is `no_book`
+# for no book, or the name of a `.ybb` file inside `book_dir`: a file name, not
+# a path, ending in `.ybb` (in any case). An empty name, a `/` in it, or any
+# other extension is a build error.
 book_file = "no_book"
 book_dir = "book"
 

@@ -190,7 +190,9 @@ check_accessors! {
 }
 
 text_accessors! {
-    /// Book file name, `no_book` for bookless (`BookFile`).
+    /// The `.ybb` book's file name inside the book directory — any non-empty
+    /// file name with a `.ybb` extension, without a `/` — or `no_book` for
+    /// bookless (`BookFile`).
     book_file => BOOK_FILE;
     /// Book directory (`BookDir`).
     book_dir => BOOK_DIR;

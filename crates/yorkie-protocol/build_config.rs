@@ -48,19 +48,14 @@ const ENTERING_KING_RULE_CHOICES: &[&str] = &[
 /// allows is the move-limit draw, or a win for the side that mates.
 const MATE_ON_MAX_MOVE_CHOICES: &[&str] = &["draw", "win"];
 
-/// The `BookFile` choice list — the same set the runtime combo advertises.
-const BOOK_FILE_CHOICES: &[&str] = &[
-    "no_book",
-    "standard_book.ybb",
-    "yaneura_book1.ybb",
-    "yaneura_book2.ybb",
-    "yaneura_book3.ybb",
-    "yaneura_book4.ybb",
-    "user_book1.ybb",
-    "user_book2.ybb",
-    "user_book3.ybb",
-    "book.ybb",
-];
+/// The `book_file` value that means no `.ybb` book. The engine compares the
+/// whole name against it, so a file whose name merely contains it is an
+/// ordinary book.
+const NO_BOOK: &str = "no_book";
+
+/// The one extension the `.ybb` reader opens, matched without regard to case
+/// as the engine matches it.
+const BOOK_FILE_EXT: &str = "ybb";
 
 /// What a schema key accepts, and what it generates.
 enum Kind {
@@ -91,6 +86,10 @@ enum Kind {
     /// `&[(&str, u32)]` in the order written. Every `file` is non-empty and
     /// named once, and every `weight` is in `[1, u32::MAX]`.
     WeightedFiles,
+    /// `&'static str`: the `.ybb` book's file name inside the book directory,
+    /// or [`NO_BOOK`] for none. Any other value is a non-empty file name — no
+    /// `/`, no NUL — with a `.ybb` extension and a non-empty stem.
+    BookFile,
 }
 
 /// Every Cargo feature the schema conditions a constant on: the verbosity
@@ -311,6 +310,16 @@ const fn weighted_files(key: &'static str, usi: &'static str) -> Spec {
     }
 }
 
+/// The `.ybb` book's file name (see [`Kind::BookFile`]).
+const fn book_file_name(key: &'static str, usi: &'static str) -> Spec {
+    Spec {
+        key,
+        usi,
+        kind: Kind::BookFile,
+        gate: None,
+    }
+}
+
 const fn boolean(key: &'static str, usi: &'static str) -> Spec {
     Spec {
         key,
@@ -391,7 +400,7 @@ const SCHEMA: &[Spec] = &[
     boolean("narrow_book", "NarrowBook"),
     int("book_moves", "BookMoves", 0, 10_000),
     int("book_ignore_rate", "BookIgnoreRate", 0, 100),
-    choice("book_file", "BookFile", BOOK_FILE_CHOICES),
+    book_file_name("book_file", "BookFile"),
     text("book_dir", "BookDir"),
     weighted_files(
         "yorkie_book_files",
@@ -966,6 +975,10 @@ fn generate(
                 }
                 format!("pub const {const_name}: &str = \"{}\";", escape(v))
             }
+            (Kind::BookFile, Value::Str(v)) => {
+                book_file_of(spec.key, v).map_err(|e| at(label, entry.line, &e))?;
+                format!("pub const {const_name}: &str = \"{}\";", escape(v))
+            }
             (Kind::NodeCount, value) => {
                 let Layout::Resolve(resolve) = layout else {
                     // This crate compiles no layout in, so there is nothing to
@@ -1153,7 +1166,7 @@ fn expected(kind: &Kind) -> &'static str {
     match kind {
         Kind::Int { .. } => "an integer",
         Kind::Bool => "a boolean",
-        Kind::Text | Kind::Choice(_) => "a string",
+        Kind::Text | Kind::Choice(_) | Kind::BookFile => "a string",
         Kind::NodeCount => "an integer or \"auto\"",
         Kind::CpuAssignment => "\"auto\", \"none\" or a CPU list",
         Kind::WeightedFiles => "an array of `{ file = \"<name>\", weight = <n> }` tables",
@@ -1223,6 +1236,40 @@ fn weighted_files_of(key: &str, tables: &[Table]) -> Result<Vec<(String, u32)>, 
         files.push((file.clone(), weight));
     }
     Ok(files)
+}
+
+/// Why a [`Kind::BookFile`] value is refused, if it is.
+///
+/// The value is joined onto the book directory as one path component, so a
+/// separator would reach outside it, and only a `.ybb` name is ever opened: any
+/// other extension would build a binary that reports an unsupported format at
+/// every `isready` and plays bookless.
+fn book_file_of(key: &str, name: &str) -> Result<(), String> {
+    if name == NO_BOOK {
+        return Ok(());
+    }
+    let refuse = |why: &str| {
+        Err(format!(
+            "`{key}` = \"{name}\" {why}; the value is \"{NO_BOOK}\" for no book, or the \
+             name of a `.{BOOK_FILE_EXT}` file inside `book_dir`"
+        ))
+    };
+    if name.is_empty() {
+        return refuse("is empty");
+    }
+    if name.contains('/') {
+        return refuse("is a path, not a file name (`book_dir` names the directory)");
+    }
+    if name.contains('\0') {
+        return refuse("contains a NUL byte");
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(BOOK_FILE_EXT) => Ok(()),
+        Some(("", _) | (_, "")) | None => refuse(&format!("has no `.{BOOK_FILE_EXT}` extension")),
+        Some((_, ext)) => refuse(&format!(
+            "has the extension `.{ext}`, which the book reader does not open"
+        )),
+    }
 }
 
 fn escape(s: &str) -> String {
