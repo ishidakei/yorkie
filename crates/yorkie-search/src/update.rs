@@ -406,24 +406,38 @@ impl Default for SearchStackCell {
     }
 }
 
-/// Weights for [`update_continuation_histories`], one per ply back from the
-/// current cell starting at `ss - 1`. The position in the table *is* the ply
-/// distance, which is what lets the walk pair a weight with a cell by stepping
-/// backwards over the stack.
+/// Weights for [`update_continuation_histories`]: each entry pairs a distance
+/// back from the current cell, starting at `ss - 1`, with the weight of the
+/// plane formed there. The plane five plies back takes no update.
 ///
 /// The weights are constants, and the table is one `static` the walk reads
 /// rather than an array assembled on each call.
 #[inline(always)]
-fn conthist_bonuses() -> &'static [i32; 6] {
-    const WEIGHTS: [i32; 6] = [
-        params::CONT_WEIGHT_1.get(),
-        params::CONT_WEIGHT_2.get(),
-        params::CONT_WEIGHT_3.get(),
-        params::CONT_WEIGHT_4.get(),
-        params::CONT_WEIGHT_5.get(),
-        params::CONT_WEIGHT_6.get(),
+fn conthist_bonuses() -> &'static [(usize, i32); 5] {
+    const WEIGHTS: [(usize, i32); 5] = [
+        (1, params::CONT_WEIGHT_1.get()),
+        (2, params::CONT_WEIGHT_2.get()),
+        (3, params::CONT_WEIGHT_3.get()),
+        (4, params::CONT_WEIGHT_4.get()),
+        (6, params::CONT_WEIGHT_6.get()),
     ];
     &WEIGHTS
+}
+
+/// The multiplier of one continuation-history update, in 1024ths, indexed by
+/// how many of the planes updated so far, this one included, held a positive
+/// entry before their update.
+#[inline(always)]
+fn conthist_multipliers() -> &'static [i32; 6] {
+    const MULTIPLIERS: [i32; 6] = [
+        params::CONT_MULT_0.get(),
+        params::CONT_MULT_1.get(),
+        params::CONT_MULT_2.get(),
+        params::CONT_MULT_3.get(),
+        params::CONT_MULT_4.get(),
+        params::CONT_MULT_5.get(),
+    ];
+    &MULTIPLIERS
 }
 
 /// A *plain* capture test (`Position::capture`): a non-drop landing on an
@@ -449,20 +463,25 @@ pub fn update_continuation_histories(
     bonus: i32,
 ) {
     let weights = conthist_bonuses();
-    debug_assert!(ss >= weights.len());
+    let multipliers = conthist_multipliers();
     let in_check = stack[ss].in_check;
-    // Walking the cells below `ss` backwards pairs each weight with the ply it
-    // belongs to, and the `zip` stops at the shorter of the two — so the walk
-    // carries the bound that `stack[ss - i]` had to be checked for.
-    let plies_back = weights.iter().zip(stack[..ss].iter().rev());
-    for (distance, (weight, prev)) in plies_back.enumerate() {
-        let i = distance + 1;
+    // Every distance a weight names is at most six, so the six cells below
+    // `ss` hold each cell the walk reads.
+    let recent = &stack[ss - 6..ss];
+    let mut positive = 0;
+    for &(i, weight) in weights {
         // Only update the first 2 continuation histories if we are in check.
         if in_check && i > 2 {
             break;
         }
+        let prev = &recent[6 - i];
         if prev.current_move.is_some_and(Move::is_ok) {
-            let value = (bonus * weight / 1024) + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
+            positive += usize::from(hist.continuation.get_at(prev.cont_hist, pc, to) > 0);
+            // In `i64`: the bonus times the weight and the multiplier leaves
+            // `i32` under the registered ranges; the quotient fits it again.
+            let scaled =
+                i64::from(bonus) * i64::from(weight) * i64::from(multipliers[positive]) / 65536;
+            let value = scaled as i32 + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
             hist.continuation.update_at(prev.cont_hist, pc, to, value);
         }
     }
@@ -498,10 +517,10 @@ pub fn update_quiet_histories(
         bonus * params::CONT_BONUS.get() / 1024,
     );
 
-    // Asymmetric pawn-history bump: one share of a positive bonus, another of a
-    // non-positive one.
+    // Asymmetric pawn-history bump: one share of a bonus above
+    // `pawn_bonus_split`, another of the rest.
     let pawn_bonus = bonus
-        * if bonus > 0 {
+        * if bonus > params::PAWN_BONUS_SPLIT.get() {
             params::PAWN_BONUS.get()
         } else {
             params::PAWN_MALUS.get()
@@ -531,16 +550,24 @@ pub fn update_all_stats(
     depth: i32,
     tt_move: Option<Move>,
     prior_capture: bool,
+    pv_node: bool,
 ) {
     let moved_piece = best_move.moved_piece_after();
     let prev = &stack[ss - 1];
 
-    let bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
+    let mut bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
         .min(params::STAT_BONUS_MAX.get())
         + params::STAT_BONUS_TT_MOVE.get() * (Some(best_move) == tt_move) as i32
         + prev.stat_score / params::STAT_BONUS_PARENT_DIV.get();
     let malus = (params::STAT_MALUS_DEPTH.get() * depth + params::STAT_MALUS_OFFSET.get())
         .min(params::STAT_MALUS_MAX.get());
+    // Off the PV the bonus grows with the moves searched besides the best one,
+    // `stat_bonus_searched` 65536ths of it per move.
+    if !pv_node {
+        let searched = (quiets_searched.len() + captures_searched.len()) as i64;
+        bonus += (i64::from(bonus) * searched * i64::from(params::STAT_BONUS_SEARCHED.get())
+            / 65536) as i32;
+    }
 
     if !is_capture(pos, best_move) {
         update_quiet_histories(
@@ -633,11 +660,12 @@ pub fn update_correction_history(
         bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
     );
 
-    // `ss - 1`, `ss - 2` and `ss - 4` all sit in the four cells below `ss`, so
-    // one window carries the bound for all three: the window's length is the
-    // constant 4, against which the offsets into it are checked at compile time.
-    let recent = &stack[ss - 4..ss];
-    let (prev1, prev2, prev4) = (&recent[3], &recent[2], &recent[0]);
+    // `ss - 1`, `ss - 2`, `ss - 4` and `ss - 6` all sit in the six cells below
+    // `ss`, so one window carries the bound for all four: the window's length
+    // is the constant 6, against which the offsets into it are checked at
+    // compile time.
+    let recent = &stack[ss - 6..ss];
+    let (prev1, prev2, prev4, prev6) = (&recent[5], &recent[4], &recent[2], &recent[0]);
     if let Some(m) = prev1.current_move
         && m.is_ok()
     {
@@ -654,6 +682,12 @@ pub fn update_correction_history(
                 pc,
                 to,
                 bonus * params::CORR_UPDATE_CONT_4.get() / 128,
+            );
+            hist.continuation_correction.update_at(
+                prev6.cont_corr,
+                pc,
+                to,
+                bonus * params::CORR_UPDATE_CONT_6.get() / 128,
             );
         }
     }
@@ -986,7 +1020,9 @@ mod tests {
     fn continuation_histories_writes_expected_cells() {
         // A stack where (ss-1)..(ss-6) all have distinct ok currentMoves and
         // distinct continuation planes, current cell NOT in check. Verify each
-        // plane receives the weighted bonus with the +88 only on i==1.
+        // weighted plane receives its share with the near-ply constant only on
+        // i==1, the plane five plies back none. Every entry starts negative, so
+        // every update takes the first multiplier.
         let mut hist = WorkerHistories::new();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
@@ -1011,10 +1047,57 @@ mod tests {
 
         update_continuation_histories(&mut hist, &stack, ss, pc, to, bonus);
 
+        assert!(pre.iter().all(|&v| v <= 0));
         for (idx, i) in (1..=6).enumerate() {
-            let weight = conthist_bonuses()[idx];
-            let write = (bonus * weight / 1024) + 88 * (i < 2) as i32;
-            let expected = apply_gravity(pre[idx] as i16, write, CONTINUATION_HISTORY_D) as i32;
+            let expected = match conthist_bonuses().iter().find(|(d, _)| *d == i) {
+                Some(&(_, weight)) => {
+                    let write = (bonus * weight * conthist_multipliers()[0] / 65536)
+                        + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
+                    apply_gravity(pre[idx] as i16, write, CONTINUATION_HISTORY_D) as i32
+                }
+                None => pre[idx],
+            };
+            assert_eq!(
+                hist.continuation.get_at(ContPlane::new(i), pc, to),
+                expected,
+                "continuation plane {i} mismatch",
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn each_positive_plane_raises_the_multiplier_of_the_planes_from_it_on() {
+        let mut hist = WorkerHistories::new();
+        let ss = 7usize;
+        let mut stack = fresh_stack(ss + 1);
+        let pawn = Piece::new(PieceKind::Pawn, Color::Black);
+        let dummy = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), pawn);
+        for i in 1..=6 {
+            stack[ss - i].current_move = Some(dummy);
+            stack[ss - i].cont_hist = ContPlane::new(i);
+        }
+        let pc = Piece::new(PieceKind::Silver, Color::Black);
+        let to = Square::new(3, 3).unwrap();
+        // Planes 2 and 4 hold a positive entry, the rest the negative init.
+        for i in [2, 4] {
+            hist.continuation.update_at(ContPlane::new(i), pc, to, 5000);
+        }
+        let pre: Vec<i32> = (1..=6)
+            .map(|i| hist.continuation.get_at(ContPlane::new(i), pc, to))
+            .collect();
+        let bonus = 1000;
+        update_continuation_histories(&mut hist, &stack, ss, pc, to, bonus);
+
+        // How many planes held a positive entry, counting up to each one.
+        for (i, positive) in [(1, 0), (2, 1), (3, 1), (4, 2), (6, 2)] {
+            let &(_, weight) = conthist_bonuses()
+                .iter()
+                .find(|(d, _)| *d == i)
+                .expect("a weighted plane");
+            let write = (bonus * weight * conthist_multipliers()[positive] / 65536)
+                + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
+            let expected = apply_gravity(pre[i - 1] as i16, write, CONTINUATION_HISTORY_D) as i32;
             assert_eq!(
                 hist.continuation.get_at(ContPlane::new(i), pc, to),
                 expected,
@@ -1134,8 +1217,12 @@ mod tests {
             hist.low_ply.get(2, mv),
             apply_gravity(low_pre, bonus * 761 / 1024, MAIN_HISTORY_D) as i32,
         );
-        // continuation write uses bonus*955/1024 (+88 since i==1) at plane 3.
-        let cont_write = (bonus * 955 / 1024 * conthist_bonuses()[0] / 1024) + 88;
+        // continuation write uses bonus*955/1024 at plane 3, at the first
+        // plane's weight and the multiplier of no positive entry, plus the
+        // near-ply constant since i==1.
+        let cont_write = (bonus * 955 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]
+            / 65536)
+            + params::CONT_NEAR_PLY.get();
         assert_eq!(
             hist.continuation.get_at(ContPlane::new(3), moved, to),
             apply_gravity(cont_pre, cont_write, CONTINUATION_HISTORY_D) as i32,
@@ -1205,6 +1292,7 @@ mod tests {
             depth,
             None,
             false,
+            true,
         );
 
         assert_eq!(
@@ -1250,6 +1338,7 @@ mod tests {
             depth,
             Some(tt_move),
             false,
+            true,
         );
 
         // Best move mainHistory: +bonus*806/1024.
@@ -1264,6 +1353,43 @@ mod tests {
             hist.main.get(us, other),
             apply_gravity(other_main_pre, -actual_malus, MAIN_HISTORY_D) as i32,
         );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn off_the_pv_the_best_moves_bonus_grows_with_the_moves_searched() {
+        let pos = simple_pos();
+        let stack = fresh_stack(9);
+        let bp = Piece::new(PieceKind::Pawn, Color::Black);
+        let best = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
+        let bk = Piece::new(PieceKind::King, Color::Black);
+        let other = Move::make(Square::new(4, 8).unwrap(), Square::new(3, 8).unwrap(), bk);
+        let depth = 5;
+        let bonus = (128 * depth - 77).min(1529) + stack[7].stat_score / 32;
+        let us = pos.side_to_move();
+        for (pv_node, expected_bonus) in [(true, bonus), (false, bonus + bonus * 2 / 256)] {
+            let mut hist = WorkerHistories::new();
+            let pre = hist.main.get(us, best) as i16;
+            update_all_stats(
+                &mut hist,
+                &pos,
+                &stack,
+                8,
+                best,
+                None,
+                &[Some(other)],
+                &[Some(other)],
+                depth,
+                None,
+                false,
+                pv_node,
+            );
+            assert_eq!(
+                hist.main.get(us, best),
+                apply_gravity(pre, expected_bonus * 806 / 1024, MAIN_HISTORY_D) as i32,
+                "pv_node {pv_node}",
+            );
+        }
     }
 
     #[cfg_attr(miri, ignore)]
@@ -1304,6 +1430,7 @@ mod tests {
             depth,
             None,
             false,
+            true,
         );
 
         assert_eq!(
@@ -1347,7 +1474,8 @@ mod tests {
         let malus = (882 * depth - 204).min(2122);
 
         // (ss-1) continuation write: pc=prev_piece, to=prev_sq, plane from
-        // (ss-2).cont_hist (=5), i==1 weight 1157, +88.
+        // (ss-2).cont_hist (=5), at the first plane's weight and multiplier,
+        // plus the near-ply constant.
         let pre = hist
             .continuation
             .get_at(ContPlane::new(5), prev_piece, prev_sq) as i16;
@@ -1364,9 +1492,12 @@ mod tests {
             depth,
             None,
             false,
+            true,
         );
 
-        let write = (-malus * 616 / 1024 * conthist_bonuses()[0] / 1024) + 88;
+        let write = (-malus * 616 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]
+            / 65536)
+            + params::CONT_NEAR_PLY.get();
         assert_eq!(
             hist.continuation
                 .get_at(ContPlane::new(5), prev_piece, prev_sq),
@@ -1397,9 +1528,15 @@ mod tests {
         stack[ss - 1].current_move = Some(Move::make(Square::new(4, 4).unwrap(), to, bp));
         stack[ss - 2].cont_corr = ContinuationCorrectionHistory::plane_index(bp, to);
         stack[ss - 4].cont_corr = ContinuationCorrectionHistory::plane_index(bp, to);
+        let six_plane = ContinuationCorrectionHistory::plane_index(
+            Piece::new(PieceKind::Silver, Color::White),
+            to,
+        );
+        stack[ss - 6].cont_corr = six_plane;
 
         let us = pos2.side_to_move();
         let bonus = 200;
+        let six_pre = hist.continuation_correction.get_at(six_plane, bp, to) as i16;
 
         let pawn_pre = hist
             .shared
@@ -1455,6 +1592,11 @@ mod tests {
         assert_eq!(
             hist.continuation_correction.get_at(plane, bp, to),
             after_63 as i32,
+        );
+        // The plane six plies back takes its own share.
+        assert_eq!(
+            hist.continuation_correction.get_at(six_plane, bp, to),
+            apply_gravity(six_pre, bonus * 35 / 128, CORRECTION_HISTORY_D) as i32,
         );
     }
 

@@ -382,6 +382,16 @@ impl ButterflyHistory {
         self.table.iter_mut().flatten().for_each(|e| *e = v);
     }
 
+    /// Scale every entry by `share / 1024`, rounding toward zero. A share of at
+    /// most 1024 keeps every entry inside its bound.
+    pub fn decay(&mut self, share: i32) {
+        debug_assert!((0..=1024).contains(&share));
+        self.table
+            .iter_mut()
+            .flatten()
+            .for_each(|e| *e = (i32::from(*e) * share / 1024) as i16);
+    }
+
     /// The quiet-move history for `m` played by `us`. `0` for the zero-filled
     /// table.
     pub fn get(&self, us: Color, m: Move) -> i32 {
@@ -1214,6 +1224,26 @@ mod plane_tests {
     }
     fn to() -> Square {
         Square::new(4, 3).unwrap()
+    }
+
+    /// The decay scales each entry, both sides', rounding toward zero.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn the_main_history_decays_every_entry_toward_zero() {
+        let mut main = ButterflyHistory::new();
+        let up = Move::make(Square::new(4, 4).unwrap(), to(), bp());
+        let wp = Piece::new(PieceKind::Pawn, Color::White);
+        let down = Move::make(Square::new(4, 2).unwrap(), to(), wp);
+        main.update(Color::Black, up, 1000);
+        main.update(Color::White, down, -1000);
+        let (b, w) = (main.get(Color::Black, up), main.get(Color::White, down));
+        assert!(b > 0 && w < 0);
+        main.decay(729);
+        assert_eq!(main.get(Color::Black, up), b * 729 / 1024);
+        assert_eq!(main.get(Color::White, down), w * 729 / 1024);
+        main.decay(0);
+        assert_eq!(main.get(Color::Black, up), 0);
+        assert_eq!(main.get(Color::White, down), 0);
     }
 
     /// A borrowed plane is part of the table's own block, so a continuation

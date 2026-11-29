@@ -83,12 +83,22 @@ macro_rules! search_params {
 search_params! {
     /// Razoring: the margin below alpha at depth 0, before the depth term.
     RAZOR_BASE = b"razor_base", 0..=2000;
-    /// Razoring: the margin's coefficient on the squared depth.
+    /// Razoring: the margin per ply of depth.
     RAZOR_DEPTH = b"razor_depth", 0..=1000;
-    /// Futility pruning: the per-ply margin with a transposition-table hit. The
-    /// margin without one is this less `futility_tt_miss`, at most 39, so the
-    /// floor keeps it positive.
+    /// Futility pruning: the per-ply margin with a transposition-table hit at
+    /// depth 0, before `futility_mult_depth` per ply raises it to at most
+    /// `futility_mult_max`. The margin without a hit is this less
+    /// `futility_tt_miss`, at most 39, so the floor keeps it positive.
     FUTILITY_MULT = b"futility_mult", 40..=500;
+    /// Futility pruning: how much the per-ply margin grows with each ply of
+    /// depth.
+    FUTILITY_MULT_DEPTH = b"futility_mult_depth", 0..=100;
+    /// Futility pruning: the ceiling of the per-ply margin with a hit. The floor
+    /// keeps the margin without one positive, as `futility_mult`'s does.
+    FUTILITY_MULT_MAX = b"futility_mult_max", 40..=2000;
+    /// Futility pruning: the weight of beta in the value returned, in 1024ths;
+    /// the static evaluation takes the rest.
+    FUTILITY_BETA_WEIGHT = b"futility_beta_weight", 0..=1024;
     /// Null-move pruning: how far the static evaluation may sit below beta,
     /// before the depth and improving terms, for the null move to be tried.
     NMP_MARGIN = b"nmp_margin", 0..=2000;
@@ -108,9 +118,6 @@ search_params! {
     /// Late-move reduction: the constant term of the base reduction, in
     /// 1024ths of a ply.
     LMR_BASE = b"lmr_base", -5000..=10000;
-    /// Late-move reduction: the weight of the window's width against the root
-    /// window's, subtracted from the base reduction.
-    LMR_DELTA = b"lmr_delta", 0..=5000;
     /// Late-move reduction: the extra reduction at a cut node, in 1024ths of a
     /// ply.
     LMR_CUT_NODE = b"lmr_cut_node", 0..=10000;
@@ -161,10 +168,14 @@ search_params! {
     /// it at most the node's own.
     SINGULAR_DEPTH_DIV = b"singular_depth_div", 1024..=8192;
     /// Quiet-move pruning at shallow depth: the divisor of the history added
-    /// to the reduced depth. The history sum stays under 2^17 in magnitude,
-    /// so the floor keeps the reduced depth's square, and the SEE threshold it
-    /// sets, inside `i32`.
+    /// to the reduced depth at depth 8, before `lmr_history_div_depth` times
+    /// the squared distance of the depth, capped at 16, from 8 is added to it.
+    /// The history sum stays under 2^17 in magnitude, so the floor keeps the
+    /// reduced depth small; the SEE threshold it sets is squared in `i64`.
     LMR_HISTORY_DIV = b"lmr_history_div", 100..=100000;
+    /// Quiet-move pruning at shallow depth: how fast the history's divisor
+    /// grows away from depth 8.
+    LMR_HISTORY_DIV_DEPTH = b"lmr_history_div_depth", 0..=1000;
     /// Late-move reduction: the divisor of the correction value's magnitude
     /// taken off the reduction. The floor keeps the reduction small enough
     /// that its all-node scaling stays inside `i32`.
@@ -265,13 +276,18 @@ search_params! {
     /// Null-move pruning: the depth from which a null-move cutoff is verified
     /// by a reduced search of the node itself.
     NMP_VERIFY_DEPTH = b"nmp_verify_depth", 0..=256;
+    /// Null-move pruning: how much each null-move cutoff already taken by a
+    /// sibling node on the same ply lowers the evaluation the null move needs.
+    NMP_FAIL_HIGH = b"nmp_fail_high", 0..=500;
+    /// Null-move pruning: the lowest beta at which the null move is tried.
+    NMP_MIN_BETA = b"nmp_min_beta", -40000..=0;
+    /// Null-move pruning: the divisor of the evaluation's margin over beta
+    /// added to the reduction. The floor keeps that term under 200 plies.
+    NMP_EVAL_DIV = b"nmp_eval_div", 64..=4096;
     /// Internal iterative reduction: the depth from which a node without a
     /// transposition-table move is searched a ply shallower. At least 2, so the
     /// reduced node is still a full-width one.
     IIR_MIN_DEPTH = b"iir_min_depth", 2..=256;
-    /// Internal iterative reduction: the largest reduction of the move into the
-    /// node with which it still applies.
-    IIR_MAX_PRIOR_REDUCTION = b"iir_max_prior_reduction", -10..=64;
     /// The prior reduction from which a node whose opponent's evaluation did not
     /// worsen is searched a ply deeper.
     HINDSIGHT_EXTEND = b"hindsight_extend", 0..=64;
@@ -296,6 +312,10 @@ search_params! {
     /// The transposition-table cutoff: the depth above which an entry cuts a
     /// node whose kind does not match the bound.
     TT_CUTOFF_DEPTH = b"tt_cutoff_depth", 0..=256;
+    /// The transposition-table cutoff: the depth from which the cutoff is taken
+    /// only when the entry of the position after the stored move agrees with
+    /// it. `0` takes every cutoff unchecked.
+    TT_CHILD_PROBE_DEPTH = b"tt_child_probe_depth", 0..=256;
     /// Move-count pruning: the constant term of the move count past which the
     /// remaining quiet moves are skipped, before the squared depth.
     MOVE_COUNT_PRUNE_BASE = b"move_count_prune_base", 0..=100;
@@ -315,6 +335,9 @@ search_params! {
     /// SEE pruning of a capture or check: the weight of its capture history in
     /// the threshold, in 1024ths.
     CAPTURE_SEE_HISTORY = b"capture_see_history", 0..=1024;
+    /// SEE pruning of a capture or check: the floor of the threshold's margin.
+    /// A margin below zero asks a capture with a poor history for a gain.
+    CAPTURE_SEE_FLOOR = b"capture_see_floor", -10000..=0;
     /// Quiet-move pruning at shallow depth: the continuation and pawn history
     /// per ply of depth below which a quiet move is skipped.
     CONT_HISTORY_PRUNE = b"cont_history_prune", -20000..=0;
@@ -323,9 +346,6 @@ search_params! {
     MAIN_HISTORY_PRUNE = b"main_history_prune", 0..=256;
     /// Quiet-move futility pruning: the margin's constant term.
     QUIET_FUTILITY_BASE = b"quiet_futility_base", -1000..=1000;
-    /// Quiet-move futility pruning: the margin added while the node has no
-    /// best move.
-    QUIET_FUTILITY_NO_BEST = b"quiet_futility_no_best", 0..=1000;
     /// Quiet-move futility pruning: the margin added when the static evaluation
     /// is above alpha.
     QUIET_FUTILITY_EVAL = b"quiet_futility_eval", 0..=1000;
@@ -351,6 +371,11 @@ search_params! {
     /// The share of the base reduction added when the evaluation does not
     /// improve, in 512ths.
     LMR_NOT_IMPROVING = b"lmr_not_improving", 0..=1024;
+    /// The reduction taken off at a PV node, before the move is made.
+    LMR_PV_NODE = b"lmr_pv_node", 0..=5000;
+    /// A quiet move: the reduction added per point alpha sits above the static
+    /// evaluation, with the gap clamped to `-64..=96`.
+    LMR_ALPHA_EVAL = b"lmr_alpha_eval", 0..=100;
     /// The reduction added at a node on a transposition-table PV, before the
     /// move is made.
     LMR_TTPV = b"lmr_ttpv", 0..=5000;
@@ -461,11 +486,8 @@ search_params! {
     /// ply.
     TRIPLE_EXT_LATE_PLY = b"triple_ext_late_ply", 0..=1000;
     /// The extension, negative, of a transposition-table move that is not
-    /// singular while its stored value is at least beta.
+    /// singular while its stored value is at least beta, or at a cut node.
     NEG_EXT_TT_FAIL_HIGH = b"neg_ext_tt_fail_high", -10..=0;
-    /// The extension, negative, of a transposition-table move that is not
-    /// singular at a cut node.
-    NEG_EXT_CUT_NODE = b"neg_ext_cut_node", -10..=0;
 
     // The history updates. Every bonus that reaches a continuation-history update
     // stays under 2^20 in magnitude and every weight it meets there under 2048, so
@@ -484,6 +506,9 @@ search_params! {
     /// The best move's history bonus: the divisor of the parent's statistics
     /// score added to it.
     STAT_BONUS_PARENT_DIV = b"stat_bonus_parent_div", 8..=1024;
+    /// The best move's history bonus off the PV: its growth per move searched
+    /// besides it, in 65536ths of the bonus. At most 32 moves are counted.
+    STAT_BONUS_SEARCHED = b"stat_bonus_searched", 0..=4096;
     /// The other moves' history malus: per ply of depth.
     STAT_MALUS_DEPTH = b"stat_malus_depth", 0..=2048;
     /// The other moves' history malus: the constant term.
@@ -507,11 +532,14 @@ search_params! {
     LOW_PLY_BONUS = b"low_ply_bonus", 0..=2048;
     /// A quiet update: the continuation histories' share, in 1024ths.
     CONT_BONUS = b"cont_bonus", 0..=2048;
-    /// A quiet update: the pawn history's share of a positive bonus, in
-    /// 1024ths.
+    /// A quiet update: the pawn history's share of a bonus above
+    /// `pawn_bonus_split`, in 1024ths.
     PAWN_BONUS = b"pawn_bonus", 0..=2048;
-    /// A quiet update: the pawn history's share of a malus, in 1024ths.
+    /// A quiet update: the pawn history's share of any other bonus, in 1024ths.
     PAWN_MALUS = b"pawn_malus", 0..=2048;
+    /// A quiet update: the bonus above which the pawn history takes the
+    /// `pawn_bonus` share.
+    PAWN_BONUS_SPLIT = b"pawn_bonus_split", -1000..=1000;
     /// A continuation-history update: the weight of the plane 1 ply back,
     /// in 1024ths.
     CONT_WEIGHT_1 = b"cont_weight_1", 0..=2048;
@@ -524,21 +552,28 @@ search_params! {
     /// A continuation-history update: the weight of the plane 4 plies back,
     /// in 1024ths.
     CONT_WEIGHT_4 = b"cont_weight_4", 0..=2048;
-    /// A continuation-history update: the weight of the plane 5 plies back,
-    /// in 1024ths.
-    CONT_WEIGHT_5 = b"cont_weight_5", 0..=2048;
     /// A continuation-history update: the weight of the plane 6 plies back,
     /// in 1024ths.
     CONT_WEIGHT_6 = b"cont_weight_6", 0..=2048;
+    /// A continuation-history update: the multiplier, in 64ths, of the weight
+    /// of a plane when none of the planes updated so far, itself included,
+    /// held a positive entry. The products are taken in `i64`.
+    CONT_MULT_0 = b"cont_mult_0", 0..=1024;
+    /// The multiplier when one of them did.
+    CONT_MULT_1 = b"cont_mult_1", 0..=1024;
+    /// The multiplier when two did.
+    CONT_MULT_2 = b"cont_mult_2", 0..=1024;
+    /// The multiplier when three did.
+    CONT_MULT_3 = b"cont_mult_3", 0..=1024;
+    /// The multiplier when four did.
+    CONT_MULT_4 = b"cont_mult_4", 0..=1024;
+    /// The multiplier when all five did.
+    CONT_MULT_5 = b"cont_mult_5", 0..=1024;
     /// A continuation-history update: the constant added to the plane one ply
     /// back.
     CONT_NEAR_PLY = b"cont_near_ply", -1000..=1000;
     /// A transposition-table cutoff by a quiet move: its history bonus per ply.
     TT_CUT_BONUS_DEPTH = b"tt_cut_bonus_depth", 0..=1024;
-    /// A transposition-table cutoff by a quiet move: the bonus's constant term.
-    TT_CUT_BONUS_OFFSET = b"tt_cut_bonus_offset", -1000..=1000;
-    /// A transposition-table cutoff by a quiet move: the bonus's cap.
-    TT_CUT_BONUS_MAX = b"tt_cut_bonus_max", 0..=4096;
     /// A transposition-table cutoff: the parent's move count up to which the
     /// parent's quiet move is penalised.
     TT_CUT_PARENT_MOVE_COUNT = b"tt_cut_parent_move_count", 0..=600;
@@ -557,8 +592,10 @@ search_params! {
     MULTICUT_TT_MOVE_BASE = b"multicut_tt_move_base", -4096..=0;
     /// Multi-cut: the TT-move history's update, per ply of depth.
     MULTICUT_TT_MOVE_DEPTH = b"multicut_tt_move_depth", 0..=1000;
-    /// Multi-cut: the TT-move history's update, its floor.
-    MULTICUT_TT_MOVE_MIN = b"multicut_tt_move_min", -8192..=0;
+    /// Multi-cut outside check: the share of the excluded search's margin over
+    /// the static evaluation added to the correction history, in 1024ths,
+    /// before the clamp.
+    MULTICUT_CORRECTION = b"multicut_correction", 0..=4096;
     /// A node that fails low after a capture: the capture history's bonus for
     /// that capture.
     PRIOR_CAPTURE_BONUS = b"prior_capture_bonus", 0..=4096;
@@ -620,8 +657,13 @@ search_params! {
     CORR_MINOR = b"corr_minor", 0..=16384;
     /// The correction value: the weight of each side's non-pawn channel.
     CORR_NON_PAWN = b"corr_non_pawn", 0..=16384;
-    /// The correction value: the continuation-correction weight.
+    /// The correction value: the continuation-correction weight of the planes
+    /// two and four plies back.
     CORR_CONT = b"corr_cont", 0..=16384;
+    /// The correction value: the continuation-correction weight of the plane
+    /// six plies back. With its reading the correction value still stays
+    /// under 2^27.
+    CORR_CONT_6 = b"corr_cont_6", 0..=16384;
     /// The correction value: the continuation reading without a previous
     /// move. At most the two readings it stands for.
     CORR_CONT_NO_MOVE = b"corr_cont_no_move", 0..=2048;
@@ -634,6 +676,8 @@ search_params! {
     CORR_UPDATE_CONT_2 = b"corr_update_cont_2", 0..=512;
     /// A correction update: the share of the plane four plies back, in 128ths.
     CORR_UPDATE_CONT_4 = b"corr_update_cont_4", 0..=512;
+    /// A correction update: the share of the plane six plies back, in 128ths.
+    CORR_UPDATE_CONT_6 = b"corr_update_cont_6", 0..=512;
     /// The correction bonus per ply and unit of error with a best move, in
     /// 128ths. The ceiling keeps the product inside `i32`.
     CORR_BONUS_BEST = b"corr_bonus_best", 0..=64;
@@ -644,6 +688,9 @@ search_params! {
     /// The main history's value on a cleared table. Every init is inside its
     /// table's bound.
     MAIN_HISTORY_INIT = b"main_history_init", -2000..=2000;
+    /// The share of every main-history entry kept at the start of each search,
+    /// in 1024ths.
+    MAIN_HISTORY_DECAY = b"main_history_decay", 0..=1024;
     /// The capture history's value on a cleared table.
     CAPTURE_HISTORY_INIT = b"capture_history_init", -5000..=5000;
     /// The continuation history's value on a cleared table.
