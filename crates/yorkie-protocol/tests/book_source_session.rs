@@ -93,6 +93,86 @@ fn each_book_reply_names_the_book_it_came_from() {
     }
 }
 
+/// The `info string` lines of `out` that report a book's load.
+fn book_reports(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter(|l| l.contains("book loaded : ") || l.contains("book load failed : "))
+        .collect()
+}
+
+/// The readiness handshake reports the yorkie book first and the `.ybb` book
+/// after it, the order a game probes them in, and the `.ybb` report names its
+/// file without the directory. Every build prints both.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn isready_reports_the_yorkie_book_then_the_ybb_book_by_name() {
+    let _session = serial_session();
+    stage_configured_eval_dir();
+    let dir = TempDir::new("book-reports");
+    let (yorkie, ybb) = stage_books(&dir);
+
+    let out = drive_with_books("isready\nquit\n", TEST_BOOK_SEED, &ybb, &[(&yorkie, 1)]);
+    assert!(out.contains("readyok\n"), "{out}");
+    assert_eq!(
+        book_reports(&out),
+        [
+            "info string yorkie book loaded : 1 shared + 0 path-dependent entries",
+            "info string ybb book loaded : user_book1.ybb, 1 positions",
+        ],
+        "{out}"
+    );
+}
+
+/// A `.ybb` book that fails to open is reported by its file name and the
+/// reason, after the yorkie book, and the session is still ready.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn a_ybb_book_that_fails_to_load_is_reported_by_name() {
+    let _session = serial_session();
+    stage_configured_eval_dir();
+    let dir = TempDir::new("book-reports-ybb-fail");
+    let (yorkie, ybb) = stage_books(&dir);
+    std::fs::write(&ybb, b"not a book").expect("overwrite the .ybb book");
+
+    let out = drive_with_books("isready\nquit\n", TEST_BOOK_SEED, &ybb, &[(&yorkie, 1)]);
+    assert!(out.contains("readyok\n"), "{out}");
+    let reports = book_reports(&out);
+    assert_eq!(reports.len(), 2, "{out}");
+    assert_eq!(
+        reports[0], "info string yorkie book loaded : 1 shared + 0 path-dependent entries",
+        "{out}"
+    );
+    let reason = reports[1]
+        .strip_prefix("info string ybb book load failed : user_book1.ybb, ")
+        .unwrap_or_else(|| panic!("no .ybb failure line in:\n{out}"));
+    assert!(!reason.is_empty(), "{out}");
+}
+
+/// A yorkie book that fails to load refuses the handshake, and the
+/// `.ybb` book is still loaded and reported ahead of the refusal.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn a_failed_yorkie_book_still_loads_the_ybb_book() {
+    let _session = serial_session();
+    stage_configured_eval_dir();
+    let dir = TempDir::new("book-reports-yorkie-fail");
+    let (yorkie, ybb) = stage_books(&dir);
+    std::fs::write(&yorkie, b"not a book").expect("overwrite the yorkie book");
+
+    let out = drive_with_books("isready\nquit\n", TEST_BOOK_SEED, &ybb, &[(&yorkie, 1)]);
+    assert!(!out.contains("readyok\n"), "{out}");
+    let reports = book_reports(&out);
+    assert_eq!(reports.len(), 2, "{out}");
+    assert_eq!(
+        reports[0], "info string ybb book loaded : user_book1.ybb, 1 positions",
+        "{out}"
+    );
+    assert!(
+        reports[1].starts_with("info string yorkie book load failed : "),
+        "{out}"
+    );
+}
+
 /// With no book loaded no reply names one, whatever the build prints.
 #[cfg_attr(miri, ignore)]
 #[test]

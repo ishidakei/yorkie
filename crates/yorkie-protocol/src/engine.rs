@@ -1401,6 +1401,9 @@ impl<P: EngineSink> Engine<P> {
     /// `no_book`, an unsupported format, or an open failure all leave that name
     /// out of the list without panicking; a `.db` whose file is absent falls
     /// back to the `.ybb` sibling with the reference's fallback info string.
+    /// Each file opened is reported by its name, without the directory: as
+    /// `ybb book loaded : <file name>, <n> positions`, or as `ybb book load
+    /// failed : <file name>, <reason>`.
     fn reload_book(&mut self) -> io::Result<()> {
         let book_file = self.settings.book_file();
         let book_dir = self.settings.book_dir();
@@ -1472,17 +1475,26 @@ impl<P: EngineSink> Engine<P> {
             } else {
                 Book::open_in_memory(&resolved)
             };
+            // The report names the file without its directory, which the
+            // configuration already says.
+            let file_name = resolved.file_name().map_or(resolved.as_path(), Path::new);
             let mut out = TextWriter::new(&mut bytes);
             match opened {
                 Ok(book) => {
                     let count = book.record_count();
                     books.push(book);
-                    out.bytes(b"book loaded : ").u64(count).bytes(b" positions");
+                    out.bytes(b"ybb book loaded : ")
+                        .path(file_name)
+                        .bytes(b", ")
+                        .u64(count)
+                        .bytes(b" positions");
                 }
                 Err(e) => {
                     // Mirrors the reference's open/validate failure → this name is left
                     // out of the priority list.
-                    out.bytes(b"book load failed : ");
+                    out.bytes(b"ybb book load failed : ")
+                        .path(file_name)
+                        .bytes(b", ");
                     e.write_message(|fragment| {
                         out.bytes(fragment);
                     });
@@ -1660,9 +1672,14 @@ impl<P: EngineSink> Engine<P> {
         // here, so the policy is in force before the first page of it is
         // touched.
         self.place_transposition_table()?;
-        // Load / reload the opening book (the reference does this in `isready`).
+        // Load / reload the opening books (the reference does this in
+        // `isready`), the yorkie book first: their reports then read in the
+        // order a game probes the books. The two loads share nothing, and the
+        // `.ybb` book is loaded whether or not a yorkie book failed, so the
+        // refusal is held back until it has been.
+        let yorkie_failure = self.load_yorkie_books()?;
         self.reload_book()?;
-        if let Some((path, reason)) = self.load_yorkie_books()? {
+        if let Some((path, reason)) = yorkie_failure {
             return Ok(ReadyOutcome::YorkieBookFailed(path, reason));
         }
         let path = self.evaluation_file_path();
