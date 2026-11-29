@@ -550,7 +550,6 @@ pub fn update_all_stats(
     depth: i32,
     tt_move: Option<Move>,
     prior_capture: bool,
-    pv_node: bool,
 ) {
     let moved_piece = best_move.moved_piece_after();
     let prev = &stack[ss - 1];
@@ -561,13 +560,14 @@ pub fn update_all_stats(
         + prev.stat_score / params::STAT_BONUS_PARENT_DIV.get();
     let malus = (params::STAT_MALUS_DEPTH.get() * depth + params::STAT_MALUS_OFFSET.get())
         .min(params::STAT_MALUS_MAX.get());
-    // Off the PV the bonus grows with the moves searched besides the best one,
-    // `stat_bonus_searched` 65536ths of it per move.
-    if !pv_node {
-        let searched = (quiets_searched.len() + captures_searched.len()) as i64;
-        bonus += (i64::from(bonus) * searched * i64::from(params::STAT_BONUS_SEARCHED.get())
-            / 65536) as i32;
-    }
+    // The bonus grows with the moves searched besides the best one,
+    // `stat_bonus_searched` 65536ths of it per move. The reference multiplies a
+    // negative bonus as an unsigned 64-bit number and truncates the quotient
+    // back to 32 bits, which rounds it toward negative infinity: the floor
+    // division here is that quotient.
+    let searched = (quiets_searched.len() + captures_searched.len()) as i64;
+    bonus += (i64::from(bonus) * searched * i64::from(params::STAT_BONUS_SEARCHED.get()))
+        .div_euclid(65536) as i32;
 
     if !is_capture(pos, best_move) {
         update_quiet_histories(
@@ -883,7 +883,7 @@ mod tests {
             hist.continuation.get_at(last_plane, bs, to),
             continuation_init() as i32
         );
-        // correctionHistory init 0 across all four channels and both colors.
+        // correctionHistory init -5 across all four channels and both colors.
         for &color in &[Color::Black, Color::White] {
             for &ch in &[
                 CorrChannel::Pawn,
@@ -891,8 +891,8 @@ mod tests {
                 CorrChannel::NonPawnWhite,
                 CorrChannel::NonPawnBlack,
             ] {
-                assert_eq!(hist.shared.correction_get(0, color, ch), 0);
-                assert_eq!(hist.shared.correction_get(0xFFFF, color, ch), 0);
+                assert_eq!(hist.shared.correction_get(0, color, ch), -5);
+                assert_eq!(hist.shared.correction_get(0xFFFF, color, ch), -5);
             }
         }
         // continuationCorrectionHistory init 6, sentinel and a deep plane.
@@ -1292,7 +1292,6 @@ mod tests {
             depth,
             None,
             false,
-            true,
         );
 
         assert_eq!(
@@ -1320,6 +1319,8 @@ mod tests {
         let depth = 5;
         let tt_move = best; // bestMove == ttMove ⇒ +353 in the bonus.
         let bonus = (128 * depth - 77).min(1529) + 353 + stack[ss - 1].stat_score / 32;
+        // One other move was searched, so the bonus grows by a 256th.
+        let bonus = bonus + bonus / 256;
         let malus = (882 * depth - 204).min(2122);
 
         let us = pos.side_to_move();
@@ -1338,7 +1339,6 @@ mod tests {
             depth,
             Some(tt_move),
             false,
-            true,
         );
 
         // Best move mainHistory: +bonus*806/1024.
@@ -1357,17 +1357,22 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn off_the_pv_the_best_moves_bonus_grows_with_the_moves_searched() {
+    fn the_best_moves_bonus_grows_with_the_moves_searched_rounded_down() {
         let pos = simple_pos();
-        let stack = fresh_stack(9);
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let best = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
         let bk = Piece::new(PieceKind::King, Color::Black);
         let other = Move::make(Square::new(4, 8).unwrap(), Square::new(3, 8).unwrap(), bk);
         let depth = 5;
-        let bonus = (128 * depth - 77).min(1529) + stack[7].stat_score / 32;
         let us = pos.side_to_move();
-        for (pv_node, expected_bonus) in [(true, bonus), (false, bonus + bonus * 2 / 256)] {
+        // A parent statistics score of 0 leaves the bonus positive; one of
+        // -60000 makes it -1312, whose growth over two moves, -10.25, rounds
+        // down to -11 rather than toward zero.
+        for (parent_stat, expected_bonus) in [(0, 563 + 563 * 2 / 256), (-60000, -1312 - 11)] {
+            let mut stack = fresh_stack(9);
+            stack[7].stat_score = parent_stat;
+            let bonus = (128 * depth - 77).min(1529) + parent_stat / 32;
+            assert_eq!(bonus, if parent_stat == 0 { 563 } else { -1312 });
             let mut hist = WorkerHistories::new();
             let pre = hist.main.get(us, best) as i16;
             update_all_stats(
@@ -1382,12 +1387,11 @@ mod tests {
                 depth,
                 None,
                 false,
-                pv_node,
             );
             assert_eq!(
                 hist.main.get(us, best),
                 apply_gravity(pre, expected_bonus * 806 / 1024, MAIN_HISTORY_D) as i32,
-                "pv_node {pv_node}",
+                "parent statistics score {parent_stat}",
             );
         }
     }
@@ -1430,7 +1434,6 @@ mod tests {
             depth,
             None,
             false,
-            true,
         );
 
         assert_eq!(
@@ -1492,7 +1495,6 @@ mod tests {
             depth,
             None,
             false,
-            true,
         );
 
         let write = (-malus * 616 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]

@@ -36,7 +36,7 @@ probcut_margin = 224
 # TT ProbCut at the head of the move loop: beta + this.
 small_probcut_margin = 416
 
-# Singular beta = ttValue - (this + 66 * off-PV ttPv) * depth / 55.
+# Singular beta = ttValue - (this + 66 * off-PV ttPv) * depth / singular_margin_div.
 singular_margin = 60
 
 # LMR base reduction: ... + lmr_base.
@@ -54,6 +54,10 @@ qs_futility_margin = 328
 # Quiescence search SEE threshold for a capture.
 qs_see_margin = -73
 
+# Quiescence search: a stand pat at or above beta returns
+# (this * eval + (1024 - this) * beta) / 1024.
+qs_stand_pat_weight = 441
+
 # Aspiration window half-width before the score-spread term.
 aspiration_delta = 5
 
@@ -64,8 +68,9 @@ aspiration_delta = 5
 # Aspiration half-width: aspiration_delta + |mean squared score| / this.
 aspiration_spread_div = 9000
 
-# Aspiration window: each fail adds delta * 1024 / this to the half-width.
-aspiration_widen_div = 3072
+# Aspiration window: each fail adds delta * this / 128 to the half-width,
+# and at least 1.
+aspiration_widen = 47
 
 # Aspiration loop: depth - 3 * (search-again count + 1) * 1024 / this.
 search_again_div = 4096
@@ -161,7 +166,8 @@ hindsight_reduce = 2
 hindsight_eval_sum = 173
 probcut_improving = 61
 probcut_min_depth = 3
-probcut_reduction = 4
+probcut_reduction = 3
+probcut_reduction_improving = 2
 small_probcut_depth = 4
 tt_cutoff_depth = 5
 tt_child_probe_depth = 7
@@ -172,7 +178,6 @@ capture_futility_history = 131
 capture_futility_max_depth = 7
 capture_see_depth = 167
 capture_see_history = 34
-capture_see_floor = -1024
 cont_history_prune = -4097
 main_history_prune = 71
 quiet_futility_base = 164
@@ -202,6 +207,9 @@ lmr_cutoff_many = 1124
 lmr_cutoff_all_node = 1042
 lmr_tt_move = 2239
 lmr_capture_stat = 863
+lmr_stat_main = 2252
+lmr_stat_cont_1 = 1126
+lmr_stat_cont_2 = 1093
 lmr_stat_score = 428
 lmr_all_node = 273
 lmr_all_node_offset = 260
@@ -299,7 +307,7 @@ corr_minor = 8620
 corr_non_pawn = 12355
 corr_cont = 7982
 corr_cont_6 = 6307
-corr_cont_no_move = 8
+corr_cont_no_move = 80695
 corr_update_minor = 153
 corr_update_non_pawn = 187
 corr_update_cont_2 = 126
@@ -310,6 +318,7 @@ corr_bonus_no_best = 17
 corr_bonus_scale = 1069
 main_history_init = 0
 main_history_decay = 729
+correction_history_init = -5
 capture_history_init = -678
 continuation_history_init = -523
 cont_correction_init = 6

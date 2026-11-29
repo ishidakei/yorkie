@@ -129,6 +129,9 @@ search_params! {
     /// Quiescence search: the static-exchange threshold below which a capture
     /// is skipped.
     QS_SEE_MARGIN = b"qs_see_margin", -2000..=2000;
+    /// Quiescence search: the weight of the static evaluation in the value a
+    /// stand pat at or above beta returns, in 1024ths; beta takes the rest.
+    QS_STAND_PAT_WEIGHT = b"qs_stand_pat_weight", 0..=1024;
     /// The aspiration window's half-width before the root score's spread is
     /// added. At least one, so each fail widens the window.
     ASPIRATION_DELTA = b"aspiration_delta", 1..=1000;
@@ -143,9 +146,9 @@ search_params! {
     /// mean square. A mean square is at most the infinite score's square, so
     /// the floor keeps the half-width near a million.
     ASPIRATION_SPREAD_DIV = b"aspiration_spread_div", 1000..=100000;
-    /// The aspiration window: each fail widens the half-width by its own
-    /// `1024 / this` (a third at YaneuraOu's value).
-    ASPIRATION_WIDEN_DIV = b"aspiration_widen_div", 1024..=16384;
+    /// The aspiration window: each fail widens the half-width by this many
+    /// 128ths of itself, and by at least one.
+    ASPIRATION_WIDEN = b"aspiration_widen", 1..=1024;
     /// The aspiration loop: a root depth searched again is shallower by
     /// `3 * (repeats + 1) * 1024 / this` plies (three quarters a repeat at
     /// YaneuraOu's value).
@@ -301,11 +304,14 @@ search_params! {
     /// most 100, below `probcut_margin`'s floor.
     PROBCUT_IMPROVING = b"probcut_improving", 0..=100;
     /// ProbCut: the depth from which it applies. At least 3, so with the
-    /// largest reduction the depth it stores is at least -1.
+    /// largest reduction, five plies, the depth it stores is at least -1.
     PROBCUT_MIN_DEPTH = b"probcut_min_depth", 3..=256;
     /// ProbCut: how many plies shallower than the node the verification search
-    /// is.
-    PROBCUT_REDUCTION = b"probcut_reduction", 1..=5;
+    /// is when the evaluation does not improve.
+    PROBCUT_REDUCTION = b"probcut_reduction", 1..=3;
+    /// ProbCut: how many plies shallower still the verification search is when
+    /// the evaluation improves.
+    PROBCUT_REDUCTION_IMPROVING = b"probcut_reduction_improving", 0..=2;
     /// The transposition-table ProbCut: how much shallower than the node the
     /// stored lower bound may be.
     SMALL_PROBCUT_DEPTH = b"small_probcut_depth", 0..=64;
@@ -335,9 +341,6 @@ search_params! {
     /// SEE pruning of a capture or check: the weight of its capture history in
     /// the threshold, in 1024ths.
     CAPTURE_SEE_HISTORY = b"capture_see_history", 0..=1024;
-    /// SEE pruning of a capture or check: the floor of the threshold's margin.
-    /// A margin below zero asks a capture with a poor history for a gain.
-    CAPTURE_SEE_FLOOR = b"capture_see_floor", -10000..=0;
     /// Quiet-move pruning at shallow depth: the continuation and pawn history
     /// per ply of depth below which a quiet move is skipped.
     CONT_HISTORY_PRUNE = b"cont_history_prune", -20000..=0;
@@ -414,6 +417,16 @@ search_params! {
     /// A capture's statistics score: the weight of the captured piece's value,
     /// in 128ths. At the ceiling the score stays under 2^17.
     LMR_CAPTURE_STAT = b"lmr_capture_stat", 0..=4096;
+    /// A quiet move's statistics score: the main history's weight, in 1024ths.
+    /// With the two below at their ceilings too the score stays under 2^17,
+    /// as a capture's does.
+    LMR_STAT_MAIN = b"lmr_stat_main", 0..=4096;
+    /// A quiet move's statistics score: the weight of the continuation history
+    /// one ply back, in 1024ths.
+    LMR_STAT_CONT_1 = b"lmr_stat_cont_1", 0..=1536;
+    /// A quiet move's statistics score: the weight of the continuation history
+    /// two plies back, in 1024ths.
+    LMR_STAT_CONT_2 = b"lmr_stat_cont_2", 0..=1536;
     /// The weight of the move's statistics score taken off the reduction, in
     /// 4096ths.
     LMR_STAT_SCORE = b"lmr_stat_score", 0..=2000;
@@ -650,8 +663,9 @@ search_params! {
     /// The evaluation-change update: the pawn history's factor.
     EVAL_DIFF_PAWN = b"eval_diff_pawn", 0..=100;
     /// The correction value: the pawn channel's weight. Each channel's entry is
-    /// under 1024 in magnitude, so with every weight at most 16384 the
-    /// correction value stays under 2^27.
+    /// under 1024 in magnitude, so with every weight at most 16384 and the
+    /// reading without a previous move at most 2^20 the correction value stays
+    /// under 2^27.
     CORR_PAWN = b"corr_pawn", 0..=16384;
     /// The correction value: the minor-piece channel's weight.
     CORR_MINOR = b"corr_minor", 0..=16384;
@@ -664,9 +678,10 @@ search_params! {
     /// six plies back. With its reading the correction value still stays
     /// under 2^27.
     CORR_CONT_6 = b"corr_cont_6", 0..=16384;
-    /// The correction value: the continuation reading without a previous
-    /// move. At most the two readings it stands for.
-    CORR_CONT_NO_MOVE = b"corr_cont_no_move", 0..=2048;
+    /// The correction value: the continuation term without a previous move,
+    /// in the units of the weighted sum, standing for the three weighted
+    /// readings.
+    CORR_CONT_NO_MOVE = b"corr_cont_no_move", 0..=1048576;
     /// A correction update: the minor-piece channel's share, in 128ths.
     CORR_UPDATE_MINOR = b"corr_update_minor", 0..=512;
     /// A correction update: each non-pawn channel's share, in 128ths.
@@ -691,6 +706,8 @@ search_params! {
     /// The share of every main-history entry kept at the start of each search,
     /// in 1024ths.
     MAIN_HISTORY_DECAY = b"main_history_decay", 0..=1024;
+    /// The correction history's value on a cleared table, in every channel.
+    CORRECTION_HISTORY_INIT = b"correction_history_init", -512..=512;
     /// The capture history's value on a cleared table.
     CAPTURE_HISTORY_INIT = b"capture_history_init", -5000..=5000;
     /// The continuation history's value on a cleared table.
@@ -770,23 +787,17 @@ mod scaled_defaults {
     /// quotient of the literal `x / d` it replaces, negative `x` included.
     #[test]
     fn each_small_divisor_at_its_default_is_the_literal() {
-        for (k, d, wide) in [
-            (ASPIRATION_WIDEN_DIV.get(), 3, true),
-            (SEARCH_AGAIN_DIV.get(), 4, false),
-            (NMP_DEPTH_DIV.get(), 3, false),
-            (NMP_VERIFY_DIV.get(), 4, false),
-            (SINGULAR_DEPTH_DIV.get(), 2, false),
-            (MP_GOOD_CAPTURE_SEE_DIV.get(), 18, false),
+        for (k, d) in [
+            (SEARCH_AGAIN_DIV.get(), 4),
+            (NMP_DEPTH_DIV.get(), 3),
+            (NMP_VERIFY_DIV.get(), 4),
+            (SINGULAR_DEPTH_DIV.get(), 2),
+            (MP_GOOD_CAPTURE_SEE_DIV.get(), 18),
         ] {
             assert_eq!(k, 1024 * d);
             let reach = if cfg!(miri) { 100 } else { 100_000 };
             for x in -reach..=reach {
                 assert_eq!(x * 1024 / k, x / d, "{x} / {d}");
-            }
-            if wide {
-                for x in [i64::from(i32::MAX), 1 << 40, -(1 << 40)] {
-                    assert_eq!(x * 1024 / i64::from(k), x / i64::from(d), "{x} / {d}");
-                }
             }
         }
     }

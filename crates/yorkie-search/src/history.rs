@@ -581,10 +581,12 @@ impl CorrChannel {
     }
 }
 
-/// Reference `SharedHistories::clear()` init values: correction entries `0`,
-/// pawn entries the registered `pawn_history_init`, whose range lies inside
-/// `i16`.
-const CORRECTION_INIT: i16 = 0;
+/// Reference `SharedHistories::clear()` init values: correction entries the
+/// registered `correction_history_init`, pawn entries the registered
+/// `pawn_history_init`, both of whose ranges lie inside `i16`.
+pub(crate) fn correction_init() -> i16 {
+    crate::params::CORRECTION_HISTORY_INIT.get() as i16
+}
 fn pawn_init() -> i16 {
     crate::params::PAWN_HISTORY_INIT.get() as i16
 }
@@ -763,11 +765,10 @@ impl SharedHistories {
             #[cfg(feature = "dupstats")]
             pawn_own: true,
         };
-        // The correction fill of `0` is a no-op on a zeroed heap table, but is
-        // written explicitly so every page is first-touched on the (bound)
-        // node, and so static storage an earlier set left values in starts
-        // over.
-        out.fill_correction(CORRECTION_INIT);
+        // Written over every entry so every page is first-touched on the
+        // (bound) node, and so static storage an earlier set left values in
+        // starts over.
+        out.fill_correction(correction_init());
         out.fill_pawn(pawn_init());
         out
     }
@@ -1331,7 +1332,7 @@ mod shared_tests {
         let _ = SharedHistories::new(0);
     }
 
-    /// Init values: pawn `-1238`, correction `0`, across distinct slots.
+    /// Init values: pawn `-1238`, correction `-5`, across distinct slots.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn init_values() {
@@ -1340,8 +1341,8 @@ mod shared_tests {
         assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1238);
         for &color in &[Color::Black, Color::White] {
             for &ch in &CHANNELS {
-                assert_eq!(sh.correction_get(0, color, ch), 0);
-                assert_eq!(sh.correction_get(0xFFFF, color, ch), 0);
+                assert_eq!(sh.correction_get(0, color, ch), -5);
+                assert_eq!(sh.correction_get(0xFFFF, color, ch), -5);
             }
         }
     }
@@ -1432,7 +1433,7 @@ mod shared_tests {
         one.correction_update(key_a, Color::Black, CorrChannel::Pawn, 1_000_000);
         assert_ne!(
             one.correction_get(key_b, Color::Black, CorrChannel::Pawn),
-            0,
+            i32::from(correction_init()),
             "thread_count 1: correction keys 0 and 65536 share a slot"
         );
 
@@ -1440,11 +1441,11 @@ mod shared_tests {
         two.correction_update(key_a, Color::Black, CorrChannel::Pawn, 1_000_000);
         assert_ne!(
             two.correction_get(key_a, Color::Black, CorrChannel::Pawn),
-            0
+            i32::from(correction_init())
         );
         assert_eq!(
             two.correction_get(key_b, Color::Black, CorrChannel::Pawn),
-            0,
+            i32::from(correction_init()),
             "thread_count 2: correction keys 0 and 65536 are in distinct slots"
         );
     }
@@ -1502,7 +1503,10 @@ mod shared_tests {
             second.pawn_get(7, bp(), to())
         );
         assert_ne!(third.pawn_get(7, bp(), to()), pawn_init() as i32);
-        assert_ne!(third.correction_get(7, Color::Black, CorrChannel::Minor), 0);
+        assert_ne!(
+            third.correction_get(7, Color::Black, CorrChannel::Minor),
+            i32::from(correction_init())
+        );
         let other = SharedHistories::new(1);
         assert!(!other.same_tables(&second));
         let (a, alen) = other.pawn_region();
@@ -1526,14 +1530,17 @@ mod shared_tests {
             sh.correction_region(),
             (corr.as_ptr().addr(), size_of_val(corr))
         );
-        assert!(corr.iter().all(|e| e.load(Ordering::Relaxed) == 0));
+        assert!(
+            corr.iter()
+                .all(|e| e.load(Ordering::Relaxed) == correction_init())
+        );
         sh.correction_update(3, Color::White, CorrChannel::Pawn, 300);
         let i = sh.corr_index(3, Color::White, CorrChannel::Pawn);
         assert_eq!(
             corr[i].load(Ordering::Relaxed) as i32,
             sh.correction_get(3, Color::White, CorrChannel::Pawn)
         );
-        assert_ne!(corr[i].load(Ordering::Relaxed), 0);
+        assert_ne!(corr[i].load(Ordering::Relaxed), correction_init());
         assert_eq!(sh.pawn_get(3, bp(), to()), pawn_init() as i32);
     }
 
