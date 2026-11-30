@@ -2648,58 +2648,21 @@ impl<N: NetworkParams> QSearch<N> {
             None
         };
 
-        // A declaring position never receives a normal table move, since both
-        // searches ask before they store one, so only an entry without a move
-        // or with the declaration's own needs the question asked. A
-        // declaration entry is asked again rather than believed: a key that
-        // only matches in its stored bits can bring one to a position that
-        // cannot declare, and that entry is then read as a miss.
-        if tt_move.is_none() || tt_move == Some(Move::win()) {
-            if let Some(mv) = self.declaration(pos) {
-                // The value is the declaration rule's.
-                #[cfg(feature = "verbose3")]
-                {
-                    self.marks.decl_rule = true;
-                }
-                let value = self.mate_for(us, ply + 1);
-                // A try is a normal move, and an entry holding a normal move
-                // is not asked again, so only the point rules' sentinel is
-                // stored.
-                if mv == Move::win() {
-                    self.tt_store(
-                        tt_slot,
-                        pos_key,
-                        value_to_tt(value, ply),
-                        tt_hit && tt_data.is_pv,
-                        Bound::Exact,
-                        DEPTH_QS,
-                        move16_of(Some(mv)),
-                        VALUE_NONE,
-                    );
-                }
-                return value;
-            }
-            if tt_move.is_some() {
-                tt_hit = false;
-                tt_move = None;
-            }
-        }
-
-        let tt_value = if tt_hit {
+        let mut tt_value = if tt_hit {
             value_from_tt(tt_data.value, ply)
         } else {
             VALUE_NONE
         };
-        let pv_hit = tt_hit && tt_data.is_pv;
+        let mut pv_hit = tt_hit && tt_data.is_pv;
 
         #[cfg(feature = "dupstats")]
-        let tt_value_kept = tt_value;
-        #[cfg(feature = "dupstats")]
-        let tt_value = crate::channels::mask_cut_value(tt_value);
+        let cut_value = crate::channels::mask_cut_value(tt_value);
+        #[cfg(not(feature = "dupstats"))]
+        let cut_value = tt_value;
         if !pv_node
             && tt_data.depth >= DEPTH_QS
-            && is_valid(tt_value)
-            && bound_matches(tt_data.bound, tt_value >= beta)
+            && is_valid(cut_value)
+            && bound_matches(tt_data.bound, cut_value >= beta)
         {
             // The stored value re-enters the search as this node's value, so
             // it brings its marks with it.
@@ -2707,11 +2670,50 @@ impl<N: NetworkParams> QSearch<N> {
             {
                 self.take_entry_marks(tt_data.marks);
             }
-            return tt_value;
+            return cut_value;
+        }
+
+        // A declaring position never receives a normal table move, since both
+        // searches ask before they store one, so only an entry without a move
+        // or with the declaration's own needs the question asked. The question
+        // comes after the cutoff, as in YaneuraOu: a non-PV node takes a stored
+        // declaration win from the cutoff above, and a PV node asks again
+        // rather than believe it, since a key that only matches in its stored
+        // bits can bring one to a position that cannot declare, and that entry
+        // is then read as a miss.
+        if tt_move.is_none() || tt_move == Some(Move::win()) {
+            // Only a point rule's declaration ends the node here. A try is a
+            // normal move, which the quiescence search leaves to its move
+            // loop, as YaneuraOu does.
+            if self.declaration(pos) == Some(Move::win()) {
+                // The value is the declaration rule's.
+                #[cfg(feature = "verbose3")]
+                {
+                    self.marks.decl_rule = true;
+                }
+                let value = self.mate_for(us, ply + 1);
+                self.tt_store(
+                    tt_slot,
+                    pos_key,
+                    value_to_tt(value, ply),
+                    pv_hit,
+                    Bound::Exact,
+                    DEPTH_QS,
+                    move16_of(Some(Move::win())),
+                    VALUE_NONE,
+                );
+                return value;
+            }
+            if tt_move.is_some() {
+                tt_hit = false;
+                tt_move = None;
+                tt_value = VALUE_NONE;
+                pv_hit = false;
+            }
         }
         #[cfg(feature = "dupstats")]
         let (tt_move, _, tt_value, tt_data) =
-            crate::channels::mask_after_cut(tt_move, false, tt_value_kept, tt_data);
+            crate::channels::mask_after_cut(tt_move, false, tt_value, tt_data);
 
         // Step 4. Static evaluation.
         let mut unadjusted_static_eval = VALUE_NONE;
@@ -3970,6 +3972,9 @@ impl<N: NetworkParams> QSearch<N> {
     ///
     /// The reference appends a repetition or terminal text marker to the PV
     /// string; this surfaces the PV as moves only and stops at the same points.
+    /// A declaration entry is one of them: YaneuraOu asks the position again
+    /// and prints `win` where it can declare, and stops there either way, so
+    /// the moves before it are the same.
     #[cfg(feature = "verbose2")]
     fn consideration_pv(&self, root_pos: &Position, root_pv: &[Move]) -> Vec<Move> {
         let mut pos = root_pos.clone();
@@ -4388,23 +4393,33 @@ impl<N: NetworkParams> QSearch<N> {
             TranspositionTable::shared().locate(pos_key, side, |m16| pos.to_move(m16).is_some());
         #[cfg(feature = "dupstats")]
         let tt_data = crate::channels::mask_pv(tt_data);
-        // A declaration entry is asked again rather than believed, as in the
-        // quiescence search, and one whose position cannot declare is read as
-        // a miss. Either way the sentinel never reaches the code below, which
-        // takes a table move for a move on the board.
+        // A declaration entry is asked again rather than believed, at every
+        // node, and one whose position cannot declare by a point rule is read
+        // as a miss. Either way the sentinel never reaches the code below,
+        // which takes a table move for a move on the board. As in YaneuraOu,
+        // the miss drops the entry's move, value and evaluation and keeps its
+        // other fields.
         let (tt_hit, tt_data) = if !root_node
             && tt_hit
             && tt_data.move16.is_some()
             && tt_data.move16 == Move::win().move16_stored()
         {
-            if self.declaration(pos).is_some() {
+            if self.declaration(pos) == Some(Move::win()) {
                 #[cfg(feature = "verbose3")]
                 {
                     self.marks.decl_rule = true;
                 }
                 return self.mate_for(us, ply + 1);
             }
-            (false, TTData::none())
+            (
+                false,
+                TTData {
+                    move16: None,
+                    value: VALUE_NONE,
+                    eval: VALUE_NONE,
+                    ..tt_data
+                },
+            )
         } else {
             (tt_hit, tt_data)
         };
@@ -8017,9 +8032,56 @@ mod tests {
         }
     }
 
+    /// What each search stores for a point-rule declaration, as YaneuraOu
+    /// does: the main search at six plies past its depth with the node's PV
+    /// flag, the quiescence search at its own depth with the flag of the entry
+    /// it read, both as an exact win with no evaluation.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_declaration_is_stored_with_the_depth_and_pv_flag_of_its_search() {
+        let net = zero_net();
+        for sfen in [BLACK_DECLARES_WITH_A_CAPTURE, WHITE_DECLARES_WITH_A_CAPTURE] {
+            let table = fresh_tt();
+            let p = pos(sfen);
+
+            let mut q = QSearch::new(net.network());
+            let value = q.run_search(&mut p.clone(), 0, 1, 3, false, true);
+            assert!(is_win(value), "`{sfen}`: the PV node declares");
+            let (found, data) = probe_root(&table, &p);
+            assert!(found);
+            assert_eq!(data.move16, Move::win().move16_stored(), "`{sfen}`");
+            assert_eq!(data.bound, Bound::Exact);
+            assert_eq!(data.depth, 3 + 6, "`{sfen}`: six plies past the node");
+            assert!(data.is_pv, "`{sfen}`: the main search's PV node");
+            assert_eq!(data.eval, VALUE_NONE);
+
+            for flagged in [false, true] {
+                table.clear();
+                prewrite(&table, &p, 0, flagged, Bound::Upper, DEPTH_QS, None, 0);
+                let leaf = {
+                    let mut q = QSearch::new(net.network());
+                    q.run(&mut p.clone(), 0, 1, true, true)
+                };
+                assert!(is_win(leaf.value), "`{sfen}`: the leaf declares");
+                let (found, data) = probe_root(&table, &p);
+                assert!(found);
+                assert_eq!(data.move16, Move::win().move16_stored(), "`{sfen}`");
+                assert_eq!(data.bound, Bound::Exact);
+                assert_eq!(data.depth, DEPTH_QS);
+                assert_eq!(
+                    data.is_pv, flagged,
+                    "`{sfen}`: the flag of the entry the leaf read"
+                );
+                assert_eq!(data.eval, VALUE_NONE);
+            }
+        }
+    }
+
     /// A declaration entry for a position that cannot declare, as a key
-    /// matching only in its stored bits brings: both searches read it as a
-    /// miss, and neither returns its win. The kings stand in the enemy camp
+    /// matching only in its stored bits brings: the main search and a PV
+    /// quiescence node read it as a miss, and neither returns its win. A
+    /// non-PV quiescence node takes the stored value from its table cutoff
+    /// before it asks, as YaneuraOu's does. The kings stand in the enemy camp
     /// in one pair of cases and at home in the other, so both the full
     /// predicate and its guard say no.
     #[cfg_attr(miri, ignore)]
@@ -8052,11 +8114,22 @@ mod tests {
             stale(&table);
             let leaf = {
                 let mut q = QSearch::new(net.network());
-                q.run(&mut p.clone(), 0, 1, false, true)
+                q.run(&mut p.clone(), 0, 1, true, true)
             };
             assert_eq!(
                 leaf.value, FRESH_EVAL,
-                "`{sfen}`: the stand pat, not the stored win"
+                "`{sfen}`: the PV leaf's stand pat, not the stored win"
+            );
+
+            stale(&table);
+            let leaf = {
+                let mut q = QSearch::new(net.network());
+                q.run(&mut p.clone(), 0, 1, false, true)
+            };
+            assert_eq!(
+                leaf.value,
+                mate_in(1),
+                "`{sfen}`: the non-PV leaf's table cutoff"
             );
 
             stale(&table);

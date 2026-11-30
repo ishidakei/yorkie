@@ -1,0 +1,8 @@
+{
+  "sfen": "+R+B5+B+R/3GKG3/2SG1G3/6S2/9/9/9/9/4k4 b 2P2s2l4p 1",
+  "depth": 16,
+  "bestmove": "3d2c+",
+  "score": { "mate": 7 },
+  "nodes": 35906,
+  "pv": ["3d2c+", "S*4a", "5b4a", "S*5b", "4b5b", "L*5a"]
+}
