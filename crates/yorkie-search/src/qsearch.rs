@@ -53,8 +53,8 @@ use crate::history::{
 use crate::movepick::{MovePicker, PickerScratch};
 use crate::params;
 use crate::root::{
-    EnteringKingConfig, RootKind, RootMove, RootOutcome, declaration_win, generate_root_moves,
-    may_declare,
+    ENTERING_KING_RULE, EnteringKingConfig, EnteringKingRule, RootKind, RootMove, RootOutcome,
+    declaration_win, generate_root_moves, may_declare,
 };
 use crate::timeman::TimeManagement;
 use crate::update::{
@@ -2715,6 +2715,27 @@ impl<N: NetworkParams> QSearch<N> {
         let (tt_move, _, tt_value, tt_data) =
             crate::channels::mask_after_cut(tt_move, false, tt_value, tt_data);
 
+        // A PV node does not stop at a stored mate in one: it searches the
+        // stored move, which the pruning below then leaves alone, as
+        // YaneuraOu does. Under `FLATTEN` the engine's mate in one is stored
+        // flat, so the comparison is with the value this node itself would
+        // have stored for it.
+        let tt_mate =
+            pv_node && tt_move.is_some_and(Move::is_ok) && tt_value == self.mate_for(us, ply + 1);
+        // A try wins on the move itself, which no mate test of the child can
+        // see, so it is asked before the move is made. Under a point rule the
+        // question is not asked again.
+        if ENTERING_KING_RULE == EnteringKingRule::Try
+            && tt_mate
+            && self.declaration(pos) == tt_move
+        {
+            #[cfg(feature = "verbose3")]
+            {
+                self.marks.decl_rule = true;
+            }
+            return self.mate_for(us, ply + 1);
+        }
+
         // Step 4. Static evaluation.
         let mut unadjusted_static_eval = VALUE_NONE;
         let mut best_value: Value;
@@ -2849,8 +2870,9 @@ impl<N: NetworkParams> QSearch<N> {
             let capture = !mv.is_drop() && pos.board().get(mv.to_sq()).is_some();
             move_count += 1;
 
-            // Step 6. Pruning, only while not already losing.
-            if !is_loss(best_value) {
+            // Step 6. Pruning, only while not already losing, and never of a
+            // move stored as a mate in one.
+            if !is_loss(best_value) && !(tt_mate && Some(mv) == tt_move) {
                 if !gives_check && Some(mv.to_sq()) != prev_sq && !is_loss(futility_base) {
                     if move_count > params::QS_MOVE_COUNT.get() {
                         continue;
@@ -6830,6 +6852,57 @@ mod tests {
         // futility block, then `!capture` drops it. Nothing is searched.
         assert_eq!(out.nodes, 0);
         assert_eq!(out.value, FRESH_EVAL);
+    }
+
+    /// A PV node whose entry holds a quiet move stored as a mate in one
+    /// searches that move, past the capture filter that drops any other quiet
+    /// move, and returns the mate it finds. The stored value is the one the
+    /// node's own mate-in-one check writes, flat under `FLATTEN`; an entry
+    /// holding a longer mate, or a node off the PV, keeps the filter.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_pv_node_searches_a_quiet_move_stored_as_a_mate_in_one() {
+        let p = pos(MATE_IN_1);
+        assert!(!p.in_check());
+        let mate = p.mate_1ply().expect("the gold drop mates");
+        assert!(mate.is_drop(), "the mating move is quiet");
+        assert!(captures(&p).is_empty());
+
+        let net = zero_net();
+        let want = if FLATTEN { VALUE_MATE_FLAT } else { mate_in(1) };
+        let search = |stored: Value, pv_node: bool| {
+            let table = fresh_tt();
+            prewrite(
+                &table,
+                &p,
+                value_to_tt(stored, 0),
+                pv_node,
+                Bound::Exact,
+                DEPTH_QS,
+                move16_of(Some(mate)),
+                0,
+            );
+            let mut q = QSearch::new(net.network());
+            let (alpha, beta) = if pv_node {
+                (-VALUE_INFINITE, VALUE_INFINITE)
+            } else {
+                (0, 1)
+            };
+            q.run(&mut p.clone(), alpha, beta, pv_node, true)
+        };
+
+        let out = search(want, true);
+        assert_eq!(out.value, want, "the stored move is searched and mates");
+        assert_eq!(out.nodes, 1, "only the stored move is searched");
+        assert_eq!(out.pv.first(), Some(&mate));
+
+        let out = search(mate_in(3), true);
+        assert_eq!(out.nodes, 0, "a longer mate leaves the filter in place");
+        assert_eq!(out.value, FRESH_EVAL);
+
+        let out = search(want, false);
+        assert_eq!(out.nodes, 0, "off the PV the table cutoff returns");
+        assert_eq!(out.value, want);
     }
 
     // Mate paths.
