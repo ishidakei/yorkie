@@ -273,7 +273,7 @@ impl CapturePieceToHistory {
     }
 
     /// Overwrite every entry with `v` — the reference's
-    /// `captureHistory.fill(v)` (init `-678` by default).
+    /// `captureHistory.fill(v)` (init `-742` by default).
     pub fn fill(&mut self, v: i16) {
         self.table
             .iter_mut()
@@ -462,7 +462,7 @@ impl PieceToHistory {
     }
 
     /// Overwrite every entry with `v` — the reference fills each
-    /// `continuationHistory` plane with `-523`.
+    /// `continuationHistory` plane with `-586`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().flatten().for_each(|e| *e = v);
     }
@@ -489,8 +489,13 @@ impl PieceToHistory {
 /// The storage of a [`LowPlyHistory`].
 pub(crate) type LowPlyTable = [[i16; 1 << 16]; LOW_PLY_HISTORY_SIZE];
 
+/// The value every [`LowPlyHistory`] entry is re-filled to at each `go`, the
+/// reference's.
+pub const LOW_PLY_HISTORY_FILL: i16 = 102;
+
 /// `lowPlyHistory[ply][move]` — the near-root quiet bonus. Re-filled per `go`
-/// through [`fill`](LowPlyHistory::fill) at the root.
+/// through [`fill`](LowPlyHistory::fill) at the root, to
+/// [`LOW_PLY_HISTORY_FILL`].
 pub struct LowPlyHistory {
     /// Layout `[ply][move16]`, both dimensions compile-time.
     table: Box<LowPlyTable, WorkerAlloc>,
@@ -536,7 +541,7 @@ impl LowPlyHistory {
     }
 
     /// Overwrite every entry with `v` — the reference's `lowPlyHistory.fill(v)`
-    /// (init `98`).
+    /// (init [`LOW_PLY_HISTORY_FILL`] per `go`).
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().flatten().for_each(|e| *e = v);
     }
@@ -926,7 +931,7 @@ impl SharedHistories {
     }
 
     /// The pawn-structure bonus for piece `pc` moving to `to` in the plane keyed
-    /// by `pawn_key`. `-1238` on a fresh table by default.
+    /// by `pawn_key`. `-1338` on a fresh table by default.
     pub fn pawn_get(&self, pawn_key: u64, pc: Piece, to: Square) -> i32 {
         self.pawn_cell(pawn_key, pc, to).load(Ordering::Relaxed) as i32
     }
@@ -1045,7 +1050,7 @@ impl ContinuationCorrectionHistory {
 
 impl ContinuationCorrectionHistory {
     /// A fresh, zero-filled table. Use [`Self::fill`] to apply the reference's
-    /// init value of `6`.
+    /// init value of `5`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -1153,7 +1158,7 @@ impl ContinuationHistory {
     }
 
     /// Overwrite every entry with `v` — the reference fills each continuation
-    /// plane with `-523`.
+    /// plane with `-586`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().for_each(|plane| plane.fill(v));
     }
@@ -1332,13 +1337,13 @@ mod shared_tests {
         let _ = SharedHistories::new(0);
     }
 
-    /// Init values: pawn `-1238`, correction `-5`, across distinct slots.
+    /// Init values: pawn `-1338`, correction `-5`, across distinct slots.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn init_values() {
         let sh = SharedHistories::new(1);
-        assert_eq!(sh.pawn_get(0, bp(), to()), -1238);
-        assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1238);
+        assert_eq!(sh.pawn_get(0, bp(), to()), -1338);
+        assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1338);
         for &color in &[Color::Black, Color::White] {
             for &ch in &CHANNELS {
                 assert_eq!(sh.correction_get(0, color, ch), -5);

@@ -48,6 +48,7 @@ use yorkie_storage::{Bound, TTData, TranspositionTable, TtSlot, Value};
 use crate::config::GENERATE_ALL_LEGAL_MOVES;
 use crate::history::{
     ContPlane, ContinuationCorrectionHistory, ContinuationHistory, CorrChannel, CorrPlane,
+    LOW_PLY_HISTORY_FILL,
 };
 use crate::movepick::{MovePicker, PickerScratch};
 use crate::params;
@@ -207,7 +208,7 @@ fn has_no_legal_move(pos: &Position) -> bool {
 /// Entries in the `reductions[]` table — `1..600` are filled, `[0]` is 0.
 const REDUCTIONS_LEN: usize = 600;
 
-/// `reductions[i] = int(2763/128.0 * ln(i))`, the reference's per-`go`
+/// `reductions[i] = int(2872/128.0 * ln(i))`, the reference's per-`go`
 /// `init_reductions` table with the depth-independent factor it always uses.
 /// Nothing about it varies at run time, so it is one `static` of fixed length
 /// and [`QSearch::reduction`] indexes it against a literal bound.
@@ -215,7 +216,7 @@ static REDUCTIONS: [i32; REDUCTIONS_LEN] = {
     let mut table = [0i32; REDUCTIONS_LEN];
     let mut i = 1;
     while i < REDUCTIONS_LEN {
-        table[i] = (2763.0 / 128.0 * const_ln(i as f64)) as i32;
+        table[i] = (2872.0 / 128.0 * const_ln(i as f64)) as i32;
         i += 1;
     }
     table
@@ -1332,14 +1333,14 @@ pub fn noise(key: u64, seed: u64, amplitude: Value) -> Value {
 
 impl<N: NetworkParams> QSearch<N> {
     /// Create a driver over `net` with fresh history tables. The reference
-    /// re-fills `lowPlyHistory` to 98 per `go`; [`WorkerHistories::new`] leaves
+    /// re-fills `lowPlyHistory` to [`LOW_PLY_HISTORY_FILL`] per `go`; [`WorkerHistories::new`] leaves
     /// it zero, so it is seeded here so a bare [`Self::run`] /
     /// [`Self::run_search`] (which do not run the per-`go` refill) sees the
     /// reference value.
     pub fn new(net: N) -> Self {
         let histories = {
             let mut h = WorkerHistories::new();
-            h.low_ply.fill(98);
+            h.low_ply.fill(LOW_PLY_HISTORY_FILL);
             h
         };
         Self::with_histories(net, histories)
@@ -2828,7 +2829,7 @@ impl<N: NetworkParams> QSearch<N> {
 
         // `contHist[] = {(ss-1)->continuationHistory}`. The qsearch evasion
         // score reads plane `[0]`, the previous ply's REAL continuation plane;
-        // with untouched tables it holds the uniform -523 fill, so the depth-1
+        // with untouched tables it holds the uniform -586 fill, so the depth-1
         // evasion ordering is a constant shift.
         let cont_planes: [ContPlane; 6] = std::array::from_fn(|i| recent[5 - i].cont_hist);
         let (slot, scratch) = Self::split_picker_scratch(scratch);
@@ -2948,7 +2949,9 @@ impl<N: NetworkParams> QSearch<N> {
         }
 
         if !is_decisive(best_value) && best_value > beta {
-            best_value = (best_value + beta) / 2;
+            best_value = (params::QS_FAIL_HIGH_BEST.get() * best_value
+                + params::QS_FAIL_HIGH_BETA.get() * beta)
+                / 1024;
         }
 
         self.tt_store(
@@ -3150,9 +3153,9 @@ impl<N: NetworkParams> QSearch<N> {
         self.seek_mate = false;
         self.fail_high_recovery = 0;
         self.nmp_fail_highs.fill(0);
-        // lowPlyHistory is refilled to 98 per `go`, and the main history kept
+        // lowPlyHistory is refilled per `go`, and the main history kept
         // from earlier searches fades, since this root is a new position.
-        self.histories.low_ply.fill(98);
+        self.histories.low_ply.fill(LOW_PLY_HISTORY_FILL);
         self.histories.main.decay(params::MAIN_HISTORY_DECAY.get());
 
         // Full search-stack reset: a `static_eval` left over from a previous
@@ -4701,7 +4704,7 @@ impl<N: NetworkParams> QSearch<N> {
                 }
                 return cut_value;
             }
-        } else if cut_open && depth > params::TT_CUTOFF_DEPTH.get() {
+        } else if cut_open && depth > params::TT_PENALIZE_DEPTH.get() {
             // Deep enough for the cutoff, which then failed on the bound alone:
             // it points away from the window, so the entry is worth less, and
             // its depth is lowered a ply.
@@ -5779,7 +5782,7 @@ impl<N: NetworkParams> QSearch<N> {
                         && depth < params::ALPHA_RAISE_MAX_DEPTH.get()
                         && !is_decisive(value)
                     {
-                        depth -= 2;
+                        depth -= 3;
                     }
                     alpha = value;
                     // Nothing outranks a flat mate, so the remaining moves
@@ -6491,26 +6494,26 @@ mod tests {
         assert!(!p.in_check());
         assert!(p.mate_1ply().is_none());
         let m = lance_capture(&p);
-        // futilityBase == staticEval(0) + 328 == 328; the victim is a pawn.
+        // futilityBase == staticEval(0) + 306 == 306; the victim is a pawn.
         assert_eq!(p.board().get(m.to_sq()).map(piece_value), Some(90));
-        assert!(!p.see_ge(m, -73), "SEE(-225) must fail the -73 gate");
-        assert!(p.see_ge(m, -328), "SEE(-225) must clear a -328 gate");
-        assert!(!p.see_ge(m, -128), "SEE(-225) must fail a -128 gate");
+        assert!(!p.see_ge(m, -74), "SEE(-225) must fail the -74 gate");
+        assert!(p.see_ge(m, -306), "SEE(-225) must clear a -306 gate");
+        assert!(!p.see_ge(m, -106), "SEE(-225) must fail a -106 gate");
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn futility_first_prune_floors_bestvalue_at_futility_value() {
-        // alpha == 417 == futilityBase (FRESH_EVAL + 328) + PawnValue(90): the
+        // alpha == 395 == futilityBase (FRESH_EVAL + 306) + PawnValue(90): the
         // first futility test `futilityValue <= alpha` fires, flooring
-        // bestValue at 417.
+        // bestValue at 395.
         let net = zero_net();
         let _tt = fresh_tt();
         let out = {
             let mut q = QSearch::new(net.network());
-            q.run(&mut pos(LANCE_SEE), 417, 418, false, true)
+            q.run(&mut pos(LANCE_SEE), 395, 396, false, true)
         };
-        assert_eq!(out.value, FRESH_EVAL + 328 + 90);
+        assert_eq!(out.value, FRESH_EVAL + 306 + 90);
         assert_eq!(out.nodes, 0, "the only capture is futility-pruned");
     }
 
@@ -6518,7 +6521,7 @@ mod tests {
     #[test]
     fn futility_see_branch_floors_bestvalue_at_min_alpha_base() {
         // alpha == 200: futilityValue > alpha, but SEE(-225) < alpha -
-        // futilityBase (== -128), so the SEE branch fires with the floor
+        // futilityBase (== -106), so the SEE branch fires with the floor
         // `min(alpha, futilityBase) == min == 200`.
         let net = zero_net();
         let _tt = fresh_tt();
@@ -6532,10 +6535,10 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn see_minus_73_skips_a_losing_capture() {
-        // alpha == 0: futility does not prune (futilityValue 418 > 0, SEE clears
-        // alpha - base == -328), so the capture reaches the `!see_ge(m, -73)`
-        // gate and is skipped there (SEE -225 < -73). No node is searched.
+    fn see_minus_74_skips_a_losing_capture() {
+        // alpha == 0: futility does not prune (futilityValue 396 > 0, SEE clears
+        // alpha - base == -306), so the capture reaches the `!see_ge(m, -74)`
+        // gate and is skipped there (SEE -225 < -74). No node is searched.
         let net = zero_net();
         let _tt = fresh_tt();
         let out = {
@@ -6543,7 +6546,7 @@ mod tests {
             q.run(&mut pos(LANCE_SEE), 0, 1, false, true)
         };
         assert_eq!(out.value, FRESH_EVAL);
-        assert_eq!(out.nodes, 0, "the losing capture is SEE(-73)-skipped");
+        assert_eq!(out.nodes, 0, "the losing capture is SEE(-74)-skipped");
     }
 
     // moveCount pruning + its prevSq / givesCheck exemptions.
@@ -8415,36 +8418,36 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn reductions_table_and_reduction_formula() {
-        // REDUCTIONS[i] == int(2763/128.0 * ln(i)), REDUCTIONS[0] == 0.
+        // REDUCTIONS[i] == int(2872/128.0 * ln(i)), REDUCTIONS[0] == 0.
         assert_eq!(REDUCTIONS[0], 0);
         assert_eq!(REDUCTIONS[1], 0); // ln(1) == 0
-        assert_eq!(REDUCTIONS[2], 14);
-        assert_eq!(REDUCTIONS[3], 23);
-        assert_eq!(REDUCTIONS[4], 29);
-        assert_eq!(REDUCTIONS[8], 44);
-        assert_eq!(REDUCTIONS[10], 49);
+        assert_eq!(REDUCTIONS[2], 15);
+        assert_eq!(REDUCTIONS[3], 24);
+        assert_eq!(REDUCTIONS[4], 31);
+        assert_eq!(REDUCTIONS[8], 46);
+        assert_eq!(REDUCTIONS[10], 51);
 
         // The table is built by the constant evaluator, which cannot call
         // `f64::ln`; every entry must still be what that call would have given.
         for (i, &r) in REDUCTIONS.iter().enumerate().skip(1) {
             assert_eq!(
                 r,
-                (2763.0 / 128.0 * (i as f64).ln()) as i32,
+                (2872.0 / 128.0 * (i as f64).ln()) as i32,
                 "REDUCTIONS[{i}] diverges from the library logarithm"
             );
         }
 
-        // reduction(i, d, mn) = rs + (!i)*rs*206/512 + 1133, rs = red[d]*red[mn].
+        // reduction(i, d, mn) = rs + (!i)*rs*197/512 + 948, rs = red[d]*red[mn].
         let rs = REDUCTIONS[8] * REDUCTIONS[4];
-        assert_eq!(TestQSearch::reduction(true, 8, 4), rs + 1133);
+        assert_eq!(TestQSearch::reduction(true, 8, 4), rs + 948);
         assert_eq!(
             TestQSearch::reduction(false, 8, 4),
-            rs + rs * 206 / 512 + 1133
+            rs + rs * 197 / 512 + 948
         );
         let rs2 = REDUCTIONS[10] * REDUCTIONS[2];
         assert_eq!(
             TestQSearch::reduction(false, 10, 2),
-            rs2 + rs2 * 206 / 512 + 1133
+            rs2 + rs2 * 197 / 512 + 948
         );
     }
 
@@ -8487,21 +8490,21 @@ mod tests {
 
         // Quiet: (2252 * mainHistory + 1126 * contHist[0] + 1093 * contHist[1])
         // / 1024. The main history starts at -5; both continuation planes are
-        // the sentinel plane 0, filled -523.
+        // the sentinel plane 0, filled -586.
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let quiet = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
         assert_eq!(
             q.move_stat_score(Color::Black, bp, quiet, s, false, None),
-            (2252 * -5 + 1126 * -523 + 1093 * -523) / 1024,
+            (2252 * -5 + 1126 * -586 + 1093 * -586) / 1024,
         );
 
-        // Capture: 863*PieceValue[pawn]/128 + captureHistory init(-678).
+        // Capture: 873*PieceValue[pawn]/128 + captureHistory init(-742).
         let wp = Piece::new(PieceKind::Pawn, Color::White);
         let rook = Piece::new(PieceKind::Rook, Color::Black);
         let cap = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), rook);
         assert_eq!(
             q.move_stat_score(Color::Black, rook, cap, s, true, Some(wp)),
-            863 * 90 / 128 - 678,
+            873 * 90 / 128 - 742,
         );
     }
 
@@ -8545,26 +8548,26 @@ mod tests {
     #[test]
     fn futility_boundary_returns_the_beta_weighted_blend() {
         let net = zero_net();
-        // depth 1, !ttHit ⇒ futilityMult min(45 + 4, 85) - 21 = 28, improving
-        // false, opponentWorsening true ⇒ margin = 28 - 362*28/1024 = 19.
-        // Futility fires when eval >= beta and eval - 19 >= beta; with eval
-        // FRESH_EVAL (-1) that is beta <= -20. It returns
+        // depth 1, !ttHit ⇒ futilityMult min(45 + 4, 85) - 20 = 29, improving
+        // false, opponentWorsening true ⇒ margin = 29 - 335*29/1024 = 20.
+        // Futility fires when eval >= beta and eval - 20 >= beta; with eval
+        // FRESH_EVAL (-1) that is beta <= -21. It returns
         // (661*beta + 363*eval)/1024.
         let tt = fresh_tt();
         let (v, n) = {
             let mut q = QSearch::new(net.network());
-            let v = q.run_search(&mut pos(TWO_KINGS), -21, -20, 1, false, false);
+            let v = q.run_search(&mut pos(TWO_KINGS), -22, -21, 1, false, false);
             (v, q.nodes)
         };
-        assert_eq!(v, (661 * -20 + 363 * FRESH_EVAL) / 1024); // -13
+        assert_eq!(v, (661 * -21 + 363 * FRESH_EVAL) / 1024); // -13
         assert_eq!(n, 0, "futility returns before any do_move");
 
-        // beta == -19: eval - margin (-20) < beta, so futility does not fire.
+        // beta == -20: eval - margin (-21) < beta, so futility does not fire.
         // The same table, emptied.
         tt.clear();
         let n2 = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut pos(TWO_KINGS), -20, -19, 1, false, false);
+            q.run_search(&mut pos(TWO_KINGS), -21, -20, 1, false, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary futility must not fire");
@@ -8584,8 +8587,8 @@ mod tests {
             .find(|&m| !m.is_drop() && p.board().get(m.to_sq()).is_none())
             .expect("a quiet king move exists");
 
-        // depth 1, improving false ⇒ null fires when -1 >= beta + 378 - 16,
-        // i.e. beta <= -363. R = 7 + 362/256 = 8, depth-R < 0 ⇒ the child is
+        // depth 1, improving false ⇒ null fires when -1 >= beta + 365 - 13,
+        // i.e. beta <= -353. R = 7 + 352/256 = 8, depth-R < 0 ⇒ the child is
         // qsearch (no do_move). After the null move the child has no previous
         // move either, so it stands pat at FRESH_EVAL, and the null value is
         // its negation.
@@ -8602,7 +8605,7 @@ mod tests {
         );
         let (v, n) = {
             let mut q = QSearch::new(net.network());
-            let v = q.run_search(&mut p.clone(), -364, -363, 1, true, false);
+            let v = q.run_search(&mut p.clone(), -354, -353, 1, true, false);
             (v, q.nodes)
         };
         assert_eq!(
@@ -8611,7 +8614,7 @@ mod tests {
         );
         assert_eq!(n, 0, "null move + qsearch make no counted do_move");
 
-        // beta == -362: -1 >= -362 - 16 + 378 == 0 is false ⇒ null does not fire.
+        // beta == -352: -1 >= -352 - 13 + 365 == 0 is false ⇒ null does not fire.
         // The same table, emptied and re-seeded.
         tt.clear();
         prewrite(
@@ -8626,7 +8629,7 @@ mod tests {
         );
         let n2 = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut p.clone(), -363, -362, 1, true, false);
+            q.run_search(&mut p.clone(), -353, -352, 1, true, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary null move must not fire");
@@ -8657,17 +8660,17 @@ mod tests {
         );
         // depth 4; improving becomes true (the evaluation, -1, is at least
         // beta), so probCutDepth = 4 - 3 - 2 < 1 (no verification search) and
-        // probCutBeta = beta + 224 - 61 = -61. The child's evaluation is left
+        // probCutBeta = beta + 241 - 64 = -47. The child's evaluation is left
         // as it is by the fresh correction, a previous move having been made,
-        // so the capture's qsearch value is 0 >= -61, and ProbCut returns
-        // value - (probCutBeta - beta) = 0 - (-61 - (-224)) = -163, having made
+        // so the capture's qsearch value is 0 >= -47, and ProbCut returns
+        // value - (probCutBeta - beta) = 0 - (-47 - (-224)) = -177, having made
         // exactly one do_move.
         let (v, n) = {
             let mut q = QSearch::new(net.network());
             let v = q.run_search(&mut p.clone(), -225, -224, 4, false, false);
             (v, q.nodes)
         };
-        assert_eq!(v, -163);
+        assert_eq!(v, -177);
         assert_eq!(n, 1, "one ProbCut capture is searched");
     }
 

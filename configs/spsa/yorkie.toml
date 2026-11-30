@@ -16,7 +16,7 @@ razor_base = 0
 razor_depth = 342
 
 # Futility pruning per ply: min(this + futility_mult_depth * depth,
-# futility_mult_max); the no-TT-hit margin is that less 21.
+# futility_mult_max); the no-TT-hit margin is that less futility_tt_miss.
 futility_mult = 45
 futility_mult_depth = 4
 futility_mult_max = 85
@@ -24,13 +24,14 @@ futility_mult_max = 85
 # Futility pruning returns (this * beta + (1024 - this) * eval) / 1024.
 futility_beta_weight = 661
 
-# Null move: tried while static eval >= beta - 16 * depth - 53 * improving + this.
+# Null move: tried while static eval >= beta - nmp_depth_margin * depth
+# - nmp_improving * improving + this.
 nmp_margin = 378
 
 # Null move: R = this + depth / 3.
 nmp_reduction = 7
 
-# ProbCut beta = beta + this - 61 * improving.
+# ProbCut beta = beta + this - probcut_improving * improving.
 probcut_margin = 224
 
 # TT ProbCut at the head of the move loop: beta + this.
@@ -42,7 +43,7 @@ singular_margin = 59
 # LMR base reduction: ... + lmr_base.
 lmr_base = 1133
 
-# LMR at a cut node: r += this + 985 * no TT move.
+# LMR at a cut node: r += this + lmr_cut_node_no_tt_move * no TT move.
 lmr_cut_node = 3611
 
 # Quiet futility at shallow depth: per ply of the reduced depth.
@@ -57,6 +58,11 @@ qs_see_margin = -73
 # Quiescence search: a stand pat at or above beta returns
 # (this * eval + (1024 - this) * beta) / 1024.
 qs_stand_pat_weight = 441
+
+# Quiescence search: a node that fails high returns (qs_fail_high_best * best
+# + qs_fail_high_beta * beta) / 1024.
+qs_fail_high_best = 462
+qs_fail_high_beta = 562
 
 # Aspiration window half-width before the score-spread term.
 aspiration_delta = 5
@@ -170,6 +176,7 @@ probcut_reduction = 3
 probcut_reduction_improving = 2
 small_probcut_depth = 4
 tt_cutoff_depth = 5
+tt_penalize_depth = 5
 tt_child_probe_depth = 7
 move_count_prune_base = 3
 capture_futility_base = 218
@@ -184,8 +191,8 @@ quiet_futility_base = 164
 quiet_futility_eval = 90
 quiet_futility_max_depth = 13
 quiet_see = 25
-alpha_raise_min_depth = 2
-alpha_raise_max_depth = 14
+alpha_raise_min_depth = 3
+alpha_raise_max_depth = 12
 qs_move_count = 2
 
 # The late-move reduction's terms, in 1024ths of a ply.

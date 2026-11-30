@@ -132,6 +132,13 @@ search_params! {
     /// Quiescence search: the weight of the static evaluation in the value a
     /// stand pat at or above beta returns, in 1024ths; beta takes the rest.
     QS_STAND_PAT_WEIGHT = b"qs_stand_pat_weight", 0..=1024;
+    /// Quiescence search: the weight of the best value in the value a node
+    /// that fails high returns, `(this * best + qs_fail_high_beta * beta) /
+    /// 1024`. The two weights are separate, so their sum may differ from 1024.
+    QS_FAIL_HIGH_BEST = b"qs_fail_high_best", 0..=1024;
+    /// Quiescence search: the weight of beta in the value a node that fails
+    /// high returns.
+    QS_FAIL_HIGH_BETA = b"qs_fail_high_beta", 0..=1024;
     /// The aspiration window's half-width before the root score's spread is
     /// added. At least one, so each fail widens the window.
     ASPIRATION_DELTA = b"aspiration_delta", 1..=1000;
@@ -318,6 +325,9 @@ search_params! {
     /// The transposition-table cutoff: the depth above which an entry cuts a
     /// node whose kind does not match the bound.
     TT_CUTOFF_DEPTH = b"tt_cutoff_depth", 0..=256;
+    /// The depth above which an entry whose bound points away from the window,
+    /// and which therefore did not cut, has its depth lowered a ply.
+    TT_PENALIZE_DEPTH = b"tt_penalize_depth", 0..=256;
     /// The transposition-table cutoff: the depth from which the cutoff is taken
     /// only when the entry of the position after the stored move agrees with
     /// it. `0` takes every cutoff unchecked.
@@ -357,11 +367,11 @@ search_params! {
     /// SEE pruning of a quiet move: the threshold per squared ply of the
     /// reduced depth.
     QUIET_SEE = b"quiet_see", 0..=200;
-    /// The depth above which a move that raises alpha takes two plies off the
-    /// node's remaining moves. At least 2, so the depth stays positive.
-    ALPHA_RAISE_MIN_DEPTH = b"alpha_raise_min_depth", 2..=256;
-    /// The depth below which a move that raises alpha takes two plies off the
-    /// node's remaining moves.
+    /// The depth above which a move that raises alpha takes three plies off
+    /// the node's remaining moves. At least 3, so the depth stays positive.
+    ALPHA_RAISE_MIN_DEPTH = b"alpha_raise_min_depth", 3..=256;
+    /// The depth below which a move that raises alpha takes three plies off
+    /// the node's remaining moves.
     ALPHA_RAISE_MAX_DEPTH = b"alpha_raise_max_depth", 0..=256;
     /// Quiescence search: the move count past which a quiet-looking move that
     /// does not check or recapture is skipped.
@@ -759,20 +769,20 @@ mod scaled_defaults {
     fn each_scaled_default_is_the_literal() {
         for (got, literal) in [
             (TM_MAX_SHARE.scaled(1000.0), 0.3),
-            (TM_FALLING_BASE.scaled(1000.0), 11.325),
-            (TM_FALLING_AVERAGE.scaled(1000.0), 2.115),
-            (TM_FALLING_ITERATION.scaled(1000.0), 0.987),
-            (TM_FALLING_MIN.scaled(10000.0), 0.5688),
-            (TM_FALLING_MAX.scaled(10000.0), 1.5698),
+            (TM_FALLING_BASE.scaled(1000.0), 11.48),
+            (TM_FALLING_AVERAGE.scaled(1000.0), 2.30),
+            (TM_FALLING_ITERATION.scaled(1000.0), 1.1),
+            (TM_FALLING_MIN.scaled(10000.0), 0.576),
+            (TM_FALLING_MAX.scaled(10000.0), 1.728),
             (TM_REDUCTION_K.scaled(10000.0), 0.5189),
             (TM_REDUCTION_CENTER.scaled(100.0), 11.57),
             (TM_REDUCTION_BASE.scaled(1000.0), 0.723),
             (TM_REDUCTION_AMPLITUDE.scaled(1000.0), 0.79),
-            (TM_REDUCTION_PREVIOUS.scaled(1000.0), 1.455),
-            (TM_INSTABILITY_BASE.scaled(1000.0), 1.04),
-            (TM_INSTABILITY_WEIGHT.scaled(10000.0), 1.8956),
+            (TM_REDUCTION_PREVIOUS.scaled(1000.0), 1.468),
+            (TM_INSTABILITY_BASE.scaled(1000.0), 1.077),
+            (TM_INSTABILITY_WEIGHT.scaled(10000.0), 2.229),
             (TM_EFFORT_FACTOR.scaled(1000.0), 0.666),
-            (TM_DEEPEN_SHARE.scaled(1000.0), 0.503),
+            (TM_DEEPEN_SHARE.scaled(1000.0), 0.50),
         ] {
             assert_eq!(
                 got.to_bits(),

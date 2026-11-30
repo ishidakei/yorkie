@@ -36,9 +36,9 @@
 use yorkie_state::{CheckSquares, ExtMove, Move, MoveSink, Position, piece_value};
 
 use crate::config::GENERATE_ALL_LEGAL_MOVES;
-#[cfg(test)]
-use crate::history::LOW_PLY_HISTORY_SIZE;
 use crate::history::{ContPlane, MoveRow, PawnPlane, PieceSquare, PieceToHistory};
+#[cfg(test)]
+use crate::history::{LOW_PLY_HISTORY_FILL, LOW_PLY_HISTORY_SIZE};
 use crate::params;
 use crate::update::WorkerHistories;
 
@@ -1210,10 +1210,10 @@ mod tests {
     const SENTINEL_PLANES: [ContPlane; 6] = [ContPlane::SENTINEL; 6];
 
     /// A `WorkerHistories` with the reference `clear()` init values, plus the
-    /// per-`go` `lowPlyHistory` fill of `98`.
+    /// per-`go` `lowPlyHistory` fill.
     fn init_histories() -> WorkerHistories {
         let mut h = WorkerHistories::new();
-        h.low_ply.fill(98);
+        h.low_ply.fill(LOW_PLY_HISTORY_FILL);
         h
     }
 
@@ -1997,7 +1997,7 @@ mod tests {
         h.main.fill(3 * seed);
         h.capture.fill(11 * seed);
         h.shared.fill_pawn(-2 * seed);
-        h.low_ply.fill(98 + seed);
+        h.low_ply.fill(LOW_PLY_HISTORY_FILL + seed);
         // A single continuation fill drives all five read planes (SENTINEL_PLANES
         // point every read at plane 0). Large-magnitude values push quiets across
         // the `-14000` threshold for the negative seeds.
