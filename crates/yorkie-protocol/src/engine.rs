@@ -695,7 +695,7 @@ pub enum ReadyOutcome {
     Ready,
     LoadFailed(NnueError),
     LayoutMismatch(LayoutRefusal),
-    /// The yorkie book file named in the config, and why it was refused.
+    /// The yorkie book file as the config names it, and why it was refused.
     YorkieBookFailed(PathBuf, YorkieBookError),
 }
 
@@ -1536,11 +1536,15 @@ impl<P: EngineSink> Engine<P> {
         for choice in &self.yorkie_choices {
             let book = match YorkieBook::open(&choice.path) {
                 Ok(book) => book,
-                Err(e) => return Ok(Some((choice.path.clone(), e))),
+                Err(e) => return Ok(Some((choice.name.clone(), e))),
             };
+            // The report names the file as the `usinewgame` line does, so the
+            // counts of the book a game draws can be read off the transcript.
             let mut bytes = [0u8; NOTICE_BYTES];
             let mut out = TextWriter::new(&mut bytes);
             out.bytes(b"yorkie book loaded : ")
+                .path(&choice.name)
+                .bytes(b", ")
                 .u64(book.shared_count() as u64)
                 .bytes(b" shared + ")
                 .u64(book.path_dependent_count() as u64)

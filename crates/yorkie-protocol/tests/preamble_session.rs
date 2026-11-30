@@ -170,7 +170,10 @@ fn a_path_dependent_yorkie_book_entry_applies_once_its_support_occurred_after_th
         &path,
     );
     assert!(
-        out.contains("info string yorkie book loaded : 0 shared + 1 path-dependent entries\n"),
+        out.contains(&format!(
+            "info string yorkie book loaded : {}, 0 shared + 1 path-dependent entries\n",
+            path.display()
+        )),
         "{out}"
     );
     let played = played(&out);

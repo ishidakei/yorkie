@@ -112,7 +112,10 @@ fn play_with_support(support: &[&str], skip_moves: usize) -> (String, bool) {
         skip_moves,
     );
     assert!(
-        out.contains("info string yorkie book loaded : 0 shared + 1 path-dependent entries\n"),
+        out.contains(&format!(
+            "info string yorkie book loaded : {}, 0 shared + 1 path-dependent entries\n",
+            path.display()
+        )),
         "{out}"
     );
     let played = played(&out);

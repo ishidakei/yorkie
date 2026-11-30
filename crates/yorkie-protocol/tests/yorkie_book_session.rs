@@ -64,7 +64,10 @@ fn a_loaded_yorkie_book_answers_shared_and_path_dependent_positions() {
     );
     assert!(out.contains("readyok\n"), "{out}");
     assert!(
-        out.contains("info string yorkie book loaded : 2 shared + 1 path-dependent entries\n"),
+        out.contains(&format!(
+            "info string yorkie book loaded : {}, 2 shared + 1 path-dependent entries\n",
+            path.display()
+        )),
         "{out}"
     );
     // Past `book_moves` or not, every answer is the book's: the yorkie book
@@ -116,7 +119,10 @@ fn a_path_dependent_entry_misses_a_transposition_that_skips_its_support() {
         &path,
     );
     assert!(
-        out.contains("info string yorkie book loaded : 0 shared + 1 path-dependent entries\n"),
+        out.contains(&format!(
+            "info string yorkie book loaded : {}, 0 shared + 1 path-dependent entries\n",
+            path.display()
+        )),
         "{out}"
     );
     let played = bestmove_lines(&out);
@@ -209,6 +215,53 @@ fn each_game_plays_from_the_yorkie_book_it_draws() {
             "7g7f"
         };
         assert_eq!(*played, book_move, "the game drawing {file}: {out}");
+    }
+}
+
+/// Each listed file's load report names it as the file's `usinewgame` draw
+/// does, in the order of the list, so the counts of the book a game plays from
+/// can be read off the transcript.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn each_yorkie_book_load_report_names_the_file_its_draw_names() {
+    let _session = serial_session();
+    stage_configured_eval_dir();
+    let dir = TempDir::new("yorkie-load-names");
+    let left = write(&dir, "left.ykb", &opening_book("2g2f"));
+    let right = write(&dir, "right.ykb", &book_image());
+
+    let out = drive_with_yorkie_books(
+        "isready\nusinewgame\nusinewgame\nquit\n",
+        DRAW_SEED,
+        &[(&left, 1), (&right, 1)],
+    );
+    assert!(out.contains("readyok\n"), "{out}");
+    let loaded: Vec<(&str, &str)> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("info string yorkie book loaded : "))
+        .map(|l| l.split_once(", ").unwrap_or_else(|| panic!("{l}")))
+        .collect();
+    assert_eq!(
+        loaded,
+        [
+            (
+                left.to_str().expect("a UTF-8 path"),
+                "1 shared + 0 path-dependent entries"
+            ),
+            (
+                right.to_str().expect("a UTF-8 path"),
+                "2 shared + 1 path-dependent entries"
+            ),
+        ],
+        "{out}"
+    );
+    let drawn = drawn_books(&out);
+    assert_eq!(drawn.len(), 2, "{out}");
+    for file in drawn {
+        assert!(
+            loaded.iter().any(|(name, _)| *name == file),
+            "the draw of {file} matches a load report: {out}"
+        );
     }
 }
 
@@ -436,8 +489,10 @@ fn a_loaded_yorkie_book_adds_no_allocation_to_a_reply() {
     let with_book = common::drive_counting_allocations(&input, TEST_BOOK_SEED, Some(&path));
     let without = common::drive_counting_allocations(&input, TEST_BOOK_SEED, None);
     assert!(
-        with_book
-            .contains("info string yorkie book loaded : 1 shared + 1 path-dependent entries\n"),
+        with_book.contains(&format!(
+            "info string yorkie book loaded : {}, 1 shared + 1 path-dependent entries\n",
+            path.display()
+        )),
         "{with_book}"
     );
     assert_eq!(

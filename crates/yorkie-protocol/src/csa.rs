@@ -736,10 +736,10 @@ impl CsaEngine {
                 out.bytes(b"NUMA layout mismatch: ");
                 reason.write_message(&mut out);
             }
-            ReadyOutcome::YorkieBookFailed(path, reason) => {
+            ReadyOutcome::YorkieBookFailed(name, reason) => {
                 out.bytes(b"yorkie book load failed : ")
-                    .path(&path)
-                    .bytes(b" : ");
+                    .path(&name)
+                    .bytes(b", ");
                 reason.write_message(|fragment| {
                     out.bytes(fragment);
                 });

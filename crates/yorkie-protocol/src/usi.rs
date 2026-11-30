@@ -633,14 +633,14 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
                 reason.write_message(&mut out);
                 self.out.info_string(out.as_bytes())
             }
-            ReadyOutcome::YorkieBookFailed(path, reason) => {
+            ReadyOutcome::YorkieBookFailed(name, reason) => {
                 // A book the config names is one the engine is meant to play
                 // from, so a session without it is not ready.
                 let mut bytes = [0u8; NOTICE_BYTES];
                 let mut out = TextWriter::new(&mut bytes);
                 out.bytes(b"yorkie book load failed : ")
-                    .path(&path)
-                    .bytes(b" : ");
+                    .path(&name)
+                    .bytes(b", ");
                 reason.write_message(|fragment| {
                     out.bytes(fragment);
                 });
