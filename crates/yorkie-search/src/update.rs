@@ -110,9 +110,9 @@ pub struct WorkerHistories {
     /// (to [`LOW_PLY_HISTORY_FILL`](crate::history::LOW_PLY_HISTORY_FILL)); `clear()` itself leaves it, so this bundle leaves it zero and
     /// the per-`go` fill happens at the root.
     pub low_ply: LowPlyHistory,
-    /// `captureHistory[pc][to][captured type]` (init `-742` by default).
+    /// `captureHistory[pc][to][captured type]` (init `-731` by default).
     pub capture: CapturePieceToHistory,
-    /// `continuationHistory[in_check][capture][pc][to]` planes (init `-586` by default).
+    /// `continuationHistory[in_check][capture][pc][to]` planes (init `-553` by default).
     pub continuation: ContinuationHistory,
     /// `continuationCorrectionHistory[pc][to]` planes (init `5`).
     pub continuation_correction: ContinuationCorrectionHistory,
@@ -266,6 +266,7 @@ impl WorkerHistories {
         self.continuation.fill(continuation_init());
         self.continuation_correction
             .fill(continuation_correction_init());
+        self.tt_move = TtMoveHistory::with_value(params::TT_MOVE_HISTORY_INIT.get() as i16);
         if self.block.is_some() {
             self.low_ply.fill(0);
         }
@@ -557,7 +558,7 @@ pub fn update_all_stats(
     let mut bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
         .min(params::STAT_BONUS_MAX.get())
         + params::STAT_BONUS_TT_MOVE.get() * (Some(best_move) == tt_move) as i32
-        + prev.stat_score / params::STAT_BONUS_PARENT_DIV.get();
+        + params::STAT_BONUS_PARENT.get() * prev.stat_score / 1024;
     let malus = (params::STAT_MALUS_DEPTH.get() * depth + params::STAT_MALUS_OFFSET.get())
         .min(params::STAT_MALUS_MAX.get());
     // The bonus grows with the moves searched besides the best one,
@@ -856,19 +857,19 @@ mod tests {
         // lowPlyHistory left zero by clear() (per-`go` fill is elsewhere).
         assert_eq!(hist.low_ply.get(0, m), 0);
         assert_eq!(hist.low_ply.get(LOW_PLY_HISTORY_SIZE - 1, m), 0);
-        // captureHistory init -742 (occupied-victim and empty-victim slots).
+        // captureHistory init -731 (occupied-victim and empty-victim slots).
         assert_eq!(hist.capture.get(bs, to, bp), capture_history_init() as i32);
         assert_eq!(
             hist.capture.get_empty(bs, to),
             capture_history_init() as i32
         );
-        // pawnHistory init -1338, across distinct pawn-key planes.
+        // pawnHistory init -1292, across distinct pawn-key planes.
         assert_eq!(hist.shared.pawn_get(0, bs, to), pawn_history_init() as i32);
         assert_eq!(
             hist.shared.pawn_get(0xFFFF, bs, to),
             pawn_history_init() as i32
         );
-        // continuationHistory init -586, across distinct planes.
+        // continuationHistory init -553, across distinct planes.
         assert_eq!(
             hist.continuation.get_at(ContPlane::SENTINEL, bs, to),
             continuation_init() as i32
@@ -901,8 +902,9 @@ mod tests {
             hist.continuation_correction.get_at(deep, bs, to),
             continuation_correction_init() as i32,
         );
-        // ttMoveHistory init 0.
-        assert_eq!(hist.tt_move.get(), 0);
+        // ttMoveHistory init -40.
+        assert_eq!(hist.tt_move.get(), -40);
+        assert_eq!(hist.tt_move.get(), params::TT_MOVE_HISTORY_INIT.get());
     }
 
     /// Every per-worker table of `hist`, as bytes.
@@ -1035,7 +1037,7 @@ mod tests {
         let to = Square::new(3, 3).unwrap();
         let bonus = 1000;
 
-        // Pre-values are all the -586 continuation init.
+        // Pre-values are all the -553 continuation init.
         let pre: Vec<i32> = (1..=6)
             .map(|i| hist.continuation.get_at(ContPlane::new(i), pc, to))
             .collect();
@@ -1120,7 +1122,7 @@ mod tests {
         let to = Square::new(3, 3).unwrap();
         update_continuation_histories(&mut hist, &stack, ss, pc, to, 1000);
 
-        // Planes 1,2 changed; 3..6 remain at the -586 init.
+        // Planes 1,2 changed; 3..6 remain at the -553 init.
         assert_ne!(
             hist.continuation.get_at(ContPlane::new(1), pc, to),
             continuation_init() as i32
@@ -1210,28 +1212,28 @@ mod tests {
         );
         assert_eq!(
             hist.low_ply.get(2, mv),
-            apply_gravity(low_pre, bonus * 712 / 1024, MAIN_HISTORY_D) as i32,
+            apply_gravity(low_pre, bonus * 734 / 1024, MAIN_HISTORY_D) as i32,
         );
-        // continuation write uses bonus*750/1024 at plane 3, at the first
+        // continuation write uses bonus*795/1024 at plane 3, at the first
         // plane's weight and the multiplier of no positive entry, plus the
         // near-ply constant since i==1.
-        let cont_write = (bonus * 750 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]
+        let cont_write = (bonus * 795 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]
             / 65536)
             + params::CONT_NEAR_PLY.get();
         assert_eq!(
             hist.continuation.get_at(ContPlane::new(3), moved, to),
             apply_gravity(cont_pre, cont_write, CONTINUATION_HISTORY_D) as i32,
         );
-        // pawn write: bonus>0 ⇒ *1104/1024.
+        // pawn write: bonus>0 ⇒ *1056/1024.
         assert_eq!(
             hist.shared.pawn_get(pk, moved, to),
-            apply_gravity(pawn_pre, bonus * 1104 / 1024, PAWN_HISTORY_D) as i32,
+            apply_gravity(pawn_pre, bonus * 1056 / 1024, PAWN_HISTORY_D) as i32,
         );
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn quiet_histories_negative_bonus_uses_459_pawn_scale() {
+    fn quiet_histories_negative_bonus_uses_the_malus_pawn_scale() {
         let mut hist = WorkerHistories::new();
         let pos = simple_pos();
         let ss = 7usize;
@@ -1246,7 +1248,7 @@ mod tests {
         update_quiet_histories(&mut hist, &pos, &stack, ss, mv, bonus);
         assert_eq!(
             hist.shared.pawn_get(pk, moved, to),
-            apply_gravity(pawn_pre, bonus * 459 / 1024, PAWN_HISTORY_D) as i32,
+            apply_gravity(pawn_pre, bonus * 423 / 1024, PAWN_HISTORY_D) as i32,
         );
     }
 
@@ -1257,7 +1259,7 @@ mod tests {
     fn all_stats_capture_best_updates_capture_history() {
         // Black rook on 5e captures a white pawn on 5d. bestMove is a capture,
         // so the capture branch runs: captureHistory[rook][5d][pawn] gets the
-        // +bonus*1427/1024 bump; no quiet updates.
+        // +bonus*1423/1024 bump; no quiet updates.
         let pos = parse_sfen("4k4/9/9/4p4/4R4/9/9/9/4K4 b - 1").unwrap();
         let mut hist = WorkerHistories::new();
         let ss = 8usize;
@@ -1271,8 +1273,8 @@ mod tests {
         assert_eq!(captured.kind, PieceKind::Pawn);
 
         let depth = 6;
-        // bestMove != ttMove here (ttMove is none), so the +364 term is 0.
-        let bonus = (133 * depth - 81).min(1487) + stack[ss - 1].stat_score / 28;
+        // bestMove != ttMove here (ttMove is none), so the +378 term is 0.
+        let bonus = (133 * depth - 85).min(1379) + 38 * stack[ss - 1].stat_score / 1024;
         let pre = hist.capture.get(rook, to, captured) as i16;
 
         update_all_stats(
@@ -1291,7 +1293,7 @@ mod tests {
 
         assert_eq!(
             hist.capture.get(rook, to, captured),
-            apply_gravity(pre, bonus * 1427 / 1024, CAPTURE_HISTORY_D) as i32,
+            apply_gravity(pre, bonus * 1423 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }
 
@@ -1299,7 +1301,7 @@ mod tests {
     #[test]
     fn all_stats_quiet_best_bumps_best_and_decays_others() {
         // bestMove is a quiet pawn push; one other quiet was searched. The best
-        // gets +bonus*899/1024; the other gets the decayed negated malus.
+        // gets +bonus*903/1024; the other gets the decayed negated malus.
         let pos = simple_pos();
         let mut hist = WorkerHistories::new();
         let ss = 8usize;
@@ -1312,8 +1314,8 @@ mod tests {
         let other = Move::make(Square::new(4, 8).unwrap(), Square::new(3, 8).unwrap(), bk);
 
         let depth = 5;
-        let tt_move = best; // bestMove == ttMove ⇒ +364 in the bonus.
-        let bonus = (133 * depth - 81).min(1487) + 364 + stack[ss - 1].stat_score / 28;
+        let tt_move = best; // bestMove == ttMove ⇒ +378 in the bonus.
+        let bonus = (133 * depth - 85).min(1379) + 378 + 38 * stack[ss - 1].stat_score / 1024;
         // One other move was searched, so the bonus grows by a 256th.
         let bonus = bonus + bonus / 256;
         let malus = (968 * depth - 235).min(2244);
@@ -1336,14 +1338,14 @@ mod tests {
             false,
         );
 
-        // Best move mainHistory: +bonus*899/1024.
+        // Best move mainHistory: +bonus*903/1024.
         assert_eq!(
             hist.main.get(us, best),
-            apply_gravity(best_main_pre, bonus * 899 / 1024, MAIN_HISTORY_D) as i32,
+            apply_gravity(best_main_pre, bonus * 903 / 1024, MAIN_HISTORY_D) as i32,
         );
-        // The single non-best quiet: actualMalus starts malus*1159/1024, then
-        // is decayed *921/1024 once, applied negated.
-        let actual_malus = (malus * 1159 / 1024) * 921 / 1024;
+        // The single non-best quiet: actualMalus starts malus*1168/1024, then
+        // is decayed *922/1024 once, applied negated.
+        let actual_malus = (malus * 1168 / 1024) * 922 / 1024;
         assert_eq!(
             hist.main.get(us, other),
             apply_gravity(other_main_pre, -actual_malus, MAIN_HISTORY_D) as i32,
@@ -1361,13 +1363,13 @@ mod tests {
         let depth = 5;
         let us = pos.side_to_move();
         // A parent statistics score of 0 leaves the bonus positive; one of
-        // -60000 makes it -1558, whose growth over two moves, -12.17, rounds
+        // -60000 makes it -1646, whose growth over two moves, -12.86, rounds
         // down to -13 rather than toward zero.
-        for (parent_stat, expected_bonus) in [(0, 584 + 584 * 2 / 256), (-60000, -1558 - 13)] {
+        for (parent_stat, expected_bonus) in [(0, 580 + 580 * 2 / 256), (-60000, -1646 - 13)] {
             let mut stack = fresh_stack(9);
             stack[7].stat_score = parent_stat;
-            let bonus = (133 * depth - 81).min(1487) + parent_stat / 28;
-            assert_eq!(bonus, if parent_stat == 0 { 584 } else { -1558 });
+            let bonus = (133 * depth - 85).min(1379) + 38 * parent_stat / 1024;
+            assert_eq!(bonus, if parent_stat == 0 { 580 } else { -1646 });
             let mut hist = WorkerHistories::new();
             let pre = hist.main.get(us, best) as i16;
             update_all_stats(
@@ -1385,7 +1387,7 @@ mod tests {
             );
             assert_eq!(
                 hist.main.get(us, best),
-                apply_gravity(pre, expected_bonus * 899 / 1024, MAIN_HISTORY_D) as i32,
+                apply_gravity(pre, expected_bonus * 903 / 1024, MAIN_HISTORY_D) as i32,
                 "parent statistics score {parent_stat}",
             );
         }
@@ -1395,7 +1397,7 @@ mod tests {
     #[test]
     fn all_stats_non_best_capture_gets_malus() {
         // A non-best capture in capturesSearched gets captureHistory
-        // -malus*1489/1024. Best is a quiet so the quiet branch runs for it.
+        // -malus*1380/1024. Best is a quiet so the quiet branch runs for it.
         let pos = parse_sfen("4k4/9/9/4p4/3RR4/9/9/9/4K4 b - 1").unwrap();
         let mut hist = WorkerHistories::new();
         let ss = 8usize;
@@ -1433,7 +1435,7 @@ mod tests {
 
         assert_eq!(
             hist.capture.get(rook, cto, captured),
-            apply_gravity(pre, -malus * 1489 / 1024, CAPTURE_HISTORY_D) as i32,
+            apply_gravity(pre, -malus * 1380 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }
 
@@ -1442,7 +1444,7 @@ mod tests {
     fn all_stats_refutation_penalty_hits_prev_ply_continuation() {
         // prevSq real, (ss-1).moveCount == 1 + ttHit, !priorCapture ⇒ the
         // previous ply's continuation plane is penalised at [piece_on(prevSq)]
-        // [prevSq] with -malus*713/1024.
+        // [prevSq] with -malus*704/1024.
         let pos = simple_pos();
         let mut hist = WorkerHistories::new();
         let ss = 8usize;
@@ -1492,7 +1494,7 @@ mod tests {
             false,
         );
 
-        let write = (-malus * 713 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]
+        let write = (-malus * 704 / 1024 * conthist_bonuses()[0].1 * conthist_multipliers()[0]
             / 65536)
             + params::CONT_NEAR_PLY.get();
         assert_eq!(
@@ -1561,22 +1563,22 @@ mod tests {
         assert_eq!(
             hist.shared
                 .correction_get(pos2.minor_piece_key(), CorrChannel::Minor),
-            apply_gravity(minor_pre, bonus * 150 / 128, CORRECTION_HISTORY_D) as i32,
+            apply_gravity(minor_pre, bonus * 144 / 128, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
             hist.shared
                 .correction_get(pos2.non_pawn_key(Color::White), CorrChannel::NonPawnWhite),
-            apply_gravity(wnp_pre, bonus * 186 / 128, CORRECTION_HISTORY_D) as i32,
+            apply_gravity(wnp_pre, bonus * 179 / 128, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
             hist.shared
                 .correction_get(pos2.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack),
-            apply_gravity(bnp_pre, bonus * 186 / 128, CORRECTION_HISTORY_D) as i32,
+            apply_gravity(bnp_pre, bonus * 179 / 128, CORRECTION_HISTORY_D) as i32,
         );
         // The two continuation-correction planes are the same plane here, so the
-        // 130/128 write then the 70/128 write compose.
-        let after_130 = apply_gravity(cc_pre, bonus * 130 / 128, CORRECTION_HISTORY_D);
-        let after_70 = apply_gravity(after_130, bonus * 70 / 128, CORRECTION_HISTORY_D);
+        // 124/128 write then the 70/128 write compose.
+        let after_124 = apply_gravity(cc_pre, bonus * 124 / 128, CORRECTION_HISTORY_D);
+        let after_70 = apply_gravity(after_124, bonus * 70 / 128, CORRECTION_HISTORY_D);
         assert_eq!(
             hist.continuation_correction.get_at(plane, bp, to),
             after_70 as i32,
@@ -1584,7 +1586,7 @@ mod tests {
         // The plane six plies back takes its own share.
         assert_eq!(
             hist.continuation_correction.get_at(six_plane, bp, to),
-            apply_gravity(six_pre, bonus * 35 / 128, CORRECTION_HISTORY_D) as i32,
+            apply_gravity(six_pre, bonus * 32 / 128, CORRECTION_HISTORY_D) as i32,
         );
     }
 

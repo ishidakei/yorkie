@@ -3,6 +3,6 @@
   "depth": 16,
   "bestmove": "3d2c+",
   "score": { "mate": 7 },
-  "nodes": 35906,
-  "pv": ["3d2c+", "S*4a", "5b4a", "S*5b", "4b5b", "L*5a"]
+  "nodes": 38120,
+  "pv": ["3d2c+", "S*4a", "5b4a", "S*5b", "4b5b", "L*7a"]
 }

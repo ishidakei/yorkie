@@ -388,6 +388,46 @@ fn reduced_depth(new_depth: i32, r: i32, ply: i32, root_depth: i32, pv_node: boo
     (new_depth + (-r / 1024).min(extension_cap)).max(1) + pv_node as i32
 }
 
+/// The depth of a PV node's full-window search of a move, `new_depth` raised
+/// to 1 where the move would otherwise enter the quiescence search directly:
+/// at the root from the second iteration on, so that a completed root search
+/// never ends in a one-move PV, and for the transposition-table move when its
+/// entry is deep enough or holds a decisive value.
+fn pv_search_depth(
+    new_depth: i32,
+    root_node: bool,
+    root_depth: i32,
+    tt_move: bool,
+    tt_value: Value,
+    tt_depth: i32,
+) -> i32 {
+    if (root_node && root_depth >= 2)
+        || (tt_move
+            && ((is_valid(tt_value) && is_decisive(tt_value) && tt_depth > 0) || tt_depth > 1))
+    {
+        new_depth.max(1)
+    } else {
+        new_depth
+    }
+}
+
+/// The reduction, in 1/1024 plies, taken off a late move at a node on a
+/// transposition-table PV. The stored-value term counts only a value the entry
+/// holds: a miss's `VALUE_NONE` sits above every alpha, so it is tested first.
+fn ttpv_reduction(
+    pv_node: bool,
+    tt_value: Value,
+    alpha: Value,
+    deep_entry: bool,
+    cut_node: bool,
+) -> i32 {
+    params::LMR_TTPV_BASE.get()
+        + pv_node as i32 * params::LMR_TTPV_PV_NODE.get()
+        + (is_valid(tt_value) && tt_value > alpha) as i32 * params::LMR_TTPV_TT_VALUE.get()
+        + deep_entry as i32
+            * (params::LMR_TTPV_TT_DEPTH.get() + cut_node as i32 * params::LMR_TTPV_CUT_NODE.get())
+}
+
 /// The weight, in 32nds, of a root move's latest search in its average scores:
 /// `searched` is that search's nodes and `effort` the move's nodes with them.
 /// The more of the effort the latest search holds, the more it counts, from 12
@@ -2873,7 +2913,7 @@ impl<N: NetworkParams> QSearch<N> {
 
         // `contHist[] = {(ss-1)->continuationHistory}`. The qsearch evasion
         // score reads plane `[0]`, the previous ply's REAL continuation plane;
-        // with untouched tables it holds the uniform -586 fill, so the depth-1
+        // with untouched tables it holds the uniform -553 fill, so the depth-1
         // evasion ordering is a constant shift.
         let cont_planes: [ContPlane; 6] = std::array::from_fn(|i| recent[5 - i].cont_hist);
         let (slot, scratch) = Self::split_picker_scratch(scratch);
@@ -4115,11 +4155,13 @@ impl<N: NetworkParams> QSearch<N> {
         captured: Option<Piece>,
     ) -> i32 {
         if let (true, Some(cap_piece)) = (capture, captured) {
-            params::LMR_CAPTURE_STAT.get() * piece_value(cap_piece) / 128
-                + self
-                    .histories
-                    .capture
-                    .get(moved_piece, mv.to_sq(), cap_piece)
+            (params::LMR_CAPTURE_STAT.get() * piece_value(cap_piece)
+                + params::LMR_CAPTURE_HISTORY.get()
+                    * self
+                        .histories
+                        .capture
+                        .get(moved_piece, mv.to_sq(), cap_piece))
+                / 128
         } else if capture {
             // A capture always carries a victim, so this arm is unreachable;
             // returning `0` keeps it panic-free instead of an `expect`.
@@ -4151,11 +4193,11 @@ impl<N: NetworkParams> QSearch<N> {
     }
 
     /// `lmr_divisor(depth)`: the divisor of the history a quiet move's reduced
-    /// depth takes at shallow depth, least at depth 8 and growing with the
-    /// squared distance from it, the depth capped at 16.
+    /// depth takes at shallow depth: `lmr_history_div` at depths 8 and 9,
+    /// growing with `(d - 9) * (d - 8)` away from them, the depth capped at 16.
     fn lmr_history_divisor(depth: i32) -> i32 {
-        let d = depth.min(16) - 8;
-        params::LMR_HISTORY_DIV.get() + params::LMR_HISTORY_DIV_DEPTH.get() * d * d
+        let d = depth.min(16);
+        params::LMR_HISTORY_DIV.get() + params::LMR_HISTORY_DIV_DEPTH.get() * (d - 9) * (d - 8)
     }
 
     /// `correction_value(*this, pos, ss)`: a weighted sum of the side-to-move
@@ -4196,9 +4238,8 @@ impl<N: NetworkParams> QSearch<N> {
             .and_then(|prev_move| {
                 let to = prev_move.to_sq();
                 pos.board().get(to).map(|pc| {
-                    params::CORR_CONT.get()
-                        * (corr.get_at(prev2.cont_corr, pc, to)
-                            + corr.get_at(prev4.cont_corr, pc, to))
+                    params::CORR_CONT_2.get() * corr.get_at(prev2.cont_corr, pc, to)
+                        + params::CORR_CONT_4.get() * corr.get_at(prev4.cont_corr, pc, to)
                         + params::CORR_CONT_6.get() * corr.get_at(prev6.cont_corr, pc, to)
                 })
             })
@@ -5232,19 +5273,25 @@ impl<N: NetworkParams> QSearch<N> {
                         continue;
                     }
                 } else if !self.stack[s].follow_pv || !pv_node {
-                    let mut history = self.histories.continuation.get_at(
-                        self.stack[s - 1].cont_hist,
-                        moved_piece,
-                        mv.to_sq(),
-                    ) + self.histories.continuation.get_at(
-                        self.stack[s - 2].cont_hist,
-                        moved_piece,
-                        mv.to_sq(),
-                    ) + self.histories.shared.pawn_get(
-                        pos.pawn_key(),
-                        moved_piece,
-                        mv.to_sq(),
-                    );
+                    let mut history = (params::HISTORY_PRUNE_CONT_1.get()
+                        * self.histories.continuation.get_at(
+                            self.stack[s - 1].cont_hist,
+                            moved_piece,
+                            mv.to_sq(),
+                        )
+                        + params::HISTORY_PRUNE_CONT_2.get()
+                            * self.histories.continuation.get_at(
+                                self.stack[s - 2].cont_hist,
+                                moved_piece,
+                                mv.to_sq(),
+                            )
+                        + params::HISTORY_PRUNE_PAWN.get()
+                            * self.histories.shared.pawn_get(
+                                pos.pawn_key(),
+                                moved_piece,
+                                mv.to_sq(),
+                            ))
+                        / 1024;
                     if history < params::CONT_HISTORY_PRUNE.get() * depth {
                         continue;
                     }
@@ -5392,7 +5439,7 @@ impl<N: NetworkParams> QSearch<N> {
                             pos,
                             &self.stack[..],
                             s,
-                            bonus,
+                            params::MULTICUT_CORRECTION_SCALE.get() * bonus / 1024,
                         );
                     }
                     #[cfg(feature = "verbose3")]
@@ -5461,12 +5508,7 @@ impl<N: NetworkParams> QSearch<N> {
             new_depth += extension;
 
             if self.stack[s].tt_pv {
-                r -= params::LMR_TTPV_BASE.get()
-                    + pv_node as i32 * params::LMR_TTPV_PV_NODE.get()
-                    + (tt_value > alpha) as i32 * params::LMR_TTPV_TT_VALUE.get()
-                    + (tt_data.depth >= depth) as i32
-                        * (params::LMR_TTPV_TT_DEPTH.get()
-                            + cut_node as i32 * params::LMR_TTPV_CUT_NODE.get());
+                r -= ttpv_reduction(pv_node, tt_value, alpha, tt_data.depth >= depth, cut_node);
             }
             r += params::LMR_OFFSET.get();
             r -= move_count * params::LMR_MOVE_COUNT.get();
@@ -5626,12 +5668,14 @@ impl<N: NetworkParams> QSearch<N> {
 
             if pv_node && (move_count == 1 || value > alpha || (wide && value >= alpha)) {
                 self.stack[s + 1].pv.clear();
-                if Some(mv) == tt_move
-                    && ((is_valid(tt_value) && is_decisive(tt_value) && tt_data.depth > 0)
-                        || tt_data.depth > 1)
-                {
-                    new_depth = new_depth.max(1);
-                }
+                new_depth = pv_search_depth(
+                    new_depth,
+                    root_node,
+                    self.root_depth,
+                    Some(mv) == tt_move,
+                    tt_value,
+                    tt_data.depth,
+                );
                 self.pv_node = true;
                 self.set_read_tt(true);
                 value = -self.search(
@@ -5895,7 +5939,9 @@ impl<N: NetworkParams> QSearch<N> {
                 prev_sq,
                 quiets_searched.as_slice(),
                 captures_searched.as_slice(),
-                depth,
+                // A ply deeper where the best value did not fall below the
+                // static evaluation.
+                depth + (!in_check && self.stack[s].static_eval <= best_value) as i32,
                 tt_move,
                 prior_capture,
             );
@@ -6560,26 +6606,26 @@ mod tests {
         assert!(!p.in_check());
         assert!(p.mate_1ply().is_none());
         let m = lance_capture(&p);
-        // futilityBase == staticEval(0) + 306 == 306; the victim is a pawn.
+        // futilityBase == staticEval(0) + 316 == 316; the victim is a pawn.
         assert_eq!(p.board().get(m.to_sq()).map(piece_value), Some(90));
         assert!(!p.see_ge(m, -74), "SEE(-225) must fail the -74 gate");
-        assert!(p.see_ge(m, -306), "SEE(-225) must clear a -306 gate");
-        assert!(!p.see_ge(m, -106), "SEE(-225) must fail a -106 gate");
+        assert!(p.see_ge(m, -316), "SEE(-225) must clear a -316 gate");
+        assert!(!p.see_ge(m, -115), "SEE(-225) must fail a -115 gate");
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn futility_first_prune_floors_bestvalue_at_futility_value() {
-        // alpha == 395 == futilityBase (FRESH_EVAL + 306) + PawnValue(90): the
+        // alpha == 405 == futilityBase (FRESH_EVAL + 316) + PawnValue(90): the
         // first futility test `futilityValue <= alpha` fires, flooring
-        // bestValue at 395.
+        // bestValue at 405.
         let net = zero_net();
         let _tt = fresh_tt();
         let out = {
             let mut q = QSearch::new(net.network());
-            q.run(&mut pos(LANCE_SEE), 395, 396, false, true)
+            q.run(&mut pos(LANCE_SEE), 405, 406, false, true)
         };
-        assert_eq!(out.value, FRESH_EVAL + 306 + 90);
+        assert_eq!(out.value, FRESH_EVAL + 316 + 90);
         assert_eq!(out.nodes, 0, "the only capture is futility-pruned");
     }
 
@@ -6587,7 +6633,7 @@ mod tests {
     #[test]
     fn futility_see_branch_floors_bestvalue_at_min_alpha_base() {
         // alpha == 200: futilityValue > alpha, but SEE(-225) < alpha -
-        // futilityBase (== -106), so the SEE branch fires with the floor
+        // futilityBase (== -115), so the SEE branch fires with the floor
         // `min(alpha, futilityBase) == min == 200`.
         let net = zero_net();
         let _tt = fresh_tt();
@@ -6676,7 +6722,7 @@ mod tests {
     fn correction_value_on_fresh_tables_is_the_initial_reads() {
         // Checked both at ply 0, where the previous move is not ok, and at a
         // deeper ply with a real previous move. Every channel starts at its
-        // init, -5, and every continuation-correction plane at its own, 6:
+        // init, -5, and every continuation-correction plane at its own, 5:
         // without a previous move the sum is a point down, with one it is
         // neutral.
         let net = zero_net();
@@ -6700,7 +6746,7 @@ mod tests {
             // constant standing for its three readings.
             q.stack[TestQSearch::si(0) - 1].current_move = None;
             let cv0 = q.correction_value(&p, 0);
-            assert_eq!(cv0, channels + 80695, "`{sfen}` at ply 0");
+            assert_eq!(cv0, channels + 76511, "`{sfen}` at ply 0");
 
             // Any previous move whose destination holds a piece works.
             let occupied = (0..81u8)
@@ -6718,7 +6764,7 @@ mod tests {
             let init = params::CONT_CORRECTION_INIT.get();
             assert_eq!(
                 cv2,
-                channels + 7885 * 2 * init + 6307 * init,
+                channels + (8335 + 8337 + 6237) * init,
                 "`{sfen}` at ply 2"
             );
 
@@ -6755,15 +6801,15 @@ mod tests {
 
         let before = q.correction_value(&p, 0);
         // Gravity-update the pawn channel from its init to its limit
-        // (`+1024`), read live and weighted by 13806 in `correction_value`.
+        // (`+1024`), read live and weighted by 14120 in `correction_value`.
         q.histories
             .shared
             .correction_update(p.pawn_key(), CorrChannel::Pawn, 1_000_000);
         let after = q.correction_value(&p, 0);
         assert_eq!(
             after - before,
-            13806 * (1024 - params::CORRECTION_HISTORY_INIT.get()),
-            "correction_value must read the live worker pawn channel (to +1024 × weight 13806)"
+            14120 * (1024 - params::CORRECTION_HISTORY_INIT.get()),
+            "correction_value must read the live worker pawn channel (to +1024 × weight 14120)"
         );
     }
 
@@ -8606,35 +8652,145 @@ mod tests {
             );
         }
 
-        // reduction(i, d, mn) = rs + (!i)*rs*197/512 + 948, rs = red[d]*red[mn].
+        // reduction(i, d, mn) = rs + (!i)*rs*193/512 + 961, rs = red[d]*red[mn].
         let rs = REDUCTIONS[8] * REDUCTIONS[4];
-        assert_eq!(TestQSearch::reduction(true, 8, 4), rs + 948);
+        assert_eq!(TestQSearch::reduction(true, 8, 4), rs + 961);
         assert_eq!(
             TestQSearch::reduction(false, 8, 4),
-            rs + rs * 197 / 512 + 948
+            rs + rs * 193 / 512 + 961
         );
         let rs2 = REDUCTIONS[10] * REDUCTIONS[2];
         assert_eq!(
             TestQSearch::reduction(false, 10, 2),
-            rs2 + rs2 * 197 / 512 + 948
+            rs2 + rs2 * 193 / 512 + 961
         );
     }
 
     #[test]
-    fn the_history_divisor_is_least_at_depth_eight_and_stops_growing_at_sixteen() {
-        // lmr_divisor(d) = 3000 + 7 * (min(d, 16) - 8)^2.
+    fn the_history_divisor_is_least_at_depths_eight_and_nine_and_stops_growing_at_sixteen() {
+        // lmr_divisor(d) = 2989 + 6 * (d - 9) * (d - 8), d = min(depth, 16).
         for (depth, divisor) in [
-            (1, 3343),
-            (7, 3007),
-            (8, 3000),
-            (9, 3007),
-            (16, 3448),
-            (40, 3448),
+            (1, 3325),
+            (7, 3001),
+            (8, 2989),
+            (9, 2989),
+            (10, 3001),
+            (16, 3325),
+            (40, 3325),
         ] {
             assert_eq!(
                 TestQSearch::lmr_history_divisor(depth),
                 divisor,
                 "depth {depth}"
+            );
+        }
+    }
+
+    /// A transposition-table PV node whose entry holds no value gets the
+    /// reduction without the stored-value term: `VALUE_NONE` sits above every
+    /// alpha, but it is not a value the entry stores.
+    #[test]
+    fn a_ttpv_node_without_a_stored_value_is_reduced_without_the_value_term() {
+        let base = params::LMR_TTPV_BASE.get();
+        let pv = params::LMR_TTPV_PV_NODE.get();
+        let value_term = params::LMR_TTPV_TT_VALUE.get();
+        let deep = params::LMR_TTPV_TT_DEPTH.get();
+        let cut = params::LMR_TTPV_CUT_NODE.get();
+        assert!(value_term > 0);
+        for alpha in [-VALUE_INFINITE, -500, 0, 500, VALUE_INFINITE - 1] {
+            assert!(VALUE_NONE > alpha, "the unguarded test would count {alpha}");
+            assert_eq!(ttpv_reduction(false, VALUE_NONE, alpha, false, false), base);
+            assert_eq!(
+                ttpv_reduction(true, VALUE_NONE, alpha, false, false),
+                base + pv
+            );
+            assert_eq!(
+                ttpv_reduction(false, VALUE_NONE, alpha, true, true),
+                base + deep + cut
+            );
+        }
+        // A stored value counts on its own side of alpha.
+        assert_eq!(
+            ttpv_reduction(false, 100, 99, false, false),
+            base + value_term
+        );
+        assert_eq!(ttpv_reduction(false, 99, 99, false, false), base);
+        assert_eq!(
+            ttpv_reduction(true, 100, 99, true, true),
+            base + pv + value_term + deep + cut
+        );
+    }
+
+    /// From the second iteration on, a root move whose full-window search
+    /// would enter the quiescence search directly is searched at depth 1;
+    /// in the first iteration, and below the root, it is not.
+    #[test]
+    fn a_root_move_is_searched_at_depth_one_from_the_second_iteration() {
+        for root_depth in [2, 3, 30] {
+            assert_eq!(
+                pv_search_depth(0, true, root_depth, false, VALUE_NONE, -6),
+                1
+            );
+            assert_eq!(
+                pv_search_depth(-1, true, root_depth, false, VALUE_NONE, -6),
+                1
+            );
+            assert_eq!(
+                pv_search_depth(4, true, root_depth, false, VALUE_NONE, -6),
+                4
+            );
+            assert_eq!(
+                pv_search_depth(0, false, root_depth, false, VALUE_NONE, -6),
+                0
+            );
+        }
+        assert_eq!(pv_search_depth(0, true, 1, false, VALUE_NONE, -6), 0);
+        // The transposition-table move's own rule, root or not.
+        assert_eq!(pv_search_depth(0, false, 1, true, VALUE_NONE, 2), 1);
+        assert_eq!(pv_search_depth(0, false, 1, true, VALUE_NONE, 1), 0);
+        assert_eq!(pv_search_depth(0, false, 1, true, mate_in(5), 1), 1);
+        assert_eq!(pv_search_depth(0, false, 1, true, mate_in(5), 0), 0);
+    }
+
+    /// The same rule in a root search: a depth-1 root node in the second
+    /// iteration (an aspiration re-search can reduce the root's depth to 1)
+    /// searches its first move a ply deep, so the move's PV goes on past it;
+    /// in the first iteration the move's reply is the quiescence search's,
+    /// which in the start position stands pat and leaves a one-move PV.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_depth_one_root_search_in_the_second_iteration_builds_a_longer_pv() {
+        let net = zero_net();
+        let p = pos("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
+        for (root_depth, longer) in [(1, false), (2, true)] {
+            let _tt = fresh_tt();
+            let mut q = QSearch::new(net.network());
+            q.nodes = 0;
+            q.sel_depth = 0;
+            q.root_us = p.side_to_move();
+            q.root_depth = root_depth;
+            let mut root_moves = generate_root_moves(&p);
+            let mut work = p.clone();
+            q.lend_picker_scratch(|this, scratch| {
+                this.search(
+                    &mut work,
+                    0,
+                    -VALUE_INFINITE,
+                    VALUE_INFINITE,
+                    1,
+                    false,
+                    true,
+                    None,
+                    Some(&mut root_moves),
+                    scratch,
+                )
+            });
+            let first = &root_moves[0];
+            assert_eq!(
+                first.pv.len() > 1,
+                longer,
+                "root depth {root_depth}: PV {:?}",
+                first.pv
             );
         }
     }
@@ -8657,23 +8813,24 @@ mod tests {
         let q = QSearch::new(net.network());
         let s = TestQSearch::si(2); // sentinels (ss-1)/(ss-2) below it exist.
 
-        // Quiet: (2252 * mainHistory + 1126 * contHist[0] + 1093 * contHist[1])
+        // Quiet: (2236 * mainHistory + 1160 * contHist[0] + 1082 * contHist[1])
         // / 1024. The main history starts at -5; both continuation planes are
-        // the sentinel plane 0, filled -586.
+        // the sentinel plane 0, filled -553.
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let quiet = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
         assert_eq!(
             q.move_stat_score(Color::Black, bp, quiet, s, false, None),
-            (2252 * -5 + 1126 * -586 + 1093 * -586) / 1024,
+            (2236 * -5 + 1160 * -553 + 1082 * -553) / 1024,
         );
 
-        // Capture: 873*PieceValue[pawn]/128 + captureHistory init(-742).
+        // Capture: (973 * PieceValue[pawn] + 124 * captureHistory init (-731))
+        // / 128, one quotient for both terms.
         let wp = Piece::new(PieceKind::Pawn, Color::White);
         let rook = Piece::new(PieceKind::Rook, Color::Black);
         let cap = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), rook);
         assert_eq!(
             q.move_stat_score(Color::Black, rook, cap, s, true, Some(wp)),
-            873 * 90 / 128 - 742,
+            (973 * 90 + 124 * -731) / 128,
         );
     }
 
@@ -8682,23 +8839,23 @@ mod tests {
     fn razoring_boundary_returns_qsearch_without_do_move() {
         let net = zero_net();
         // eval == FRESH_EVAL (-1), depth 1, an all node ⇒ razoring fires when
-        // alpha - 342 > -1, i.e. alpha > 341. It returns qsearch<NonPV>, which
+        // alpha - 339 > -1, i.e. alpha > 338. It returns qsearch<NonPV>, which
         // for two bare kings makes no do_move.
         let tt = fresh_tt();
         let fired_nodes = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut pos(TWO_KINGS), 342, 343, 1, false, false);
+            q.run_search(&mut pos(TWO_KINGS), 339, 340, 1, false, false);
             q.nodes
         };
         assert_eq!(fired_nodes, 0, "razoring returns qsearch with no do_move");
 
-        // At the boundary (alpha 341 ⇒ -1 < -1 is false) razoring does not
+        // At the boundary (alpha 338 ⇒ -1 < -1 is false) razoring does not
         // fire and the move loop searches the king moves. The same table,
         // emptied: the second half must start where the first did.
         tt.clear();
         let not_nodes = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut pos(TWO_KINGS), 341, 342, 1, false, false);
+            q.run_search(&mut pos(TWO_KINGS), 338, 339, 1, false, false);
             q.nodes
         };
         assert!(not_nodes > 0, "at the boundary razoring must not fire");
@@ -8707,7 +8864,7 @@ mod tests {
         tt.clear();
         let cut_nodes = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut pos(TWO_KINGS), 342, 343, 1, true, false);
+            q.run_search(&mut pos(TWO_KINGS), 339, 340, 1, true, false);
             q.nodes
         };
         assert!(cut_nodes > 0, "a cut node is not razored");
@@ -8717,26 +8874,26 @@ mod tests {
     #[test]
     fn futility_boundary_returns_the_beta_weighted_blend() {
         let net = zero_net();
-        // depth 1, !ttHit ⇒ futilityMult min(45 + 4, 85) - 20 = 29, improving
-        // false, opponentWorsening true ⇒ margin = 29 - 335*29/1024 = 20.
-        // Futility fires when eval >= beta and eval - 20 >= beta; with eval
-        // FRESH_EVAL (-1) that is beta <= -21. It returns
-        // (661*beta + 363*eval)/1024.
+        // depth 1, !ttHit ⇒ futilityMult min(45 + 4, 87) - 20 = 29, improving
+        // false, opponentWorsening true ⇒ margin = 29 - 316*29/1024 = 21.
+        // Futility fires when eval >= beta and eval - 21 >= beta; with eval
+        // FRESH_EVAL (-1) that is beta <= -22. It returns
+        // (702*beta + 322*eval)/1024.
         let tt = fresh_tt();
         let (v, n) = {
             let mut q = QSearch::new(net.network());
-            let v = q.run_search(&mut pos(TWO_KINGS), -22, -21, 1, false, false);
+            let v = q.run_search(&mut pos(TWO_KINGS), -23, -22, 1, false, false);
             (v, q.nodes)
         };
-        assert_eq!(v, (661 * -21 + 363 * FRESH_EVAL) / 1024); // -13
+        assert_eq!(v, (702 * -22 + 322 * FRESH_EVAL) / 1024); // -15
         assert_eq!(n, 0, "futility returns before any do_move");
 
-        // beta == -20: eval - margin (-21) < beta, so futility does not fire.
+        // beta == -21: eval - margin (-22) < beta, so futility does not fire.
         // The same table, emptied.
         tt.clear();
         let n2 = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut pos(TWO_KINGS), -21, -20, 1, false, false);
+            q.run_search(&mut pos(TWO_KINGS), -22, -21, 1, false, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary futility must not fire");
@@ -8756,8 +8913,8 @@ mod tests {
             .find(|&m| !m.is_drop() && p.board().get(m.to_sq()).is_none())
             .expect("a quiet king move exists");
 
-        // depth 1, improving false ⇒ null fires when -1 >= beta + 365 - 13,
-        // i.e. beta <= -353. R = 7 + 352/256 = 8, depth-R < 0 ⇒ the child is
+        // depth 1, improving false ⇒ null fires when -1 >= beta + 390 - 13,
+        // i.e. beta <= -378. R is at least 7, depth-R < 0 ⇒ the child is
         // qsearch (no do_move). After the null move the child has no previous
         // move either, so it stands pat at FRESH_EVAL, and the null value is
         // its negation.
@@ -8774,7 +8931,7 @@ mod tests {
         );
         let (v, n) = {
             let mut q = QSearch::new(net.network());
-            let v = q.run_search(&mut p.clone(), -354, -353, 1, true, false);
+            let v = q.run_search(&mut p.clone(), -379, -378, 1, true, false);
             (v, q.nodes)
         };
         assert_eq!(
@@ -8783,7 +8940,7 @@ mod tests {
         );
         assert_eq!(n, 0, "null move + qsearch make no counted do_move");
 
-        // beta == -352: -1 >= -352 - 13 + 365 == 0 is false ⇒ null does not fire.
+        // beta == -377: -1 >= -377 - 13 + 390 == 0 is false ⇒ null does not fire.
         // The same table, emptied and re-seeded.
         tt.clear();
         prewrite(
@@ -8798,7 +8955,7 @@ mod tests {
         );
         let n2 = {
             let mut q = QSearch::new(net.network());
-            q.run_search(&mut p.clone(), -353, -352, 1, true, false);
+            q.run_search(&mut p.clone(), -378, -377, 1, true, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary null move must not fire");
@@ -8829,17 +8986,17 @@ mod tests {
         );
         // depth 4; improving becomes true (the evaluation, -1, is at least
         // beta), so probCutDepth = 4 - 3 - 2 < 1 (no verification search) and
-        // probCutBeta = beta + 241 - 64 = -47. The child's evaluation is left
+        // probCutBeta = beta + 242 - 66 = -48. The child's evaluation is left
         // as it is by the fresh correction, a previous move having been made,
-        // so the capture's qsearch value is 0 >= -47, and ProbCut returns
-        // value - (probCutBeta - beta) = 0 - (-47 - (-224)) = -177, having made
+        // so the capture's qsearch value is 0 >= -48, and ProbCut returns
+        // value - (probCutBeta - beta) = 0 - (-48 - (-224)) = -176, having made
         // exactly one do_move.
         let (v, n) = {
             let mut q = QSearch::new(net.network());
             let v = q.run_search(&mut p.clone(), -225, -224, 4, false, false);
             (v, q.nodes)
         };
-        assert_eq!(v, -177);
+        assert_eq!(v, -176);
         assert_eq!(n, 1, "one ProbCut capture is searched");
     }
 
@@ -8878,16 +9035,16 @@ mod tests {
             .correction_get(pawn_key, CorrChannel::Pawn);
 
         // A small zero-window above 0 makes every white king move (value 0) fail
-        // low without tripping razoring (which needs eval < alpha - 342).
+        // low without tripping razoring (which needs eval < alpha - 339).
         let v = q.lend_picker_scratch(|this, scratch| {
             this.search(&mut p, 1, 1, 2, 1, false, false, None, None, scratch)
         });
         assert_eq!(v, 0);
 
-        // bonusScale = -241 - (-20000/98) + 59 = 22; scaledBonus = 65*22 = 1430.
-        // mainHistory[~White=Black][prev] << 1430*215/32768 == 9 (from -5).
-        assert_eq!(q.histories.main.get(Color::Black, prev), 4);
-        // pawn plane [blackKing][5a] << 1430*324/8192 == 56 (moves off -1238).
+        // bonusScale = -235 - (-20000/109) + 59 = 7; scaledBonus = 65*7 = 455.
+        // mainHistory[~White=Black][prev] << 455*212/32768 == 2 (from -5).
+        assert_eq!(q.histories.main.get(Color::Black, prev), -3);
+        // pawn plane [blackKing][5a] << 455*329/8192 == 18 (moves off -1292).
         assert_ne!(
             q.histories.shared.pawn_get(pawn_key, bk, prev_sq),
             pawn_before

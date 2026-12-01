@@ -274,7 +274,7 @@ impl CapturePieceToHistory {
     }
 
     /// Overwrite every entry with `v` — the reference's
-    /// `captureHistory.fill(v)` (init `-742` by default).
+    /// `captureHistory.fill(v)` (init `-731` by default).
     pub fn fill(&mut self, v: i16) {
         self.table
             .iter_mut()
@@ -463,7 +463,7 @@ impl PieceToHistory {
     }
 
     /// Overwrite every entry with `v` — the reference fills each
-    /// `continuationHistory` plane with `-586`.
+    /// `continuationHistory` plane with `-553`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().flatten().for_each(|e| *e = v);
     }
@@ -492,7 +492,7 @@ pub(crate) type LowPlyTable = [[i16; 1 << 16]; LOW_PLY_HISTORY_SIZE];
 
 /// The value every [`LowPlyHistory`] entry is re-filled to at each `go`, the
 /// reference's.
-pub const LOW_PLY_HISTORY_FILL: i16 = 102;
+pub const LOW_PLY_HISTORY_FILL: i16 = 105;
 
 /// `lowPlyHistory[ply][move]` — the near-root quiet bonus. Re-filled per `go`
 /// through [`fill`](LowPlyHistory::fill) at the root, to
@@ -931,7 +931,7 @@ impl SharedHistories {
     }
 
     /// The pawn-structure bonus for piece `pc` moving to `to` in the plane keyed
-    /// by `pawn_key`. `-1338` on a fresh table by default.
+    /// by `pawn_key`. `-1292` on a fresh table by default.
     pub fn pawn_get(&self, pawn_key: u64, pc: Piece, to: Square) -> i32 {
         self.pawn_cell(pawn_key, pc, to).load(Ordering::Relaxed) as i32
     }
@@ -1155,7 +1155,7 @@ impl ContinuationHistory {
     }
 
     /// Overwrite every entry with `v` — the reference fills each continuation
-    /// plane with `-586`.
+    /// plane with `-553`.
     pub fn fill(&mut self, v: i16) {
         self.table.iter_mut().for_each(|plane| plane.fill(v));
     }
@@ -1191,7 +1191,8 @@ impl ContinuationHistory {
     }
 }
 
-/// `TTMoveHistory`: a single gravity entry with `D = 8192`, init `0`.
+/// `TTMoveHistory`: a single gravity entry with `D = 8192`. Zero when fresh;
+/// a cleared bundle sets it to `tt_move_history_init`.
 #[derive(Default)]
 pub struct TtMoveHistory {
     entry: i16,
@@ -1204,6 +1205,11 @@ impl TtMoveHistory {
     /// A fresh, zero entry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An entry holding `value`.
+    pub fn with_value(value: i16) -> Self {
+        Self { entry: value }
     }
 
     /// The current value.
@@ -1334,13 +1340,13 @@ mod shared_tests {
         let _ = SharedHistories::new(0);
     }
 
-    /// Init values: pawn `-1338`, correction `-5`, across distinct slots.
+    /// Init values: pawn `-1292`, correction `-5`, across distinct slots.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn init_values() {
         let sh = SharedHistories::new(1);
-        assert_eq!(sh.pawn_get(0, bp(), to()), -1338);
-        assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1338);
+        assert_eq!(sh.pawn_get(0, bp(), to()), -1292);
+        assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1292);
         for &side in &[0u64, 1] {
             for &ch in &CHANNELS {
                 assert_eq!(sh.correction_get(side, ch), -5);

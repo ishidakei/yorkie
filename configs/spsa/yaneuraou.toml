@@ -13,44 +13,45 @@
 
 # Razoring at an all node: alpha - razor_base - razor_depth * depth.
 razor_base = 0
-razor_depth = 342
+razor_depth = 339
 
 # Futility pruning per ply: min(this + futility_mult_depth * depth,
 # futility_mult_max); the no-TT-hit margin is that less futility_tt_miss.
 futility_mult = 45
 futility_mult_depth = 4
-futility_mult_max = 85
+futility_mult_max = 87
 
 # Futility pruning returns (this * beta + (1024 - this) * eval) / 1024.
-futility_beta_weight = 661
+futility_beta_weight = 702
 
 # Null move: tried while static eval >= beta - nmp_depth_margin * depth
 # - nmp_improving * improving + this.
-nmp_margin = 365
+nmp_margin = 390
 
 # Null move: R = this + depth / 3.
 nmp_reduction = 7
 
 # ProbCut beta = beta + this - probcut_improving * improving.
-probcut_margin = 241
+probcut_margin = 242
 
 # TT ProbCut at the head of the move loop: beta + this.
-small_probcut_margin = 428
+small_probcut_margin = 404
 
-# Singular beta = ttValue - (this + 66 * off-PV ttPv) * depth / singular_margin_div.
-singular_margin = 59
+# Singular beta = ttValue - (this + singular_off_pv * off-PV ttPv) * depth
+# / singular_margin_div.
+singular_margin = 947
 
 # LMR base reduction: ... + lmr_base.
-lmr_base = 948
+lmr_base = 961
 
 # LMR at a cut node: r += this + lmr_cut_node_no_tt_move * no TT move.
-lmr_cut_node = 4026
+lmr_cut_node = 4267
 
 # Quiet futility at shallow depth: per ply of the reduced depth.
-quiet_futility_depth = 119
+quiet_futility_depth = 112
 
 # Quiescence search futility margin.
-qs_futility_margin = 306
+qs_futility_margin = 316
 
 # Quiescence search SEE threshold for a capture.
 qs_see_margin = -74
@@ -61,8 +62,8 @@ qs_stand_pat_weight = 441
 
 # Quiescence search: a node that fails high returns (qs_fail_high_best * best
 # + qs_fail_high_beta * beta) / 1024.
-qs_fail_high_best = 462
-qs_fail_high_beta = 562
+qs_fail_high_best = 482
+qs_fail_high_beta = 542
 
 # Aspiration window half-width before the score-spread term.
 aspiration_delta = 5
@@ -72,17 +73,17 @@ aspiration_delta = 5
 # quotient by about a thousandth.
 #
 # Aspiration half-width: aspiration_delta + |mean squared score| / this.
-aspiration_spread_div = 10193
+aspiration_spread_div = 11172
 
 # Aspiration window: each fail adds delta * this / 128 to the half-width,
 # and at least 1.
-aspiration_widen = 47
+aspiration_widen = 49
 
 # Aspiration loop: depth - 3 * (search-again count + 1) * 1024 / this.
 search_again_div = 4096
 
 # Futility margin: ... + |correction value| / this.
-futility_correction_div = 198435
+futility_correction_div = 187260
 
 # Null move: R = nmp_reduction + depth * 1024 / this.
 nmp_depth_div = 3072
@@ -91,18 +92,18 @@ nmp_depth_div = 3072
 nmp_verify_div = 4096
 
 # Singular beta: ... * depth / this.
-singular_margin_div = 63
+singular_margin_div = 1024
 
 # Singular search depth: new_depth * 1024 / this.
 singular_depth_div = 2048
 
 # Quiet pruning at shallow depth: lmr_depth += history / (this +
-# lmr_history_div_depth * (min(depth, 16) - 8)^2).
-lmr_history_div = 3000
-lmr_history_div_depth = 7
+# lmr_history_div_depth * (d - 9) * (d - 8)), d = min(depth, 16).
+lmr_history_div = 2989
+lmr_history_div_depth = 6
 
 # LMR: r -= |correction value| / this.
-lmr_correction_div = 26310
+lmr_correction_div = 25622
 
 # The time allocation.
 #
@@ -157,21 +158,21 @@ tm_deepen_share = 500
 # null-move, ProbCut and shallow-depth margins, and the depth and move-count
 # gates that switch each pruning on.
 futility_tt_miss = 20
-futility_improving = 2789
-futility_worsening = 335
+futility_improving = 2790
+futility_worsening = 316
 futility_max_depth = 19
 nmp_depth_margin = 13
-nmp_improving = 47
+nmp_improving = 46
 nmp_verify_depth = 16
 nmp_fail_high = 50
 nmp_min_beta = -2000
-nmp_eval_div = 256
+nmp_eval_div = 261
 nmp_eval_ply_div = 2
 iir_min_depth = 6
 hindsight_extend = 3
 hindsight_reduce = 2
 hindsight_eval_sum = 166
-probcut_improving = 64
+probcut_improving = 66
 probcut_min_depth = 3
 probcut_reduction = 3
 probcut_reduction_improving = 2
@@ -181,156 +182,163 @@ tt_penalize_depth = 5
 tt_child_probe_depth = 7
 move_count_prune_base = 3
 capture_futility_base = 234
-capture_futility_depth = 247
-capture_futility_history = 134
+capture_futility_depth = 238
+capture_futility_history = 117
 capture_futility_max_depth = 8
-capture_see_depth = 177
-capture_see_history = 34
-cont_history_prune = -4136
+capture_see_depth = 173
+capture_see_history = 33
+cont_history_prune = -4346
+history_prune_cont_1 = 961
+history_prune_cont_2 = 923
+history_prune_pawn = 1012
 main_history_prune = 69
-quiet_futility_base = 164
-quiet_futility_eval = 90
+quiet_futility_base = 152
+quiet_futility_eval = 86
 quiet_futility_max_depth = 12
-quiet_see = 23
+quiet_see = 25
 alpha_raise_min_depth = 3
 alpha_raise_max_depth = 12
 qs_move_count = 2
 
 # The late-move reduction's terms, in 1024ths of a ply.
-lmr_not_improving = 197
-lmr_pv_node = 512
+lmr_not_improving = 193
+lmr_pv_node = 532
 lmr_alpha_eval = 3
-lmr_ttpv = 929
-lmr_ttpv_base = 3023
-lmr_ttpv_pv_node = 1004
-lmr_ttpv_tt_value = 885
-lmr_ttpv_tt_depth = 816
-lmr_ttpv_cut_node = 940
-lmr_offset = 697
-lmr_move_count = 65
-lmr_cut_node_no_tt_move = 933
-lmr_tt_capture = 1079
-lmr_cutoff = 264
-lmr_cutoff_many = 1095
-lmr_cutoff_all_node = 1138
-lmr_tt_move = 2179
-lmr_capture_stat = 873
-lmr_stat_main = 2252
-lmr_stat_cont_1 = 1126
-lmr_stat_cont_2 = 1093
-lmr_stat_score = 439
-lmr_all_node = 276
-lmr_all_node_offset = 268
-lmr_deeper_margin = 53
+lmr_ttpv = 958
+lmr_ttpv_base = 3188
+lmr_ttpv_pv_node = 986
+lmr_ttpv_tt_value = 889
+lmr_ttpv_tt_depth = 834
+lmr_ttpv_cut_node = 933
+lmr_offset = 696
+lmr_move_count = 70
+lmr_cut_node_no_tt_move = 1031
+lmr_tt_capture = 1057
+lmr_cutoff = 257
+lmr_cutoff_many = 1061
+lmr_cutoff_all_node = 1154
+lmr_tt_move = 1909
+lmr_capture_stat = 973
+lmr_capture_history = 124
+lmr_stat_main = 2236
+lmr_stat_cont_1 = 1160
+lmr_stat_cont_2 = 1082
+lmr_stat_score = 429
+lmr_all_node = 268
+lmr_all_node_offset = 286
+lmr_deeper_margin = 58
 lmr_shallower_margin = 8
-lmr_full_no_tt_move = 1127
-lmr_full_threshold = 5234
-lmr_full_threshold_deep = 5487
+lmr_full_no_tt_move = 1244
+lmr_full_threshold = 5114
+lmr_full_threshold_deep = 5309
 
 # The singular extension's gates and margins.
 singular_min_depth = 6
 singular_ttpv_depth = 1
 singular_tt_depth_margin = 3
-singular_off_pv = 66
-singular_correction_div = 198368
+singular_off_pv = 970
+singular_correction_div = 201447
 double_ext_base = -2
-double_ext_pv_node = 204
-double_ext_quiet = 152
-double_ext_tt_move_history = 1175
-double_ext_tt_move_history_div = 114178
-double_ext_late_ply = 38
+double_ext_pv_node = 191
+double_ext_quiet = 161
+double_ext_tt_move_history = 383
+double_ext_tt_move_history_div = 32768
+double_ext_late_ply = 37
 triple_ext_base = 70
-triple_ext_pv_node = 279
-triple_ext_quiet = 188
-triple_ext_ttpv = 81
-triple_ext_late_ply = 43
+triple_ext_pv_node = 267
+triple_ext_quiet = 198
+triple_ext_ttpv = 79
+triple_ext_late_ply = 42
 neg_ext_tt_fail_high = -3
 
 # The history and correction-history updates and weights.
 stat_bonus_depth = 133
-stat_bonus_offset = -81
-stat_bonus_max = 1487
-stat_bonus_tt_move = 364
-stat_bonus_parent_div = 28
+stat_bonus_offset = -85
+stat_bonus_max = 1379
+stat_bonus_tt_move = 378
+stat_bonus_parent = 38
 stat_bonus_searched = 256
 stat_malus_depth = 968
 stat_malus_offset = -235
 stat_malus_max = 2244
-quiet_bonus_scale = 899
-quiet_malus_scale = 1159
-quiet_malus_decay = 921
-capture_bonus_scale = 1427
-capture_malus_scale = 1489
-refutation_penalty = 713
-low_ply_bonus = 712
-cont_bonus = 750
-pawn_bonus = 1104
-pawn_malus = 459
-pawn_bonus_split = -4
-cont_weight_1 = 520
-cont_weight_2 = 390
-cont_weight_3 = 145
-cont_weight_4 = 251
-cont_weight_6 = 209
-cont_mult_0 = 94
-cont_mult_1 = 103
-cont_mult_2 = 110
-cont_mult_3 = 106
-cont_mult_4 = 119
-cont_mult_5 = 126
+quiet_bonus_scale = 903
+quiet_malus_scale = 1168
+quiet_malus_decay = 922
+capture_bonus_scale = 1423
+capture_malus_scale = 1380
+refutation_penalty = 704
+low_ply_bonus = 734
+cont_bonus = 795
+pawn_bonus = 1056
+pawn_malus = 423
+pawn_bonus_split = -5
+cont_weight_1 = 511
+cont_weight_2 = 345
+cont_weight_3 = 151
+cont_weight_4 = 257
+cont_weight_6 = 203
+cont_mult_0 = 95
+cont_mult_1 = 98
+cont_mult_2 = 113
+cont_mult_3 = 108
+cont_mult_4 = 123
+cont_mult_5 = 119
 cont_near_ply = 73
-tt_cut_bonus_depth = 131
+tt_cut_bonus_depth = 142
 tt_cut_parent_move_count = 4
-tt_cut_cont_penalty = -2210
-research_cont_bonus = 1334
-tt_move_bonus = 918
-tt_move_malus = -747
-multicut_tt_move_base = -421
-multicut_tt_move_depth = 110
-multicut_correction = 664
-prior_capture_bonus = 892
-prior_base = -241
-prior_stat_div = 98
+tt_cut_cont_penalty = -2240
+research_cont_bonus = 1305
+tt_move_bonus = 948
+tt_move_malus = -786
+multicut_tt_move_base = -396
+multicut_tt_move_depth = 102
+multicut_correction = 704
+multicut_correction_scale = 1098
+prior_capture_bonus = 847
+prior_base = -235
+prior_stat_div = 109
 prior_depth = 59
-prior_depth_max = 420
-prior_move_count = 9
-prior_move_count_bonus = 186
-prior_eval_bonus = 142
-prior_eval_margin = 106
-prior_parent_eval_bonus = 159
-prior_parent_eval_margin = 68
-prior_scaled_depth = 150
-prior_scaled_offset = -85
-prior_scaled_max = 1337
-prior_cont_scale = 263
-prior_main_scale = 215
-prior_pawn_scale = 324
-eval_diff_min = -189
-eval_diff_max = 194
+prior_depth_max = 431
+prior_move_count = 8
+prior_move_count_bonus = 200
+prior_eval_bonus = 152
+prior_eval_margin = 111
+prior_parent_eval_bonus = 153
+prior_parent_eval_margin = 64
+prior_scaled_depth = 148
+prior_scaled_offset = -83
+prior_scaled_max = 1217
+prior_cont_scale = 286
+prior_main_scale = 212
+prior_pawn_scale = 329
+eval_diff_min = -191
+eval_diff_max = 177
 eval_diff_offset = 60
-eval_diff_main = 11
-eval_diff_pawn = 13
-corr_pawn = 13806
-corr_minor = 9512
-corr_non_pawn = 11615
-corr_cont = 7885
-corr_cont_6 = 6307
-corr_cont_no_move = 80695
-corr_update_minor = 150
-corr_update_non_pawn = 186
-corr_update_cont_2 = 130
+eval_diff_main = 10
+eval_diff_pawn = 14
+corr_pawn = 14120
+corr_minor = 9650
+corr_non_pawn = 12401
+corr_cont_2 = 8335
+corr_cont_4 = 8337
+corr_cont_6 = 6237
+corr_cont_no_move = 76511
+corr_update_minor = 144
+corr_update_non_pawn = 179
+corr_update_cont_2 = 124
 corr_update_cont_4 = 70
-corr_update_cont_6 = 35
+corr_update_cont_6 = 32
 corr_bonus_best = 12
-corr_bonus_no_best = 18
-corr_bonus_scale = 1061
+corr_bonus_no_best = 19
+corr_bonus_scale = 1057
 main_history_init = -5
-main_history_decay = 729
+main_history_decay = 720
 correction_history_init = -5
-capture_history_init = -742
-continuation_history_init = -586
+capture_history_init = -731
+continuation_history_init = -553
 cont_correction_init = 5
-pawn_history_init = -1338
+pawn_history_init = -1292
+tt_move_history_init = -40
 
 # The move-ordering scores.
 mp_capture_weight = 1792

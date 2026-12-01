@@ -37,8 +37,9 @@ probcut_margin = 224
 # TT ProbCut at the head of the move loop: beta + this.
 small_probcut_margin = 416
 
-# Singular beta = ttValue - (this + 66 * off-PV ttPv) * depth / singular_margin_div.
-singular_margin = 59
+# Singular beta = ttValue - (this + singular_off_pv * off-PV ttPv) * depth
+# / singular_margin_div.
+singular_margin = 947
 
 # LMR base reduction: ... + lmr_base.
 lmr_base = 1133
@@ -91,15 +92,15 @@ nmp_depth_div = 3072
 nmp_verify_div = 4096
 
 # Singular beta: ... * depth / this.
-singular_margin_div = 63
+singular_margin_div = 1024
 
 # Singular search depth: new_depth * 1024 / this.
 singular_depth_div = 2048
 
 # Quiet pruning at shallow depth: lmr_depth += history / (this +
-# lmr_history_div_depth * (min(depth, 16) - 8)^2).
-lmr_history_div = 3000
-lmr_history_div_depth = 7
+# lmr_history_div_depth * (d - 9) * (d - 8)), d = min(depth, 16).
+lmr_history_div = 2989
+lmr_history_div_depth = 6
 
 # LMR: r -= |correction value| / this.
 lmr_correction_div = 25600
@@ -187,6 +188,9 @@ capture_futility_max_depth = 7
 capture_see_depth = 167
 capture_see_history = 34
 cont_history_prune = -4097
+history_prune_cont_1 = 961
+history_prune_cont_2 = 923
+history_prune_pawn = 1012
 main_history_prune = 71
 quiet_futility_base = 164
 quiet_futility_eval = 90
@@ -214,7 +218,8 @@ lmr_cutoff = 251
 lmr_cutoff_many = 1124
 lmr_cutoff_all_node = 1042
 lmr_tt_move = 2179
-lmr_capture_stat = 863
+lmr_capture_stat = 973
+lmr_capture_history = 124
 lmr_stat_main = 2252
 lmr_stat_cont_1 = 1126
 lmr_stat_cont_2 = 1093
@@ -231,7 +236,7 @@ lmr_full_threshold_deep = 5772
 singular_min_depth = 6
 singular_ttpv_depth = 1
 singular_tt_depth_margin = 3
-singular_off_pv = 66
+singular_off_pv = 970
 singular_correction_div = 210590
 double_ext_base = -4
 double_ext_pv_node = 212
@@ -251,7 +256,7 @@ stat_bonus_depth = 128
 stat_bonus_offset = -77
 stat_bonus_max = 1529
 stat_bonus_tt_move = 353
-stat_bonus_parent_div = 32
+stat_bonus_parent = 38
 stat_bonus_searched = 256
 stat_malus_depth = 882
 stat_malus_offset = -204
@@ -288,6 +293,7 @@ tt_move_malus = -787
 multicut_tt_move_base = -424
 multicut_tt_move_depth = 107
 multicut_correction = 664
+multicut_correction_scale = 1098
 prior_capture_bonus = 1018
 prior_base = -241
 prior_stat_div = 98
@@ -313,7 +319,8 @@ eval_diff_pawn = 13
 corr_pawn = 13806
 corr_minor = 9512
 corr_non_pawn = 11615
-corr_cont = 7885
+corr_cont_2 = 8335
+corr_cont_4 = 8337
 corr_cont_6 = 6307
 corr_cont_no_move = 80695
 corr_update_minor = 153
@@ -331,6 +338,7 @@ capture_history_init = -678
 continuation_history_init = -523
 cont_correction_init = 6
 pawn_history_init = -1238
+tt_move_history_init = -40
 
 # The move-ordering scores.
 mp_capture_weight = 1792

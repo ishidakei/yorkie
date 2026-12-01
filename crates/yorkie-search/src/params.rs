@@ -113,8 +113,8 @@ search_params! {
     /// above beta a stored lower bound must sit to cut the node.
     SMALL_PROBCUT_MARGIN = b"small_probcut_margin", 0..=2000;
     /// Singular extension: the singular beta's margin below the stored value,
-    /// per 55 plies of depth, before the off-PV term.
-    SINGULAR_MARGIN = b"singular_margin", 0..=1000;
+    /// per `singular_margin_div` plies of depth, before the off-PV term.
+    SINGULAR_MARGIN = b"singular_margin", 0..=4096;
     /// Late-move reduction: the constant term of the base reduction, in
     /// 1024ths of a ply.
     LMR_BASE = b"lmr_base", -5000..=10000;
@@ -172,19 +172,20 @@ search_params! {
     /// depth at YaneuraOu's value).
     NMP_VERIFY_DIV = b"nmp_verify_div", 1024..=16384;
     /// Singular extension: the divisor of the margin times the depth.
-    SINGULAR_MARGIN_DIV = b"singular_margin_div", 20..=500;
+    SINGULAR_MARGIN_DIV = b"singular_margin_div", 20..=8192;
     /// Singular extension: the excluded-move search's depth is
     /// `new_depth * 1024 / this` (half at YaneuraOu's value). The floor keeps
     /// it at most the node's own.
     SINGULAR_DEPTH_DIV = b"singular_depth_div", 1024..=8192;
     /// Quiet-move pruning at shallow depth: the divisor of the history added
-    /// to the reduced depth at depth 8, before `lmr_history_div_depth` times
-    /// the squared distance of the depth, capped at 16, from 8 is added to it.
-    /// The history sum stays under 2^17 in magnitude, so the floor keeps the
-    /// reduced depth small; the SEE threshold it sets is squared in `i64`.
+    /// to the reduced depth at depths 8 and 9, before `lmr_history_div_depth`
+    /// times `(d - 9) * (d - 8)`, with the depth `d` capped at 16, is added to
+    /// it. That product is never negative, so the divisor never falls below
+    /// this. The history sum stays under 2^17 in magnitude, so the floor keeps
+    /// the reduced depth small; the SEE threshold it sets is squared in `i64`.
     LMR_HISTORY_DIV = b"lmr_history_div", 100..=100000;
     /// Quiet-move pruning at shallow depth: how fast the history's divisor
-    /// grows away from depth 8.
+    /// grows away from depths 8 and 9.
     LMR_HISTORY_DIV_DEPTH = b"lmr_history_div_depth", 0..=1000;
     /// Late-move reduction: the divisor of the correction value's magnitude
     /// taken off the reduction. The floor keeps the reduction small enough
@@ -359,6 +360,16 @@ search_params! {
     /// Quiet-move pruning at shallow depth: the continuation and pawn history
     /// per ply of depth below which a quiet move is skipped.
     CONT_HISTORY_PRUNE = b"cont_history_prune", -20000..=0;
+    /// Quiet-move pruning at shallow depth: the weight of the continuation
+    /// history one ply back in the history the threshold is tested on, in
+    /// 1024ths. With the three weights at their ceilings the weighted sum
+    /// stays under 2^17 in magnitude, as the unweighted one did.
+    HISTORY_PRUNE_CONT_1 = b"history_prune_cont_1", 0..=1536;
+    /// Quiet-move pruning: the weight of the continuation history two plies
+    /// back, in 1024ths.
+    HISTORY_PRUNE_CONT_2 = b"history_prune_cont_2", 0..=1536;
+    /// Quiet-move pruning: the weight of the pawn history, in 1024ths.
+    HISTORY_PRUNE_PAWN = b"history_prune_pawn", 0..=1536;
     /// Quiet-move pruning: the weight of the main history added to the history
     /// that adjusts the reduced depth, in 32nds.
     MAIN_HISTORY_PRUNE = b"main_history_prune", 0..=256;
@@ -432,6 +443,10 @@ search_params! {
     /// A capture's statistics score: the weight of the captured piece's value,
     /// in 128ths. At the ceiling the score stays under 2^17.
     LMR_CAPTURE_STAT = b"lmr_capture_stat", 0..=4096;
+    /// A capture's statistics score: the weight of its capture history, in
+    /// 128ths. A capture-history entry is under 2^14 in magnitude, so at both
+    /// ceilings the score stays under 2^17.
+    LMR_CAPTURE_HISTORY = b"lmr_capture_history", 0..=256;
     /// A quiet move's statistics score: the main history's weight, in 1024ths.
     /// With the two below at their ceilings too the score stays under 2^17,
     /// as a capture's does.
@@ -480,7 +495,7 @@ search_params! {
     SINGULAR_TT_DEPTH_MARGIN = b"singular_tt_depth_margin", 0..=64;
     /// The singular beta's margin added on a transposition-table PV off the
     /// PV, before the depth term.
-    SINGULAR_OFF_PV = b"singular_off_pv", 0..=1000;
+    SINGULAR_OFF_PV = b"singular_off_pv", 0..=4096;
     /// The divisor of the correction value's magnitude taken off both the
     /// double and the triple extension's margins.
     SINGULAR_CORRECTION_DIV = b"singular_correction_div", 1000..=10000000;
@@ -531,9 +546,9 @@ search_params! {
     /// The best move's history bonus: the term when it is the
     /// transposition-table move.
     STAT_BONUS_TT_MOVE = b"stat_bonus_tt_move", 0..=2048;
-    /// The best move's history bonus: the divisor of the parent's statistics
-    /// score added to it.
-    STAT_BONUS_PARENT_DIV = b"stat_bonus_parent_div", 8..=1024;
+    /// The best move's history bonus: the weight of the parent's statistics
+    /// score added to it, in 1024ths.
+    STAT_BONUS_PARENT = b"stat_bonus_parent", 0..=1024;
     /// The best move's history bonus off the PV: its growth per move searched
     /// besides it, in 65536ths of the bonus. At most 32 moves are counted.
     STAT_BONUS_SEARCHED = b"stat_bonus_searched", 0..=4096;
@@ -624,6 +639,9 @@ search_params! {
     /// the static evaluation added to the correction history, in 1024ths,
     /// before the clamp.
     MULTICUT_CORRECTION = b"multicut_correction", 0..=4096;
+    /// Multi-cut outside check: the share of the clamped correction bonus
+    /// applied, in 1024ths.
+    MULTICUT_CORRECTION_SCALE = b"multicut_correction_scale", 0..=4096;
     /// A node that fails low after a capture: the capture history's bonus for
     /// that capture.
     PRIOR_CAPTURE_BONUS = b"prior_capture_bonus", 0..=4096;
@@ -686,9 +704,12 @@ search_params! {
     CORR_MINOR = b"corr_minor", 0..=16384;
     /// The correction value: the weight of each side's non-pawn channel.
     CORR_NON_PAWN = b"corr_non_pawn", 0..=16384;
-    /// The correction value: the continuation-correction weight of the planes
-    /// two and four plies back.
-    CORR_CONT = b"corr_cont", 0..=16384;
+    /// The correction value: the continuation-correction weight of the plane
+    /// two plies back.
+    CORR_CONT_2 = b"corr_cont_2", 0..=16384;
+    /// The correction value: the continuation-correction weight of the plane
+    /// four plies back.
+    CORR_CONT_4 = b"corr_cont_4", 0..=16384;
     /// The correction value: the continuation-correction weight of the plane
     /// six plies back. With its reading the correction value still stays
     /// under 2^27.
@@ -731,6 +752,8 @@ search_params! {
     CONT_CORRECTION_INIT = b"cont_correction_init", -512..=512;
     /// The pawn history's value on a cleared table.
     PAWN_HISTORY_INIT = b"pawn_history_init", -5000..=5000;
+    /// The TT-move history's value on a cleared bundle, inside its bound.
+    TT_MOVE_HISTORY_INIT = b"tt_move_history_init", -8192..=8192;
 
     // The move ordering. A weight under 256 in the comment is read as `x * k / 256`
     // with `k` registered, which at YaneuraOu's value is the multiple of `x` it
