@@ -3942,12 +3942,29 @@ struct CoordinatedOutcome {
 /// The time-management carry-forward for a search-skipping short-circuit — a
 /// book hit, declaration win, resign or no legal move.
 ///
-/// The reference's `SKIP_SEARCH:` falls straight through to the same bookkeeping
-/// a real search reaches, where `rootMoves[0]` is still the unsearched default,
-/// so both carried scores are `-VALUE_INFINITE`. Only `previousTimeReduction` is
-/// left untouched, since `iterative_deepening` — its sole writer — did not run.
-fn skip_search_carry() -> Option<(Value, Value, Option<f64>)> {
-    Some((-VALUE_INFINITE, -VALUE_INFINITE, None))
+/// Nothing was searched, so there is no root move's score and no average: the
+/// next search's `fallingEval` and `iterValue` read the short-circuit's own
+/// score, `score`, as both. Only `previousTimeReduction` is left untouched,
+/// since `iterative_deepening` — its sole writer — did not run.
+fn skip_search_carry(score: Value) -> Option<(Value, Value, Option<f64>)> {
+    Some((score, score, None))
+}
+
+/// `mate_in(1)`, what a declaration win carries forward; negated, `mated_in(1)`,
+/// what a position with no legal move carries.
+const MATE_IN_ONE: Value = 32000 - 1;
+
+/// The reference's `USIEngine::cp_to_value`: a book's stored evaluation, in
+/// centipawns, as an internal value. A mate-sized value, at least
+/// `VALUE_MATE_IN_MAX_PLY` in magnitude, is taken as it is.
+fn book_value(cp: i16) -> Value {
+    const VALUE_MATE_IN_MAX_PLY: Value = 32000 - 246;
+    let cp = Value::from(cp);
+    if cp.abs() < VALUE_MATE_IN_MAX_PLY {
+        PAWN_VALUE * cp / 100
+    } else {
+        cp
+    }
 }
 
 fn run_coordinated<P: EngineSink, N: NetworkParams>(
@@ -4021,7 +4038,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             vote_buffers,
             #[cfg(feature = "verbose3")]
             nodes: 0,
-            time_state: skip_search_carry(),
+            time_state: skip_search_carry(-MATE_IN_ONE),
             ponder: None,
         };
     }
@@ -4053,7 +4070,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             vote_buffers,
             #[cfg(feature = "verbose3")]
             nodes: 0,
-            time_state: skip_search_carry(),
+            time_state: skip_search_carry(MATE_IN_ONE),
             ponder: None,
         };
     }
@@ -4126,7 +4143,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 vote_buffers,
                 #[cfg(feature = "verbose3")]
                 nodes: 0,
-                time_state: skip_search_carry(),
+                time_state: skip_search_carry(book_value(hit.value)),
                 ponder,
             };
         }
@@ -5287,16 +5304,15 @@ mod tests {
         );
     }
 
-    // A short-circuit carries the reference's SKIP_SEARCH bookkeeping: both
-    // persisted scores become `-VALUE_INFINITE`, `last_game_ply` advances, and
-    // `previous_time_reduction` is left untouched.
+    // A short-circuit carries its own score as both persisted scores,
+    // `last_game_ply` advances, and `previous_time_reduction` is left untouched.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn skip_search_carry_updates_scores_and_ply_but_not_time_reduction() {
         assert_eq!(
-            skip_search_carry(),
-            Some((-VALUE_INFINITE, -VALUE_INFINITE, None)),
-            "the short-circuit carry is the -VALUE_INFINITE sentinel with no tr"
+            skip_search_carry(-77),
+            Some((-77, -77, None)),
+            "the short-circuit carries its score twice, with no tr"
         );
 
         let _session = serial_session();
@@ -5311,7 +5327,7 @@ mod tests {
         // the book / declaration / resign carry.
         let handle = std::thread::spawn(|| SearchState {
             histories: WorkerHistories::new(),
-            time_state: skip_search_carry(),
+            time_state: skip_search_carry(MATE_IN_ONE),
             vote_buffers: VoteBuffers::for_pool(1),
             ponder: None,
         });
@@ -5321,8 +5337,8 @@ mod tests {
         });
         engine.finish_search_join();
 
-        assert_eq!(engine.best_previous_score, -VALUE_INFINITE);
-        assert_eq!(engine.best_previous_average_score, -VALUE_INFINITE);
+        assert_eq!(engine.best_previous_score, MATE_IN_ONE);
+        assert_eq!(engine.best_previous_average_score, MATE_IN_ONE);
         assert_eq!(
             engine.last_game_ply, 20,
             "ply advances to the short-circuit's"
@@ -5331,6 +5347,21 @@ mod tests {
             engine.previous_time_reduction, 0.42,
             "previousTimeReduction is left untouched on a short-circuit"
         );
+    }
+
+    // What each short-circuit carries: `mate_in(1)` for a declaration,
+    // `mated_in(1)` with no legal move, and a book move's stored centipawns
+    // through the pawn value, a mate-sized value as it is.
+    #[test]
+    fn a_skipped_search_carries_the_score_it_answered_with() {
+        assert_eq!(MATE_IN_ONE, 31999);
+        assert_eq!(-MATE_IN_ONE, -31999);
+        assert_eq!(book_value(100), 90);
+        assert_eq!(book_value(-55), -49);
+        assert_eq!(book_value(0), 0);
+        assert_eq!(book_value(31753), 31753 * 90 / 100);
+        assert_eq!(book_value(31754), 31754);
+        assert_eq!(book_value(-32000), -32000);
     }
 
     // A real search's carry (`Some(tr)`) *does* overwrite `previous_time_reduction`

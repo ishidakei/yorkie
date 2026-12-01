@@ -166,6 +166,7 @@ nmp_verify_depth = 16
 nmp_fail_high = 50
 nmp_min_beta = -2000
 nmp_eval_div = 256
+nmp_eval_ply_div = 2
 iir_min_depth = 6
 hindsight_extend = 3
 hindsight_reduce = 2

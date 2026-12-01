@@ -247,6 +247,31 @@ const fn const_ln(x: f64) -> f64 {
     2.0 * sum + halvings as f64 * std::f64::consts::LN_2
 }
 
+/// The best root move's share of the effort, in hundred-thousandths: its own
+/// nodes over this worker's nodes when the iteration's first line was done.
+/// Measured against the first line alone, a MultiPV search's later lines do
+/// not make the best move look cheaper than at one line.
+fn nodes_effort(effort: u64, first_line_nodes: u64) -> u64 {
+    effort * 100_000 / first_line_nodes.max(1)
+}
+
+/// The time factor for a falling score: above 1 when the best score is below
+/// the previous search's average and the score four iterations back, below 1 when
+/// above them. Every operand is the best root move's score, not the last
+/// line's search value, so a MultiPV search reads the same score a single line
+/// does. The coefficients are the registered parameters; each one's default is
+/// the reference's literal, as the same `f64`.
+fn falling_eval(previous_average: Value, previous_iteration: Value, best_score: Value) -> f64 {
+    ((params::TM_FALLING_BASE.scaled(1000.0)
+        + params::TM_FALLING_AVERAGE.scaled(1000.0) * (previous_average - best_score) as f64
+        + params::TM_FALLING_ITERATION.scaled(1000.0) * (previous_iteration - best_score) as f64)
+        / 100.0)
+        .clamp(
+            params::TM_FALLING_MIN.scaled(10000.0),
+            params::TM_FALLING_MAX.scaled(10000.0),
+        )
+}
+
 /// `mate_in(ply)`.
 fn mate_in(ply: i32) -> Value {
     VALUE_MATE - ply
@@ -3310,6 +3335,11 @@ impl<N: NetworkParams> QSearch<N> {
             // below.
             #[cfg(feature = "verbose2")]
             let mut iter_best_value = -VALUE_INFINITE;
+            // This worker's own node count once the iteration's first line is
+            // searched: the divisor of the best move's share of the effort, so
+            // the lines after it do not dilute the share.
+            #[cfg(feature = "verbose2")]
+            let mut first_line_nodes = 0;
 
             // The MultiPV loop. A second PV line can only be reported by a
             // build that prints search `info` lines, so without that feature the
@@ -3331,6 +3361,10 @@ impl<N: NetworkParams> QSearch<N> {
 
                 // A later line may have out-scored an earlier one.
                 root_moves[..pv_idx + 1].sort_by(root_move_order);
+
+                if pv_idx == 0 {
+                    first_line_nodes = self.nodes;
+                }
 
                 if self.pv_sink.is_some()
                     && (self.stopped
@@ -3354,6 +3388,8 @@ impl<N: NetworkParams> QSearch<N> {
                 self.last_iteration_pv.extend_from_slice(&root_moves[0].pv);
                 self.aspiration_search(&mut work, root_moves, root_depth, search_again_counter)
             };
+            #[cfg(not(feature = "verbose2"))]
+            let first_line_nodes = self.nodes;
 
             #[cfg(feature = "verbose2")]
             {
@@ -3472,9 +3508,6 @@ impl<N: NetworkParams> QSearch<N> {
                 .as_ref()
                 .is_some_and(|tc| tc.tm.search_end == 0);
             if time_managed && !self.stopped {
-                // `nodesEffort` divides by this worker's OWN node counter,
-                // not the all-worker aggregate.
-                let own_nodes = self.nodes.max(1);
                 let effort = root_moves[0].effort;
                 let single_root_move = root_moves.len() == 1;
                 let tc = self.control.time.as_ref().expect("time control present");
@@ -3484,22 +3517,12 @@ impl<N: NetworkParams> QSearch<N> {
                 // against the budget too.
                 let elapsed = tc.tm.credited_elapsed_from(Instant::now());
 
-                let nodes_effort = effort * 100_000 / own_nodes;
-
-                // `falling_eval` is > 1 when the score is dropping against
-                // the previous iterations and < 1 when rising.
-                // The coefficients are the registered parameters; each one's
-                // default is the reference's literal, as the same `f64`.
-                let falling_eval = ((params::TM_FALLING_BASE.scaled(1000.0)
-                    + params::TM_FALLING_AVERAGE.scaled(1000.0)
-                        * (best_previous_average_score - iter_best_value) as f64
-                    + params::TM_FALLING_ITERATION.scaled(1000.0)
-                        * (iter_value[iter_idx] - iter_best_value) as f64)
-                    / 100.0)
-                    .clamp(
-                        params::TM_FALLING_MIN.scaled(10000.0),
-                        params::TM_FALLING_MAX.scaled(10000.0),
-                    );
+                let nodes_effort = nodes_effort(effort, first_line_nodes);
+                let falling_eval = falling_eval(
+                    best_previous_average_score,
+                    iter_value[iter_idx],
+                    root_moves[0].score,
+                );
 
                 // Shorter when the best move is stable across iterations.
                 let k = params::TM_REDUCTION_K.scaled(10000.0);
@@ -3545,7 +3568,7 @@ impl<N: NetworkParams> QSearch<N> {
                 }
             }
 
-            iter_value[iter_idx] = iter_best_value;
+            iter_value[iter_idx] = root_moves[0].score;
             iter_idx = (iter_idx + 1) & 3;
         }
 
@@ -4863,10 +4886,12 @@ impl<N: NetworkParams> QSearch<N> {
                 && beta >= params::NMP_MIN_BETA.get()
             {
                 // An odd worker reduces a ply less; an evaluation far above
-                // beta reduces more. While a mate is sought, half as much.
+                // beta reduces more, but near the root by no more than a
+                // share of the ply. While a mate is sought, half as much.
                 let mut r = params::NMP_REDUCTION.get()
                     + depth * 1024 / params::NMP_DEPTH_DIV.get()
-                    + ((static_eval - beta) / params::NMP_EVAL_DIV.get()).max(0)
+                    + ((static_eval - beta) / params::NMP_EVAL_DIV.get())
+                        .clamp(0, ply / params::NMP_EVAL_PLY_DIV.get())
                     - self.odd_worker as i32;
                 r -= self.seek_mate as i32 * r / 2;
                 self.stack[s].current_move = Some(Move::null());
@@ -5246,10 +5271,7 @@ impl<N: NetworkParams> QSearch<N> {
                         && lmr_depth < params::QUIET_FUTILITY_MAX_DEPTH.get()
                         && futility_value <= alpha
                     {
-                        if best_value <= futility_value
-                            && !is_decisive(best_value)
-                            && !is_win(futility_value)
-                        {
+                        if best_value <= futility_value && !is_win(futility_value) {
                             best_value = futility_value;
                         }
                         continue;
@@ -6032,6 +6054,28 @@ mod tests {
 
     use crate::text_str::parse_sfen;
     use yorkie_storage::{Bound, TTData, TranspositionTable};
+
+    // The best move's share is taken against the first line's nodes, and an
+    // empty count divides by one rather than by zero.
+    #[test]
+    fn nodes_effort_is_the_share_of_the_first_lines_nodes() {
+        assert_eq!(nodes_effort(50, 100), 50_000);
+        assert_eq!(nodes_effort(100, 100), 100_000);
+        assert_eq!(nodes_effort(7, 0), 700_000);
+    }
+
+    // At the reference's coefficients: 11.48 plus 2.30 per point the best
+    // score fell from the previous average plus 1.1 per point it fell from
+    // four iterations back, over 100, inside [0.576, 1.728].
+    #[test]
+    fn falling_eval_reads_the_drops_to_the_best_score() {
+        let mid = falling_eval(130, 110, 100);
+        assert!((mid - (11.48 + 2.30 * 30.0 + 1.1 * 10.0) / 100.0).abs() < 1e-12);
+        assert_eq!(falling_eval(100, 100, 100), 0.576);
+        assert_eq!(falling_eval(1000, 1000, 100), 1.728);
+        // A rising score shortens the time down to the floor.
+        assert_eq!(falling_eval(0, 0, 100), 0.576);
+    }
 
     /// The instantiation these tests drive: a network they made up, so its
     /// address is chosen while they run. The associated functions that read no

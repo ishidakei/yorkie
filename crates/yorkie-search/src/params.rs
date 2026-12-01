@@ -294,6 +294,11 @@ search_params! {
     /// Null-move pruning: the divisor of the evaluation's margin over beta
     /// added to the reduction. The floor keeps that term under 200 plies.
     NMP_EVAL_DIV = b"nmp_eval_div", 64..=4096;
+    /// Null-move pruning: the divisor of the ply that caps the evaluation's
+    /// term in the reduction, so a node near the root is not cut short by a
+    /// large margin alone. At least 1, and the ply is never negative, so the
+    /// cap is never below the term's floor of zero.
+    NMP_EVAL_PLY_DIV = b"nmp_eval_ply_div", 1..=256;
     /// Internal iterative reduction: the depth from which a node without a
     /// transposition-table move is searched a ply shallower. At least 2, so the
     /// reduced node is still a full-width one.
