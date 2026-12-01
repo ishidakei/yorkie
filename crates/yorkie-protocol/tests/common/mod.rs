@@ -562,9 +562,8 @@ pub fn bestmove_lines(out: &str) -> Vec<&str> {
 pub fn last_reply_searched(out: &str, line: Line<'_>) -> bool {
     if !cfg!(feature = "verbose1") {
         let pos = startpos_after(line);
-        let side = pos.side_to_move().index() as u8;
         return yorkie_storage::TranspositionTable::shared()
-            .probe(pos.key(), side, |m16| pos.to_move(m16).is_some())
+            .probe(pos.key(), |m16| pos.to_move(m16).is_some())
             .0;
     }
     let mut lines: Vec<&str> = out.lines().collect();

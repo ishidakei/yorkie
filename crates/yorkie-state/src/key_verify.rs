@@ -53,9 +53,10 @@ impl Prng {
         x.wrapping_mul(MULT)
     }
 
-    /// The reference `set_rand`: draw four words, keep the first.
+    /// The reference `set_rand`: draw four words, keep the first with its
+    /// lowest bit reserved for the side to move (`rand << 1`).
     fn set_rand(&mut self) -> u64 {
-        let r1 = self.rand64();
+        let r1 = self.rand64() << 1;
         let _r2 = self.rand64();
         let _r3 = self.rand64();
         let _r4 = self.rand64();
@@ -65,8 +66,8 @@ impl Prng {
 
 /// Re-derived reference tables, indexed by the *reference's* own conventions.
 struct RefTables {
+    /// `Zobrist::side`, set by `SET_HASH(side, 1, 0, 0, 0)` rather than drawn.
     side: u64,
-    no_pawns: u64,
     /// `psq[pc][sq]` — `pc` is the reference `Piece` code `0..=31` (`0` unused),
     /// `sq` the reference `SQ` index `0..=80`.
     psq: [[u64; Square::COUNT]; 32],
@@ -123,9 +124,9 @@ fn ref_piece_type_to_kind(pt: usize) -> Option<PieceKind> {
 fn derive_reference_tables() -> RefTables {
     let mut rng = Prng::new(SEED);
 
-    // `Zobrist::zero` takes no draw, so the first two are `side`, `noPawns`.
-    let side = rng.set_rand();
-    let no_pawns = rng.set_rand();
+    // `Zobrist::zero` and `Zobrist::side` take no draw: the stream starts at
+    // the first piece code.
+    let side = 1;
 
     // Every code draws once per square, the never-realised ones included, which
     // is what keeps the stream aligned.
@@ -144,12 +145,7 @@ fn derive_reference_tables() -> RefTables {
         }
     }
 
-    RefTables {
-        side,
-        no_pawns,
-        psq,
-        hand,
-    }
+    RefTables { side, psq, hand }
 }
 
 /// Read the port's `psq` value, `0` for the never-realised promoted gold and
@@ -174,13 +170,6 @@ fn tables_match_independent_reference_derivation() {
         "side key mismatch: port {:#018x} vs reference {:#018x}",
         crate::key::side(),
         refs.side
-    );
-    assert_eq!(
-        crate::key::NO_PAWNS_SEED,
-        refs.no_pawns,
-        "noPawns seed mismatch: port {:#018x} vs reference {:#018x}",
-        crate::key::NO_PAWNS_SEED,
-        refs.no_pawns
     );
 
     // A code with no port piece is drawn to keep the stream aligned but stored
@@ -241,6 +230,59 @@ fn compose_key(pos: &Position, refs: &RefTables) -> u64 {
     board_key ^ hand_key
 }
 
+/// The partial keys `(pawn, minor, non_pawn[color])` from the re-derived
+/// tables, as `set_state` builds them from `Zobrist::zero` and the readers
+/// return them, with the side term XORed in.
+fn compose_partial_keys(pos: &Position, refs: &RefTables) -> (u64, u64, [u64; Color::COUNT]) {
+    let side = if pos.side_to_move() == Color::White {
+        refs.side
+    } else {
+        0
+    };
+    let (mut pawn, mut minor, mut non_pawn) = (side, side, [side; Color::COUNT]);
+    for sq_idx in 0..Square::COUNT as u8 {
+        let sq = Square::from_index(sq_idx).unwrap();
+        let Some(piece) = pos.board().get(sq) else {
+            continue;
+        };
+        let term = refs.psq[ref_code_for_port_piece(piece)][sq_idx as usize];
+        if piece.kind == PieceKind::Pawn && !piece.promoted {
+            pawn ^= term;
+            continue;
+        }
+        // `is_minor_piece`: lance, knight, silver and gold, and the promoted
+        // pawn, lance, knight and silver.
+        let minor_kind = matches!(
+            piece.kind,
+            PieceKind::Lance | PieceKind::Knight | PieceKind::Silver
+        ) || (piece.kind == PieceKind::Gold && !piece.promoted)
+            || (piece.kind == PieceKind::Pawn && piece.promoted);
+        if minor_kind {
+            minor ^= term;
+        }
+        non_pawn[piece.color.index()] ^= term;
+    }
+    (pawn, minor, non_pawn)
+}
+
+fn assert_composed(pos: &Position, refs: &RefTables, ctx: &str) {
+    assert_eq!(
+        compose_key(pos, refs),
+        pos.key(),
+        "composed key disagrees with maintained key {ctx}"
+    );
+    let (pawn, minor, non_pawn) = compose_partial_keys(pos, refs);
+    assert_eq!(pawn, pos.pawn_key(), "pawn key {ctx}");
+    assert_eq!(minor, pos.minor_piece_key(), "minor-piece key {ctx}");
+    for color in [Color::Black, Color::White] {
+        assert_eq!(
+            non_pawn[color.index()],
+            pos.non_pawn_key(color),
+            "{color:?} non-pawn key {ctx}"
+        );
+    }
+}
+
 /// Encode a port [`Piece`] into its reference `Piece` code — the inverse of
 /// [`decode_ref_piece`].
 fn ref_code_for_port_piece(piece: Piece) -> usize {
@@ -278,11 +320,7 @@ fn composed_keys_match_maintained_keys() {
     ];
     for sfen in sfens {
         let pos = crate::text::test_text::parse_sfen_str(sfen).unwrap();
-        assert_eq!(
-            compose_key(&pos, &refs),
-            pos.key(),
-            "composed key disagrees with maintained key for SFEN `{sfen}`"
-        );
+        assert_composed(&pos, &refs, &format!("for SFEN `{sfen}`"));
     }
 
     // The incremental path: an opening line with a capture-with-promotion, a
@@ -291,11 +329,7 @@ fn composed_keys_match_maintained_keys() {
     for usi in ["7g7f", "3c3d", "8h2b+", "3a2b", "B*5e"] {
         let mv = crate::move_::parse_usi_move(usi.as_bytes(), &pos).unwrap();
         pos.do_move(mv);
-        assert_eq!(
-            compose_key(&pos, &refs),
-            pos.key(),
-            "composed key disagrees with maintained key after `{usi}`"
-        );
+        assert_composed(&pos, &refs, &format!("after `{usi}`"));
     }
 }
 
@@ -393,7 +427,6 @@ fn to_hex(bytes: &[u8]) -> String {
 fn serialize_port_tables() -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&crate::key::side().to_le_bytes());
-    bytes.extend_from_slice(&crate::key::NO_PAWNS_SEED.to_le_bytes());
 
     // The nesting matches the port's `piece_code` index arithmetic, so this
     // walks the table in ascending code order.
@@ -422,7 +455,7 @@ fn serialize_port_tables() -> Vec<u8> {
 /// to be edited to make the test pass. Its value is anchored by
 /// [`tables_match_independent_reference_derivation`].
 const GOLDEN_TABLES_SHA256: &str =
-    "5f5c5937aadc1b12c824824d2d595fa2fd893b956c4bfb54aa1bcd02a53502a0";
+    "56351791c5655a6e24b1a6374af7ca471bfba2f02015ca44ef3f3fe9d86e6d94";
 
 #[test]
 fn golden_table_checksum_is_stable() {

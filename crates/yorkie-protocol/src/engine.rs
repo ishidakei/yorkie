@@ -5101,20 +5101,14 @@ mod tests {
         let pawn = yorkie_state::Piece::new(yorkie_state::PieceKind::Pawn, Color::Black);
         let to = yorkie_state::Square::new(4, 3).expect("a square");
         let pawn_init = ws[0].pawn_get(5, pawn, to);
-        let correction_init = ws[0].correction_get(5, Color::Black, CorrChannel::Pawn);
-        ws[0].correction_update(5, Color::Black, CorrChannel::Pawn, 900);
+        let correction_init = ws[0].correction_get(5, CorrChannel::Pawn);
+        ws[0].correction_update(5, CorrChannel::Pawn, 900);
         ws[0].pawn_update(5, pawn, to, 4000);
-        assert_ne!(
-            ws[0].correction_get(5, Color::Black, CorrChannel::Pawn),
-            correction_init
-        );
+        assert_ne!(ws[0].correction_get(5, CorrChannel::Pawn), correction_init);
         assert_ne!(ws[0].pawn_get(5, pawn, to), pawn_init);
         let again = build_worker_shared(&plan, Some(&claim));
         assert!(again[0].same_tables(&ws[0]));
-        assert_eq!(
-            ws[0].correction_get(5, Color::Black, CorrChannel::Pawn),
-            correction_init
-        );
+        assert_eq!(ws[0].correction_get(5, CorrChannel::Pawn), correction_init);
         assert_eq!(ws[0].pawn_get(5, pawn, to), pawn_init);
 
         let larger = WorkerPlan::of(&[], nodes, 2 * config::THREADS as usize);

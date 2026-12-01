@@ -2156,8 +2156,7 @@ impl<N: NetworkParams> QSearch<N> {
         // go here instead — the accumulator seam every real-search `do_move`
         // funnels through, later than the reference but still well before the
         // child probes.
-        TranspositionTable::shared()
-            .prefetch(post_pos.key(), post_pos.side_to_move().index() as u8);
+        TranspositionTable::shared().prefetch(post_pos.key());
         self.histories
             .shared
             .prefetch_child(post_pos, mv.moved_piece_after(), mv.to_sq());
@@ -2320,9 +2319,7 @@ impl<N: NetworkParams> QSearch<N> {
     fn root_entry(&self, pos: &Position, depth: i32) -> crate::timeline::RootEntry {
         let key = pos.key();
         let tt = TranspositionTable::shared();
-        let (_, _, slot) = tt.locate(key, pos.side_to_move().index() as u8, |m16| {
-            pos.to_move(m16).is_some()
-        });
+        let (_, _, slot) = tt.locate(key, |m16| pos.to_move(m16).is_some());
         let found = tt.depth_at(slot, key);
         let writer = found.and_then(|_| crate::dupstats::writer_of(key));
         crate::timeline::RootEntry::of(found, depth, writer, self.dup_writer_id())
@@ -2657,11 +2654,10 @@ impl<N: NetworkParams> QSearch<N> {
 
         // Step 3. Transposition table lookup.
         let pos_key = pos.key();
-        let side = us.index() as u8;
         // Capture the entry location once (like the reference's Step-3
         // `ttWriter`); every write below targets this exact slot.
         let (found, tt_data, tt_slot) =
-            TranspositionTable::shared().locate(pos_key, side, |m16| pos.to_move(m16).is_some());
+            TranspositionTable::shared().locate(pos_key, |m16| pos.to_move(m16).is_some());
         #[cfg(feature = "dupstats")]
         let tt_data = crate::channels::mask_pv(tt_data);
         let mut tt_hit = found && self.reads_tt();
@@ -4034,9 +4030,8 @@ impl<N: NetworkParams> QSearch<N> {
                 root_pv[ply]
             } else {
                 let key = pos.key();
-                let side = pos.side_to_move().index() as u8;
                 let (found, data, _writer) =
-                    TranspositionTable::shared().probe(key, side, |m16| pos.to_move(m16).is_some());
+                    TranspositionTable::shared().probe(key, |m16| pos.to_move(m16).is_some());
                 if !found {
                     break;
                 }
@@ -4170,25 +4165,22 @@ impl<N: NetworkParams> QSearch<N> {
     /// On fresh tables, at the default weights and init values, the sum is
     /// small enough that [`to_corrected_static_eval`] divides it away to zero.
     fn correction_value(&self, pos: &Position, ply: i32) -> i32 {
-        let us = pos.side_to_move();
         let pcv = self
             .histories
             .shared
-            .correction_get(pos.pawn_key(), us, CorrChannel::Pawn);
-        let micv =
-            self.histories
-                .shared
-                .correction_get(pos.minor_piece_key(), us, CorrChannel::Minor);
-        let wnpcv = self.histories.shared.correction_get(
-            pos.non_pawn_key(Color::White),
-            us,
-            CorrChannel::NonPawnWhite,
-        );
-        let bnpcv = self.histories.shared.correction_get(
-            pos.non_pawn_key(Color::Black),
-            us,
-            CorrChannel::NonPawnBlack,
-        );
+            .correction_get(pos.pawn_key(), CorrChannel::Pawn);
+        let micv = self
+            .histories
+            .shared
+            .correction_get(pos.minor_piece_key(), CorrChannel::Minor);
+        let wnpcv = self
+            .histories
+            .shared
+            .correction_get(pos.non_pawn_key(Color::White), CorrChannel::NonPawnWhite);
+        let bnpcv = self
+            .histories
+            .shared
+            .correction_get(pos.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack);
 
         // `(ss-1)`, `(ss-2)`, `(ss-4)` and `(ss-6)` all sit in the six cells
         // below this one, so one window carries the bound for all four: the
@@ -4431,11 +4423,10 @@ impl<N: NetworkParams> QSearch<N> {
         // Step 4. Transposition table lookup.
         let excluded_move = self.stack[s].excluded_move;
         let pos_key = pos.key();
-        let side = us.index() as u8;
         // Capture the entry location once (the reference's Step-4 `ttWriter`);
         // every write in this node targets this slot, not a re-probe.
         let (tt_hit, tt_data, tt_slot) =
-            TranspositionTable::shared().locate(pos_key, side, |m16| pos.to_move(m16).is_some());
+            TranspositionTable::shared().locate(pos_key, |m16| pos.to_move(m16).is_some());
         #[cfg(feature = "dupstats")]
         let tt_data = crate::channels::mask_pv(tt_data);
         // A declaration entry is asked again rather than believed, at every
@@ -4731,11 +4722,8 @@ impl<N: NetworkParams> QSearch<N> {
                         && !is_decisive(cut_value) =>
                 {
                     let undo = pos.do_move(ttm);
-                    let (hit_next, data_next, _) = TranspositionTable::shared().locate(
-                        pos.key(),
-                        pos.side_to_move().index() as u8,
-                        |m16| pos.to_move(m16).is_some(),
-                    );
+                    let (hit_next, data_next, _) = TranspositionTable::shared()
+                        .locate(pos.key(), |m16| pos.to_move(m16).is_some());
                     pos.undo_move(ttm, undo);
                     // The child's stored value is compared as it is stored.
                     !hit_next
@@ -4901,7 +4889,7 @@ impl<N: NetworkParams> QSearch<N> {
                 // A null move touches no accumulator, so it bypasses
                 // `push_accumulator`'s prefetch and needs this one, matching
                 // the reference's prefetch inside `do_null_move`.
-                TranspositionTable::shared().prefetch(pos.key(), pos.side_to_move().index() as u8);
+                TranspositionTable::shared().prefetch(pos.key());
                 #[cfg(feature = "verbose3")]
                 let node_marks = self.held();
                 let null_value = -self.search(
@@ -6183,9 +6171,8 @@ mod tests {
         eval: Value,
     ) {
         let key = p.key();
-        let side = p.side_to_move().index() as u8;
         let generation = table.generation();
-        let (_f, _d, w) = table.probe(key, side, |m16| p.to_move(m16).is_some());
+        let (_f, _d, w) = table.probe(key, |m16| p.to_move(m16).is_some());
         w.write(
             key,
             value,
@@ -6203,9 +6190,7 @@ mod tests {
     }
 
     fn probe_root(table: &TranspositionTable, p: &Position) -> (bool, TTData) {
-        let (f, d, _w) = table.probe(p.key(), p.side_to_move().index() as u8, |m16| {
-            p.to_move(m16).is_some()
-        });
+        let (f, d, _w) = table.probe(p.key(), |m16| p.to_move(m16).is_some());
         (f, d)
     }
 
@@ -6769,12 +6754,11 @@ mod tests {
         q.stack[TestQSearch::si(0) - 1].current_move = None;
 
         let before = q.correction_value(&p, 0);
-        let us = p.side_to_move();
         // Gravity-update the pawn channel from its init to its limit
         // (`+1024`), read live and weighted by 13806 in `correction_value`.
         q.histories
             .shared
-            .correction_update(p.pawn_key(), us, CorrChannel::Pawn, 1_000_000);
+            .correction_update(p.pawn_key(), CorrChannel::Pawn, 1_000_000);
         let after = q.correction_value(&p, 0);
         assert_eq!(
             after - before,
@@ -6803,15 +6787,11 @@ mod tests {
         let bumped = {
             let _tt = fresh_tt();
             let mut q = QSearch::new(net.network());
-            let us = p.side_to_move();
             // Saturate the pawn channel so `cv / 131072` is a nonzero shift.
             for _ in 0..64 {
-                q.histories.shared.correction_update(
-                    p.pawn_key(),
-                    us,
-                    CorrChannel::Pawn,
-                    1_000_000,
-                );
+                q.histories
+                    .shared
+                    .correction_update(p.pawn_key(), CorrChannel::Pawn, 1_000_000);
             }
             q.run(&mut p.clone(), -VALUE_INFINITE, VALUE_INFINITE, true, true)
                 .value
@@ -7642,9 +7622,8 @@ mod tests {
             marks: ValueMarks,
         ) {
             let key = p.key();
-            let side = p.side_to_move().index() as u8;
             let generation = table.generation();
-            let (_f, _d, w) = table.probe(key, side, |m16| p.to_move(m16).is_some());
+            let (_f, _d, w) = table.probe(key, |m16| p.to_move(m16).is_some());
             w.write(
                 key, value, false, bound, DEPTH_QS, None, 0, generation, marks, &mut 0,
             );
@@ -8893,10 +8872,10 @@ mod tests {
         let pawn_key = p.pawn_key();
         assert_eq!(q.histories.main.get(Color::Black, prev), -5);
         let pawn_before = q.histories.shared.pawn_get(pawn_key, bk, prev_sq);
-        let corr_before =
-            q.histories
-                .shared
-                .correction_get(pawn_key, Color::White, CorrChannel::Pawn);
+        let corr_before = q
+            .histories
+            .shared
+            .correction_get(pawn_key, CorrChannel::Pawn);
 
         // A small zero-window above 0 makes every white king move (value 0) fail
         // low without tripping razoring (which needs eval < alpha - 342).
@@ -8920,7 +8899,7 @@ mod tests {
         assert_eq!(
             q.histories
                 .shared
-                .correction_get(pawn_key, Color::White, CorrChannel::Pawn),
+                .correction_get(pawn_key, CorrChannel::Pawn),
             corr_before,
         );
     }

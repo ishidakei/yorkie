@@ -637,25 +637,20 @@ pub fn update_correction_history(
     ss: usize,
     bonus: i32,
 ) {
-    let us = pos.side_to_move();
-
     hist.shared
-        .correction_update(pos.pawn_key(), us, CorrChannel::Pawn, bonus);
+        .correction_update(pos.pawn_key(), CorrChannel::Pawn, bonus);
     hist.shared.correction_update(
         pos.minor_piece_key(),
-        us,
         CorrChannel::Minor,
         bonus * params::CORR_UPDATE_MINOR.get() / 128,
     );
     hist.shared.correction_update(
         pos.non_pawn_key(Color::White),
-        us,
         CorrChannel::NonPawnWhite,
         bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
     );
     hist.shared.correction_update(
         pos.non_pawn_key(Color::Black),
-        us,
         CorrChannel::NonPawnBlack,
         bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
     );
@@ -883,16 +878,16 @@ mod tests {
             hist.continuation.get_at(last_plane, bs, to),
             continuation_init() as i32
         );
-        // correctionHistory init -5 across all four channels and both colors.
-        for &color in &[Color::Black, Color::White] {
+        // correctionHistory init -5 across all four channels and both sides.
+        for &side in &[0u64, 1] {
             for &ch in &[
                 CorrChannel::Pawn,
                 CorrChannel::Minor,
                 CorrChannel::NonPawnWhite,
                 CorrChannel::NonPawnBlack,
             ] {
-                assert_eq!(hist.shared.correction_get(0, color, ch), -5);
-                assert_eq!(hist.shared.correction_get(0xFFFF, color, ch), -5);
+                assert_eq!(hist.shared.correction_get(side, ch), -5);
+                assert_eq!(hist.shared.correction_get(0x1_FFFE | side, ch), -5);
             }
         }
         // continuationCorrectionHistory init 5, sentinel and a deep plane.
@@ -1536,26 +1531,23 @@ mod tests {
         );
         stack[ss - 6].cont_corr = six_plane;
 
-        let us = pos2.side_to_move();
         let bonus = 200;
         let six_pre = hist.continuation_correction.get_at(six_plane, bp, to) as i16;
 
         let pawn_pre = hist
             .shared
-            .correction_get(pos2.pawn_key(), us, CorrChannel::Pawn) as i16;
+            .correction_get(pos2.pawn_key(), CorrChannel::Pawn) as i16;
         let minor_pre =
             hist.shared
-                .correction_get(pos2.minor_piece_key(), us, CorrChannel::Minor) as i16;
-        let wnp_pre = hist.shared.correction_get(
-            pos2.non_pawn_key(Color::White),
-            us,
-            CorrChannel::NonPawnWhite,
-        ) as i16;
-        let bnp_pre = hist.shared.correction_get(
-            pos2.non_pawn_key(Color::Black),
-            us,
-            CorrChannel::NonPawnBlack,
-        ) as i16;
+                .correction_get(pos2.minor_piece_key(), CorrChannel::Minor) as i16;
+        let wnp_pre = hist
+            .shared
+            .correction_get(pos2.non_pawn_key(Color::White), CorrChannel::NonPawnWhite)
+            as i16;
+        let bnp_pre = hist
+            .shared
+            .correction_get(pos2.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack)
+            as i16;
         let plane = ContinuationCorrectionHistory::plane_index(bp, to);
         let cc_pre = hist.continuation_correction.get_at(plane, bp, to) as i16;
 
@@ -1563,28 +1555,22 @@ mod tests {
 
         assert_eq!(
             hist.shared
-                .correction_get(pos2.pawn_key(), us, CorrChannel::Pawn),
+                .correction_get(pos2.pawn_key(), CorrChannel::Pawn),
             apply_gravity(pawn_pre, bonus, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
             hist.shared
-                .correction_get(pos2.minor_piece_key(), us, CorrChannel::Minor),
+                .correction_get(pos2.minor_piece_key(), CorrChannel::Minor),
             apply_gravity(minor_pre, bonus * 150 / 128, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
-            hist.shared.correction_get(
-                pos2.non_pawn_key(Color::White),
-                us,
-                CorrChannel::NonPawnWhite
-            ),
+            hist.shared
+                .correction_get(pos2.non_pawn_key(Color::White), CorrChannel::NonPawnWhite),
             apply_gravity(wnp_pre, bonus * 186 / 128, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
-            hist.shared.correction_get(
-                pos2.non_pawn_key(Color::Black),
-                us,
-                CorrChannel::NonPawnBlack
-            ),
+            hist.shared
+                .correction_get(pos2.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack),
             apply_gravity(bnp_pre, bonus * 186 / 128, CORRECTION_HISTORY_D) as i32,
         );
         // The two continuation-correction planes are the same plane here, so the
@@ -1610,17 +1596,16 @@ mod tests {
         let mut hist = WorkerHistories::new();
         let ss = 7usize;
         let stack = fresh_stack(ss + 1);
-        let us = pos.side_to_move();
         let bonus = 128;
         let pawn_pre = hist
             .shared
-            .correction_get(pos.pawn_key(), us, CorrChannel::Pawn) as i16;
+            .correction_get(pos.pawn_key(), CorrChannel::Pawn) as i16;
 
         update_correction_history(&mut hist, &pos, &stack, ss, bonus);
 
         assert_eq!(
             hist.shared
-                .correction_get(pos.pawn_key(), us, CorrChannel::Pawn),
+                .correction_get(pos.pawn_key(), CorrChannel::Pawn),
             apply_gravity(pawn_pre, bonus, CORRECTION_HISTORY_D) as i32,
         );
         // The sentinel continuation-correction plane is untouched (fill 6).

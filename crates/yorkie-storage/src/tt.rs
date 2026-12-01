@@ -51,7 +51,8 @@
 //! default everything except how much of the key an entry keeps, and so how
 //! many entries a cluster holds: the payload fields and their encoding, the
 //! replacement rule with its `tt_replace_depth_margin`, the aging, and the
-//! cluster index with the side to move in its bit 0. Both layouts run the same
+//! cluster index, whose bit 0 is the key's bit 0: the side to move. Under
+//! `tt-entry16` the stored key carries that bit too, so a hit stays exact. Both layouts run the same
 //! code for these, so the search calls the same operations on either, and the
 //! two builds differ in which probes hit and in nothing else. A rule kept in
 //! one layout only would make `tt-entry16` a different search for reasons
@@ -67,8 +68,8 @@
 //! # Layering
 //!
 //! The Storage layer must not depend on the State layer, so this module speaks
-//! in primitives: the position key is a `u64`, the side to move a `u8`, and the
-//! best move its low-16-bit fragment. Widening that fragment back to a full
+//! in primitives: the position key is a `u64` whose bit 0 is the side to move,
+//! and the best move its low-16-bit fragment. Widening that fragment back to a full
 //! move, and validating it against the actual position, belongs to the caller.
 //! The one place a probe needs that answer — whether a key match's stored move
 //! rebuilds in the probing position at all, which decides whether the match
@@ -1005,7 +1006,7 @@ const _: () = assert!(MARK_BITS * CLUSTER_SIZE <= u16::BITS as usize);
 // The wide layout's marks take the stored key's top bits, which costs identity
 // nothing only while the cluster index decides those bits for it. The keys
 // reaching one cluster lie in a single interval of length `2⁶⁵ / CLUSTER_COUNT`
-// — `2⁶⁴ / CLUSTER_COUNT` per index, and the side to move replaces index bit 0,
+// — `2⁶⁴ / CLUSTER_COUNT` per index, and the key's bit 0 replaces index bit 0,
 // so two adjacent indices share a cluster — while two keys differing only in
 // their top `MARK_BITS` bits are at least `2⁶¹` apart. Sixteen clusters or more
 // keep that interval short enough that no cluster holds both.
@@ -1026,8 +1027,9 @@ const _: () = assert!(TT_ALIGN >= crate::large_page::LARGE_PAGE_ALIGN);
 /// `usi_hash · 2²⁰ / sizeof(Cluster)`, the same arithmetic the reference runs
 /// when it allocates.
 ///
-/// It is always even, which is what lets the side to move be folded into
-/// cluster-index bit 0 and stay in range.
+/// It is always even, which is what lets the key's side-to-move bit be folded
+/// into cluster-index bit 0 and stay in range: with an odd count, the last
+/// index with its bit 0 set would be the count itself.
 #[cfg(not(miri))]
 pub const CLUSTER_COUNT: usize =
     crate::config::USI_HASH as usize * 1024 * 1024 / size_of::<Cluster>();
@@ -1060,30 +1062,31 @@ fn mul_hi64(a: u64, b: u64) -> u64 {
     a.carrying_mul(b, 0).1
 }
 
-/// Cluster index for `key` with `side_to_move` folded into bit 0
-/// (`TranspositionTable::first_entry`), so the two sides never share a cluster.
+/// Cluster index for `key`, with the key's bit 0 — the side to move — as the
+/// index's bit 0 (`TranspositionTable::get_cluster`), so the two sides never
+/// share a cluster.
 ///
 /// [`CLUSTER_COUNT`] is a constant, so the multiply is against a literal and
 /// nothing is loaded to find the table's size.
 #[inline]
-fn cluster_index(key: u64, side_to_move: u8) -> usize {
+fn cluster_index(key: u64) -> usize {
     #[cfg(feature = "dupstats")]
     if crate::cut::on(crate::cut::Cut::TtPrivate) {
-        return private_cluster_index(key, side_to_move);
+        return private_cluster_index(key);
     }
     let index = mul_hi64(key, CLUSTER_COUNT as u64) as usize;
-    (index & !1) | (side_to_move as usize & 1)
+    (index & !1) | (key as usize & 1)
 }
 
 /// The cluster index under [`crate::cut::Cut::TtPrivate`]: the same mapping
 /// into the calling worker's slice of the table instead of the whole of it.
 #[cfg(feature = "dupstats")]
-fn private_cluster_index(key: u64, side_to_move: u8) -> usize {
+fn private_cluster_index(key: u64) -> usize {
     const SLICE: usize = (CLUSTER_COUNT / crate::cut::REGIONS) & !1;
     const { assert!(SLICE >= 2) };
     let base = (crate::cut::worker() as usize % crate::cut::REGIONS) * SLICE;
     let index = mul_hi64(key, SLICE as u64) as usize;
-    base + ((index & !1) | (side_to_move as usize & 1))
+    base + ((index & !1) | (key as usize & 1))
 }
 
 /// The engine's transposition table — [`CLUSTER_COUNT`] contiguous `Cluster`s,
@@ -1288,17 +1291,17 @@ impl TranspositionTable {
     }
 
     /// Software-prefetch the cluster [`Self::probe`] would select for
-    /// `(key, side_to_move)`. A no-op off x86-64.
+    /// `key`. A no-op off x86-64.
     ///
     /// The reference issues this mid-`do_move`, because its position holds a TT
     /// pointer. The layering rules forbid that here, so the hint comes from the
     /// caller just after `do_move` returns — later, but still well ahead of the
     /// child's probe, and a prefetch has no architectural semantics anyway.
     #[inline]
-    pub fn prefetch(&self, key: u64, side_to_move: u8) {
+    pub fn prefetch(&self, key: u64) {
         #[cfg(target_arch = "x86_64")]
         {
-            let ci = cluster_index(key, side_to_move);
+            let ci = cluster_index(key);
             // SAFETY: `_mm_prefetch` is a pure hardware hint — it neither reads
             // nor writes the pointed-to memory observably and cannot fault, so
             // it carries no preconditions. `ci` is in `0..CLUSTER_COUNT` by
@@ -1311,7 +1314,7 @@ impl TranspositionTable {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (key, side_to_move);
+            let _ = key;
         }
     }
 
@@ -1330,10 +1333,9 @@ impl TranspositionTable {
     pub fn probe(
         &self,
         key: u64,
-        side_to_move: u8,
         fits: impl Fn(NonZeroU16) -> bool,
     ) -> (bool, TTData, TTWriter<'_>) {
-        let (found, data, slot) = self.locate(key, side_to_move, fits);
+        let (found, data, slot) = self.locate(key, fits);
         (
             found,
             data,
@@ -1352,13 +1354,8 @@ impl TranspositionTable {
     /// victim chosen over the whole cluster, a skipped key match included, so
     /// the store that follows lands where the reference's does.
     #[inline]
-    pub fn locate(
-        &self,
-        key: u64,
-        side_to_move: u8,
-        fits: impl Fn(NonZeroU16) -> bool,
-    ) -> (bool, TTData, TtSlot) {
-        let ci = cluster_index(key, side_to_move);
+    pub fn locate(&self, key: u64, fits: impl Fn(NonZeroU16) -> bool) -> (bool, TTData, TtSlot) {
+        let ci = cluster_index(key);
         let k = tte_key(key);
         let generation = GENERATION8.load(REL);
         let view = self.cluster(ci);
@@ -1650,14 +1647,41 @@ mod static_table_tests {
             0u64,
             1,
             u64::MAX,
+            u64::MAX - 1,
             0x8000_0000_0000_0000,
             0x1234_5678_9abc_def0,
         ] {
-            for side in 0..2u8 {
-                let ci = cluster_index(key, side);
+            for key in [key & !1, key | 1] {
+                let ci = cluster_index(key);
                 assert!(ci < CLUSTER_COUNT, "index {ci} out of range for {key:#x}");
-                assert_eq!(ci & 1, side as usize, "bit 0 carries the side to move");
+                assert_eq!(ci & 1, key as usize & 1, "bit 0 carries the key's bit 0");
             }
+        }
+    }
+
+    /// The same fold at an odd cluster count: the reason the count must be
+    /// even. `index & !1` stays below an even count whatever bit 0 becomes,
+    /// while at an odd count the top key with its side bit set lands one past
+    /// the end.
+    #[test]
+    fn the_side_fold_needs_an_even_count() {
+        let fold = |key: u64, count: u64| (mul_hi64(key, count) & !1) | (key & 1);
+        for count in [2u64, 4, 1000, CLUSTER_COUNT as u64] {
+            assert!(fold(u64::MAX, count) < count);
+            assert!(fold(u64::MAX - 1, count) < count);
+        }
+        for count in [3u64, 1001, CLUSTER_COUNT as u64 + 1] {
+            assert_eq!(fold(u64::MAX, count), count, "odd count {count}");
+        }
+    }
+
+    /// Two keys equal but for bit 0 never share a cluster, and keys that do
+    /// share one agree in bit 0.
+    #[test]
+    fn the_two_sides_never_share_a_cluster() {
+        for key in [0u64, 0x1234_5678_9abc_def0, !1] {
+            assert_ne!(cluster_index(key), cluster_index(key | 1));
+            assert_eq!(cluster_index(key) ^ 1, cluster_index(key | 1));
         }
     }
 }
