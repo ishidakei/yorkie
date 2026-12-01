@@ -17,7 +17,7 @@
 //! is a raw `[u8; 32]` and a move is its 16-bit fragment. Packing a position and
 //! widening a fragment into a legal move both live above.
 //!
-//! # Layout (version 2)
+//! # Layout (version 3)
 //!
 //! `specs/yorkie-book-format.md` is the full specification;
 //! this is its outline. All integers little-endian, offsets from the start of the file: a 40-byte
@@ -29,9 +29,12 @@
 //! SHA-256 of every byte before it and the ASCII `YKBOOKED`.
 //!
 //! An entry is its key (a packed position), `n_moves: u16` and `n_support:
-//! u16`, then `n_moves` × `{ move16: u16, weight: u16 }` with the weights
-//! summing to 10,000 in descending order, then `n_support` packed positions —
-//! none in the shared section, at least one in the path-dependent one.
+//! u16`, then `n_moves` × `{ move16: u16, weight: u16 }` in descending weight,
+//! then `n_support` packed positions — none in the shared section, at least
+//! one in the path-dependent one. The weights are parts of 65,536: an entry of
+//! two or more moves holds weights from 1 to 65,535 summing to exactly 65,536,
+//! and the one move of a single-move entry is written with weight 0, which
+//! stands for the whole 65,536.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -41,7 +44,7 @@ const MAGIC: &[u8; 8] = b"YKBOOK01";
 /// The trailer's closing magic.
 const TRAILER_MAGIC: &[u8; 8] = b"YKBOOKED";
 /// The only format version this reader parses.
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 /// Header size in bytes; the shared offset table starts here.
 const HEADER_LEN: usize = 40;
 /// Trailer size: the SHA-256 digest, then the closing magic.
@@ -56,8 +59,9 @@ const N_SUPPORT_AT: usize = 34;
 const KEY_LEN: usize = 32;
 /// One `{ move16, weight }` record.
 const MOVE_LEN: usize = 4;
-/// What the weights of one entry sum to.
-pub const WEIGHT_TOTAL: u32 = 10_000;
+/// What the weights of one entry sum to: 2^16, so a uniform 16-bit value
+/// picks a move with no division and no rejection.
+pub const WEIGHT_TOTAL: u32 = 1 << 16;
 
 /// Why a yorkie book was refused at open.
 #[derive(Debug)]
@@ -76,9 +80,10 @@ pub enum YorkieBookError {
     ChecksumMismatch,
     /// An offset table, or an entry it points at, runs outside the body.
     OffsetOutOfRange,
-    /// An entry's own counts break the format: no moves, weights that do not
-    /// sum to 10,000, a support list in the shared section or none in the
-    /// path-dependent one.
+    /// An entry's own counts or weights break the format: no moves, a
+    /// single move whose weight is not 0, a weight of 0 among two or more
+    /// moves, weights that do not sum to 65,536, a support list in the shared
+    /// section or none in the path-dependent one.
     MalformedEntry,
     /// The shared keys are not strictly increasing, or the path-dependent keys
     /// decrease.
@@ -104,11 +109,13 @@ impl YorkieBookError {
             Self::UnsupportedVersion(v) => {
                 push(b"unsupported version ");
                 push_decimal(&mut push, u64::from(*v));
-                push(b" (this reader parses version 2)");
+                push(b" (this reader parses version 3)");
             }
             Self::ChecksumMismatch => push(b"SHA-256 mismatch"),
             Self::OffsetOutOfRange => push(b"an offset points outside the file"),
-            Self::MalformedEntry => push(b"an entry's move or support counts are malformed"),
+            Self::MalformedEntry => {
+                push(b"an entry's move or support counts or its weights are malformed");
+            }
             Self::KeysOutOfOrder => push(b"keys out of order"),
         }
     }
@@ -141,8 +148,11 @@ fn push_decimal(push: &mut impl FnMut(&[u8]), value: u64) {
 pub struct YorkieMove {
     /// 16-bit move fragment (YaneuraOu `Move16`).
     pub move16: u16,
-    /// Probability × 10,000 of drawing this move.
-    pub weight: u16,
+    /// This move's share of [`WEIGHT_TOTAL`]: from 1 to 65,535 in an entry of
+    /// two or more moves, and the whole 65,536 for the one move of a
+    /// single-move entry (stored as 0). The weights of one entry sum to
+    /// [`WEIGHT_TOTAL`].
+    pub weight: u32,
 }
 
 /// An entry the probe found applicable.
@@ -163,7 +173,7 @@ impl YorkieEntry<'_> {
             .iter()
             .map(|m| YorkieMove {
                 move16: u16_at(m, 0),
-                weight: u16_at(m, 2),
+                weight: widen_weight(u16_at(m, 2)),
             })
     }
 }
@@ -334,13 +344,7 @@ impl YorkieBook {
                 return Err(YorkieBookError::MalformedEntry);
             }
             let moves = &self.data[header_end..header_end + n_moves * MOVE_LEN];
-            let total: u32 = moves
-                .as_chunks::<MOVE_LEN>()
-                .0
-                .iter()
-                .map(|m| u32::from(u16_at(m, 2)))
-                .sum();
-            if total != WEIGHT_TOTAL {
+            if !weights_well_formed(moves.as_chunks::<MOVE_LEN>().0) {
                 return Err(YorkieBookError::MalformedEntry);
             }
 
@@ -372,6 +376,38 @@ fn index_table(count: u64, off: u64, body_end: usize) -> Result<usize, YorkieBoo
         return Err(YorkieBookError::OffsetOutOfRange);
     }
     Ok(count as usize)
+}
+
+/// A stored weight as a share of [`WEIGHT_TOTAL`]: 0 stands for the whole.
+/// Validation admits a 0 only as the weight of a single-move entry, so this is
+/// the only place the encoding is read.
+fn widen_weight(stored: u16) -> u32 {
+    if stored == 0 {
+        WEIGHT_TOTAL
+    } else {
+        u32::from(stored)
+    }
+}
+
+/// Whether an entry's move records carry weights the format allows: a single
+/// move weighted 0, or two or more moves each weighted at least 1 and summing
+/// to [`WEIGHT_TOTAL`].
+fn weights_well_formed(moves: &[[u8; MOVE_LEN]]) -> bool {
+    match moves {
+        [] => false,
+        [only] => u16_at(only, 2) == 0,
+        _ => {
+            let mut total = 0u32;
+            for m in moves {
+                let w = u16_at(m, 2);
+                if w == 0 {
+                    return false;
+                }
+                total += u32::from(w);
+            }
+            total == WEIGHT_TOTAL
+        }
+    }
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -537,12 +573,12 @@ mod tests {
     fn sample() -> Vec<u8> {
         build(
             &[
-                (key(1), vec![(0x11, 10_000)], vec![]),
-                (key(3), vec![(0x31, 7_000), (0x32, 3_000)], vec![]),
+                (key(1), vec![(0x11, 0)], vec![]),
+                (key(3), vec![(0x31, 45_875), (0x32, 19_661)], vec![]),
             ],
             &[
-                (key(5), vec![(0x51, 10_000)], vec![key(8), key(9)]),
-                (key(5), vec![(0x52, 10_000)], vec![key(8)]),
+                (key(5), vec![(0x51, 0)], vec![key(8), key(9)]),
+                (key(5), vec![(0x52, 0)], vec![key(8)]),
             ],
         )
     }
@@ -561,11 +597,11 @@ mod tests {
             vec![
                 YorkieMove {
                     move16: 0x31,
-                    weight: 7_000
+                    weight: 45_875
                 },
                 YorkieMove {
                     move16: 0x32,
-                    weight: 3_000
+                    weight: 19_661
                 },
             ]
         );
@@ -607,7 +643,7 @@ mod tests {
         b[n - 1] = b'X';
         assert!(matches!(reject(b), YorkieBookError::BadTrailerMagic));
 
-        for version in [1u8, 3] {
+        for version in [1u8, 2, 4] {
             let mut b = sample();
             b[8] = version;
             assert!(matches!(
@@ -651,16 +687,16 @@ mod tests {
 
         let swapped = build(
             &[
-                (key(3), vec![(0x31, 10_000)], vec![]),
-                (key(1), vec![(0x11, 10_000)], vec![]),
+                (key(3), vec![(0x31, 0)], vec![]),
+                (key(1), vec![(0x11, 0)], vec![]),
             ],
             &[],
         );
         assert!(matches!(reject(swapped), YorkieBookError::KeysOutOfOrder));
         let duplicate = build(
             &[
-                (key(1), vec![(0x11, 10_000)], vec![]),
-                (key(1), vec![(0x12, 10_000)], vec![]),
+                (key(1), vec![(0x11, 0)], vec![]),
+                (key(1), vec![(0x12, 0)], vec![]),
             ],
             &[],
         );
@@ -668,8 +704,8 @@ mod tests {
         let pathdep_down = build(
             &[],
             &[
-                (key(5), vec![(0x51, 10_000)], vec![key(1)]),
-                (key(4), vec![(0x41, 10_000)], vec![key(1)]),
+                (key(5), vec![(0x51, 0)], vec![key(1)]),
+                (key(4), vec![(0x41, 0)], vec![key(1)]),
             ],
         );
         assert!(matches!(
@@ -677,13 +713,84 @@ mod tests {
             YorkieBookError::KeysOutOfOrder
         ));
 
-        let light = build(&[(key(1), vec![(0x11, 9_999)], vec![])], &[]);
-        assert!(matches!(reject(light), YorkieBookError::MalformedEntry));
-        let unsupported = build(&[], &[(key(1), vec![(0x11, 10_000)], vec![])]);
+        let unsupported = build(&[], &[(key(1), vec![(0x11, 0)], vec![])]);
         assert!(matches!(
             reject(unsupported),
             YorkieBookError::MalformedEntry
         ));
+    }
+
+    #[test]
+    fn a_single_move_entry_is_weighted_0_and_reads_as_the_whole() {
+        let book = YorkieBook::from_bytes(build(&[(key(1), vec![(0x11, 0)], vec![])], &[]))
+            .expect("valid");
+        let moves: Vec<_> = book
+            .probe(&key(1), |_| false)
+            .expect("hit")
+            .moves()
+            .collect();
+        assert_eq!(
+            moves,
+            vec![YorkieMove {
+                move16: 0x11,
+                weight: WEIGHT_TOTAL
+            }]
+        );
+    }
+
+    #[test]
+    fn weights_that_break_the_version_3_rules_are_refused() {
+        let malformed: [(&str, Vec<(u16, u16)>); 6] = [
+            ("one move weighted 65,535", vec![(0x11, 65_535)]),
+            ("one move weighted 1", vec![(0x11, 1)]),
+            ("a 0 among two moves", vec![(0x11, 0), (0x12, 0)]),
+            (
+                "a 0 beside the rest",
+                vec![(0x11, 65_535), (0x12, 1), (0x13, 0)],
+            ),
+            (
+                "two moves summing to 65,535",
+                vec![(0x11, 40_000), (0x12, 25_535)],
+            ),
+            (
+                "two moves summing to 65,537",
+                vec![(0x11, 40_000), (0x12, 25_537)],
+            ),
+        ];
+        for (what, moves) in malformed {
+            for pathdep in [false, true] {
+                let image = if pathdep {
+                    build(&[], &[(key(1), moves.clone(), vec![key(2)])])
+                } else {
+                    build(&[(key(1), moves.clone(), vec![])], &[])
+                };
+                assert!(
+                    matches!(reject(image), YorkieBookError::MalformedEntry),
+                    "{what} (path-dependent: {pathdep})"
+                );
+            }
+        }
+        let exact = build(&[(key(1), vec![(0x11, 65_535), (0x12, 1)], vec![])], &[]);
+        assert!(YorkieBook::from_bytes(exact).is_ok());
+    }
+
+    #[test]
+    fn a_version_2_image_is_refused_as_an_unsupported_version() {
+        // A well-formed version 2 image: the same layout, weights in parts of
+        // 10,000.
+        let mut b = build(
+            &[(key(1), vec![(0x11, 7_000), (0x12, 3_000)], vec![])],
+            &[(key(5), vec![(0x51, 10_000)], vec![key(8)])],
+        );
+        b[8..10].copy_from_slice(&2u16.to_le_bytes());
+        let err = reject(reseal(b));
+        assert!(matches!(err, YorkieBookError::UnsupportedVersion(2)));
+        let mut message = Vec::new();
+        err.write_message(|part| message.extend_from_slice(part));
+        assert_eq!(
+            message,
+            b"unsupported version 2 (this reader parses version 3)"
+        );
     }
 
     #[test]
@@ -695,10 +802,18 @@ mod tests {
     /// The format specification published beside the source.
     const FORMAT_DOC: &str = include_str!("../../../specs/yorkie-book-format.md");
 
-    /// The bytes of the specification's example file: the code block after the
-    /// heading `heading`, one line per 16 bytes, each led by its offset.
-    fn documented_example(doc: &str, heading: &str) -> Vec<u8> {
-        let mut lines = doc.lines().skip_while(|l| *l != heading).skip(1);
+    /// The bytes of the example file in the specification's section for
+    /// `version`: the code block after that section's hex-dump heading, one
+    /// line per 16 bytes, each led by its offset.
+    fn documented_example(doc: &str, version: u16) -> Vec<u8> {
+        let section = format!("## `YKBOOK01` バージョン {version}");
+        let mut lines = doc
+            .lines()
+            .skip_while(|l| *l != section)
+            .skip(1)
+            .take_while(|l| !l.starts_with("## "))
+            .skip_while(|l| *l != "#### 16 進ダンプ")
+            .skip(1);
         lines
             .by_ref()
             .find(|l| l.starts_with("```"))
@@ -750,12 +865,12 @@ mod tests {
         build(
             &[(
                 EXAMPLE_START,
-                vec![(0x1e3b, 6_000), (0x078e, 4_000)],
+                vec![(0x1e3b, 39_322), (0x078e, 26_214)],
                 vec![],
             )],
             &[
-                (EXAMPLE_P, vec![(0x20c2, 10_000)], vec![EXAMPLE_AFTER_2G2F]),
-                (EXAMPLE_P, vec![(0x0d93, 10_000)], vec![EXAMPLE_AFTER_7G7F]),
+                (EXAMPLE_P, vec![(0x20c2, 0)], vec![EXAMPLE_AFTER_2G2F]),
+                (EXAMPLE_P, vec![(0x0d93, 0)], vec![EXAMPLE_AFTER_7G7F]),
             ],
         )
     }
@@ -763,7 +878,7 @@ mod tests {
     #[test]
     fn the_documented_example_is_byte_for_byte_the_builder_output() {
         let expected = example();
-        let documented = documented_example(FORMAT_DOC, "#### 16 進ダンプ");
+        let documented = documented_example(FORMAT_DOC, VERSION);
         let dump: String = expected
             .chunks(16)
             .enumerate()
@@ -777,14 +892,13 @@ mod tests {
 
     #[test]
     fn the_documented_example_answers_as_its_entries_describe() {
-        let book = YorkieBook::from_bytes(documented_example(FORMAT_DOC, "#### 16 進ダンプ"))
-            .expect("valid");
+        let book = YorkieBook::from_bytes(documented_example(FORMAT_DOC, VERSION)).expect("valid");
         assert_eq!((book.shared_count(), book.path_dependent_count()), (1, 2));
 
         let start = book.probe(&EXAMPLE_START, |_| false).expect("shared hit");
         assert!(!start.path_dependent);
         let moves: Vec<_> = start.moves().map(|m| (m.move16, m.weight)).collect();
-        assert_eq!(moves, vec![(0x1e3b, 6_000), (0x078e, 4_000)]);
+        assert_eq!(moves, vec![(0x1e3b, 39_322), (0x078e, 26_214)]);
 
         let via_2g2f = [EXAMPLE_START, EXAMPLE_AFTER_2G2F, EXAMPLE_P];
         let hit = book
@@ -810,5 +924,21 @@ mod tests {
             FORMAT_DOC.lines().any(|l| l == heading),
             "specs/yorkie-book-format.md has no heading {heading:?}"
         );
+    }
+
+    #[test]
+    fn the_format_document_keeps_the_section_for_version_2() {
+        let heading = "## `YKBOOK01` バージョン 2";
+        assert!(
+            FORMAT_DOC.lines().any(|l| l == heading),
+            "specs/yorkie-book-format.md has no heading {heading:?}"
+        );
+
+        // Its example is a sealed version 2 file, which this reader refuses
+        // by its version.
+        let v2 = documented_example(FORMAT_DOC, 2);
+        let body_end = v2.len() - TRAILER_LEN;
+        assert_eq!(sha256(&v2[..body_end])[..], v2[body_end..body_end + 32]);
+        assert!(matches!(reject(v2), YorkieBookError::UnsupportedVersion(2)));
     }
 }

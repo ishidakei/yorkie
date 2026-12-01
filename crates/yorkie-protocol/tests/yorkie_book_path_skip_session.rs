@@ -96,8 +96,7 @@ fn target() -> Vec<&'static str> {
 fn play_with_support(support: &[&str], skip_moves: usize) -> (String, bool) {
     let dir = TempDir::new(&format!("path-skip-{}-{skip_moves}", support.len()));
     let target = target();
-    let pathdep: Vec<YkEntry<'_>> =
-        vec![(&target, vec![(PATH_DEPENDENT_MOVE, 10_000)], vec![support])];
+    let pathdep: Vec<YkEntry<'_>> = vec![(&target, vec![(PATH_DEPENDENT_MOVE, 0)], vec![support])];
     let path = write(&dir, "pathdep.ykb", &yorkie_book_bytes(&[], &pathdep));
     let out = drive_with_yorkie_book_skipping(
         &format!(
@@ -179,8 +178,8 @@ fn a_shared_entry_answers_whatever_is_skipped() {
     let dir = TempDir::new("path-skip-shared");
     let after_two = after_preamble(&["7g7f", "3c3d"]);
     let shared: Vec<YkEntry<'_>> = vec![
-        (&[], vec![("2g2f", 10_000)], vec![]),
-        (&after_two, vec![("8h2b+", 10_000)], vec![]),
+        (&[], vec![("2g2f", 0)], vec![]),
+        (&after_two, vec![("8h2b+", 0)], vec![]),
     ];
     let path = write(&dir, "shared.ykb", &yorkie_book_bytes(&shared, &[]));
 

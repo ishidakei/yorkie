@@ -20,12 +20,12 @@ use common::{
 /// occurred.
 fn book_image() -> Vec<u8> {
     let shared: Vec<YkEntry<'_>> = vec![
-        (&[], vec![("2g2f", 10_000)], vec![]),
-        (&["2g2f", "8c8d"], vec![("2f2e", 10_000)], vec![]),
+        (&[], vec![("2g2f", 0)], vec![]),
+        (&["2g2f", "8c8d"], vec![("2f2e", 0)], vec![]),
     ];
     let pathdep: Vec<YkEntry<'_>> = vec![(
         &["7g7f", "3c3d", "2g2f"],
-        vec![("8c8d", 10_000)],
+        vec![("8c8d", 0)],
         vec![&["7g7f"]],
     )];
     yorkie_book_bytes(&shared, &pathdep)
@@ -82,7 +82,7 @@ fn a_loaded_yorkie_book_answers_shared_and_path_dependent_positions() {
 fn transposed_book_image() -> Vec<u8> {
     let pathdep: Vec<YkEntry<'_>> = vec![(
         &["2g2f", "3c3d", "7g7f"],
-        vec![(TRANSPOSED_BOOK_MOVE, 10_000)],
+        vec![(TRANSPOSED_BOOK_MOVE, 0)],
         vec![&["2g2f"]],
     )];
     yorkie_book_bytes(&[], &pathdep)
@@ -164,7 +164,7 @@ fn a_path_dependent_entry_misses_a_transposition_that_skips_its_support() {
 
 /// A book whose only entry answers the initial position with `mv`.
 fn opening_book(mv: &str) -> Vec<u8> {
-    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![(mv, 10_000)], vec![])];
+    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![(mv, 0)], vec![])];
     yorkie_book_bytes(&shared, &[])
 }
 
@@ -343,7 +343,32 @@ fn a_version_1_yorkie_book_is_refused_by_its_version() {
     let line = refusal(&path);
     assert!(line.contains("v1.ykb"), "the file is named: {line}");
     assert!(
-        line.contains("unsupported version 1 (this reader parses version 2)"),
+        line.contains("unsupported version 1 (this reader parses version 3)"),
+        "{line}"
+    );
+}
+
+/// A well-formed version 2 file — the same layout, its weights parts of
+/// 10,000 — is refused by its version.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn a_version_2_yorkie_book_is_refused_by_its_version() {
+    let _session = serial_session();
+    let dir = TempDir::new("yorkie-v2");
+    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 7_000), ("7g7f", 3_000)], vec![])];
+    let pathdep: Vec<YkEntry<'_>> = vec![(
+        &["7g7f", "3c3d", "2g2f"],
+        vec![("8c8d", 10_000)],
+        vec![&["7g7f"]],
+    )];
+    let mut image = yorkie_book_bytes(&shared, &pathdep);
+    image[8..10].copy_from_slice(&2u16.to_le_bytes());
+    let path = write(&dir, "v2.ykb", &reseal_yorkie_book(image));
+
+    let line = refusal(&path);
+    assert!(line.contains("v2.ykb"), "the file is named: {line}");
+    assert!(
+        line.contains("unsupported version 2 (this reader parses version 3)"),
         "{line}"
     );
 }
@@ -363,7 +388,7 @@ fn a_faulty_yorkie_book_withholds_readyok() {
     let n = bad_trailer.len();
     bad_trailer[n - 1] = b'X';
     let mut version = good.clone();
-    version[8] = 3;
+    version[8] = 4;
     let mut checksum = good.clone();
     checksum[70] ^= 1;
     let mut offsets = good.clone();
@@ -380,7 +405,7 @@ fn a_faulty_yorkie_book_withholds_readyok() {
         (
             "version.ykb",
             Some(reseal_yorkie_book(version)),
-            "unsupported version 3",
+            "unsupported version 4",
         ),
         ("checksum.ykb", Some(checksum), "SHA-256 mismatch"),
         (
@@ -415,10 +440,10 @@ fn a_faulty_yorkie_book_withholds_readyok() {
 /// order other than the one the entry's support names.
 #[cfg(feature = "verbose2")]
 fn missed_book_image() -> Vec<u8> {
-    let shared: Vec<YkEntry<'_>> = vec![(&["5g5f"], vec![("8c8d", 10_000)], vec![])];
+    let shared: Vec<YkEntry<'_>> = vec![(&["5g5f"], vec![("8c8d", 0)], vec![])];
     let pathdep: Vec<YkEntry<'_>> = vec![(
         &["2g2f", "3c3d", "7g7f"],
-        vec![("8c8d", 10_000)],
+        vec![("8c8d", 0)],
         vec![&["2g2f"]],
     )];
     yorkie_book_bytes(&shared, &pathdep)

@@ -667,8 +667,9 @@ pub fn write_ybb(path: &Path, records: &[(&str, Vec<YbbMove<'_>>)]) {
 pub type Line<'a> = &'a [&'a str];
 
 /// One yorkie-book entry for [`yorkie_book_bytes`]: the position, its moves as
-/// `(usi, weight)` in descending weight, and — for a path-dependent entry — the
-/// positions that must have occurred.
+/// `(usi, weight)` in descending weight, the weights written as stored (parts
+/// of 65,536, and 0 for the one move of a single-move entry), and — for a
+/// path-dependent entry — the positions that must have occurred.
 pub type YkEntry<'a> = (Line<'a>, Vec<(&'a str, u16)>, Vec<Line<'a>>);
 
 /// The position `line` reaches from the initial position.
@@ -711,7 +712,7 @@ pub fn yorkie_book_bytes(shared: &[YkEntry<'_>], pathdep: &[YkEntry<'_>]) -> Vec
 
     let mut out = vec![0u8; 40];
     out[..8].copy_from_slice(b"YKBOOK01");
-    out[8..10].copy_from_slice(&2u16.to_le_bytes());
+    out[8..10].copy_from_slice(&3u16.to_le_bytes());
     out[16..24].copy_from_slice(&(shared.len() as u64).to_le_bytes());
     out[24..32].copy_from_slice(&(pathdep.len() as u64).to_le_bytes());
     for (is_pathdep, entries) in [(false, encode(shared)), (true, encode(pathdep))] {

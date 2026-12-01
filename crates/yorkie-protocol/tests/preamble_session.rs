@@ -108,7 +108,7 @@ fn a_shared_yorkie_book_entry_for_the_initial_board_answers_after_the_preamble()
     let _session = serial_session();
     stage_configured_eval_dir();
     let dir = TempDir::new("preamble-shared");
-    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 10_000)], vec![])];
+    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 0)], vec![])];
     let path = write(&dir, "shared.ykb", &yorkie_book_bytes(&shared, &[]));
 
     let out = drive_with_yorkie_book(
@@ -145,8 +145,7 @@ fn a_path_dependent_yorkie_book_entry_applies_once_its_support_occurred_after_th
     let dir = TempDir::new("preamble-pathdep");
     let target = after_preamble(&["7g7f", "3c3d", "2g2f"]);
     let support = after_preamble(&["7g7f"]);
-    let pathdep: Vec<YkEntry<'_>> =
-        vec![(&target, vec![(PATH_DEPENDENT_MOVE, 10_000)], vec![&support])];
+    let pathdep: Vec<YkEntry<'_>> = vec![(&target, vec![(PATH_DEPENDENT_MOVE, 0)], vec![&support])];
     let path = write(&dir, "pathdep.ykb", &yorkie_book_bytes(&[], &pathdep));
 
     let transposed = after_preamble(&["2g2f", "3c3d", "7g7f"]);
@@ -289,11 +288,11 @@ fn behind_the_preamble_the_yorkie_book_is_probed_ahead_of_the_ybb_book() {
     let at_ply_5 = initial_board_ybb(&dir, 5);
     let at_ply_1 = initial_board_ybb(&dir, 1);
 
-    let answering: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 10_000)], vec![])];
+    let answering: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 0)], vec![])];
     let answering = YorkieBook::from_bytes(yorkie_book_bytes(&answering, &[]))
         .expect("a well-formed yorkie book");
     // A yorkie book with an entry, but none for the initial board.
-    let silent: Vec<YkEntry<'_>> = vec![(&["5g5f"], vec![("8c8d", 10_000)], vec![])];
+    let silent: Vec<YkEntry<'_>> = vec![(&["5g5f"], vec![("8c8d", 0)], vec![])];
     let silent =
         YorkieBook::from_bytes(yorkie_book_bytes(&silent, &[])).expect("a well-formed yorkie book");
 

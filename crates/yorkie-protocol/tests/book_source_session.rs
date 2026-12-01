@@ -41,7 +41,7 @@ fn require_book_is_consulted() {
 /// book answering the position `2g2f 8c8d` reaches with `2f2e`, staged in
 /// `dir`.
 fn stage_books(dir: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
-    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 10_000)], vec![])];
+    let shared: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 0)], vec![])];
     let yorkie = dir.path().join("opening.ykb");
     std::fs::write(&yorkie, yorkie_book_bytes(&shared, &[])).expect("write yorkie book");
     let ybb = dir.path().join("user_book1.ybb");
@@ -137,7 +137,7 @@ fn isready_names_each_listed_yorkie_book() {
     let (yorkie, ybb) = stage_books(&dir);
     let pathdep: Vec<YkEntry<'_>> = vec![(
         &["2g2f", "3c3d", "7g7f"],
-        vec![("5a4b", 10_000)],
+        vec![("5a4b", 0)],
         vec![&["2g2f"]],
     )];
     let second = dir.path().join("second.ykb");

@@ -4410,7 +4410,7 @@ mod tests {
     fn empty_yorkie_book() -> YorkieBook {
         let mut image = vec![0u8; 40];
         image[..8].copy_from_slice(b"YKBOOK01");
-        image[8] = 2;
+        image[8] = 3;
         image[32] = 40;
         let digest = yorkie_storage::yorkie_book::sha256(&image);
         image.extend_from_slice(&digest);

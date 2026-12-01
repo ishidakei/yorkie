@@ -30,7 +30,6 @@ use yorkie_state::{
     Color, HistoryIndex, Move, PackedSfen, Piece, PieceKind, Position, RepetitionState, Square,
     flip_move16, sfen_pack,
 };
-use yorkie_storage::yorkie_book::WEIGHT_TOTAL;
 use yorkie_storage::{Book, BookMove, YorkieBook};
 
 /// A yorkie book and the game it is probed for: every position the game has
@@ -136,6 +135,12 @@ impl Prng {
         x ^= x >> 27;
         self.0 = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A uniform 16-bit value: the top bits of one step, the best-mixed bits
+    /// of xorshift64*.
+    pub fn rand_u16(&mut self) -> u16 {
+        (self.next_u64() >> 48) as u16
     }
 
     /// A uniform draw in `[0, n)`. Returns `0` when `n == 0`.
@@ -711,7 +716,7 @@ pub fn probe_book(
 }
 
 /// The yorkie-book leg of [`probe_book`]: the applying entry for `pos`, and one
-/// of its moves drawn with probability `weight / 10,000`.
+/// of its moves drawn with probability `weight / 65,536`.
 ///
 /// `None` when no entry applies, or when the drawn move is not legal here — a
 /// book that is not a subset of what the position allows is reported and
@@ -731,10 +736,12 @@ fn probe_yorkie(
     let key = sfen_pack(pos);
     let entry = yorkie.book.probe(&key, |k| yorkie.path.contains(k))?;
 
-    let draw = prng.rand(u64::from(WEIGHT_TOTAL));
-    let mut acc = 0u64;
+    // The weights sum to exactly 2^16, so a uniform 16-bit value lands under
+    // one move's running sum with no division and no rejection.
+    let draw = u32::from(prng.rand_u16());
+    let mut acc = 0u32;
     let drawn = entry.moves().find(|m| {
-        acc += u64::from(m.weight);
+        acc += m.weight;
         draw < acc
     })?;
 
@@ -1865,7 +1872,7 @@ mod tests {
     fn build_ykb(shared: &[YkEntry], pathdep: &[YkEntry]) -> YorkieBook {
         let mut out = vec![0u8; 40];
         out[..8].copy_from_slice(b"YKBOOK01");
-        out[8..10].copy_from_slice(&2u16.to_le_bytes());
+        out[8..10].copy_from_slice(&3u16.to_le_bytes());
         out[16..24].copy_from_slice(&(shared.len() as u64).to_le_bytes());
         out[24..32].copy_from_slice(&(pathdep.len() as u64).to_le_bytes());
         for (is_pathdep, entries) in [(false, shared), (true, pathdep)] {
@@ -1918,7 +1925,7 @@ mod tests {
     fn a_shared_yorkie_entry_answers_the_position() {
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = build_ykb(
-            &[(path[0], vec![(m16(STARTPOS_B, "2g2f"), 10_000)], vec![])],
+            &[(path[0], vec![(m16(STARTPOS_B, "2g2f"), 0)], vec![])],
             &[],
         );
         let mut prng = Prng::new(1);
@@ -1954,7 +1961,7 @@ mod tests {
             &[],
             &[(
                 key,
-                vec![(parse_usi_move("8c8d", &here).unwrap().move16(), 10_000)],
+                vec![(parse_usi_move("8c8d", &here).unwrap().move16(), 0)],
                 vec![path[0], after_7g7f],
             )],
         );
@@ -1997,9 +2004,9 @@ mod tests {
         let book = build_ykb(
             &[],
             &[
-                (key, vec![(mv("8c8d"), 10_000)], vec![never_seen]),
-                (key, vec![(mv("4a3b"), 10_000)], vec![path[1]]),
-                (key, vec![(mv("2b8h+"), 10_000)], vec![path[0]]),
+                (key, vec![(mv("8c8d"), 0)], vec![never_seen]),
+                (key, vec![(mv("4a3b"), 0)], vec![path[1]]),
+                (key, vec![(mv("2b8h+"), 0)], vec![path[0]]),
             ],
         );
         for seed in [1u64, 2, 99] {
@@ -2028,7 +2035,7 @@ mod tests {
         // A book that lacks the position: the `.ybb` answers.
         let elsewhere = sfen_pack(&pos(STARTPOS_W));
         let missing = build_ykb(
-            &[(elsewhere, vec![(m16(STARTPOS_W, "3c3d"), 10_000)], vec![])],
+            &[(elsewhere, vec![(m16(STARTPOS_W, "3c3d"), 0)], vec![])],
             &[],
         );
         let mut prng = Prng::new(1);
@@ -2046,7 +2053,7 @@ mod tests {
 
         // A book that has it: the yorkie book answers, whatever the `.ybb` says.
         let present = build_ykb(
-            &[(path[0], vec![(m16(STARTPOS_B, "5g5f"), 10_000)], vec![])],
+            &[(path[0], vec![(m16(STARTPOS_B, "5g5f"), 0)], vec![])],
             &[],
         );
         let mut prng = Prng::new(1);
@@ -2071,9 +2078,9 @@ mod tests {
             &[(
                 path[0],
                 vec![
-                    (m16(STARTPOS_B, "7g7f"), 6_000),
-                    (m16(STARTPOS_B, "2g2f"), 3_000),
-                    (m16(STARTPOS_B, "5g5f"), 1_000),
+                    (m16(STARTPOS_B, "7g7f"), 39_322),
+                    (m16(STARTPOS_B, "2g2f"), 19_661),
+                    (m16(STARTPOS_B, "5g5f"), 6_553),
                 ],
                 vec![],
             )],
@@ -2136,13 +2143,77 @@ mod tests {
         }
     }
 
+    /// Draw `n` times from `book` at the initial position with a fixed seed,
+    /// counting the moves drawn.
+    fn draw_counts(book: &YorkieBook, n: u32) -> std::collections::HashMap<String, u32> {
+        let (root, path) = walk(STARTPOS_B, &[]);
+        let mut prng = Prng::new(20_261_201);
+        let mut counts = std::collections::HashMap::new();
+        for _ in 0..n {
+            let hit = probe_book(
+                Some(&yprobe(book, &path)),
+                &[],
+                false,
+                &root,
+                &cfg(),
+                &mut prng,
+            )
+            .hit
+            .expect("hit");
+            *counts.entry(usi(hit.best)).or_default() += 1;
+        }
+        counts
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_two_move_entry_is_drawn_in_proportion_to_its_weights() {
+        let (_, path) = walk(STARTPOS_B, &[]);
+        // 3/4 and 1/4 of 65,536.
+        let book = build_ykb(
+            &[(
+                path[0],
+                vec![
+                    (m16(STARTPOS_B, "7g7f"), 49_152),
+                    (m16(STARTPOS_B, "2g2f"), 16_384),
+                ],
+                vec![],
+            )],
+            &[],
+        );
+        let n = 20_000;
+        let counts = draw_counts(&book, n);
+        assert_eq!(counts.len(), 2, "{counts:?}");
+        // Three standard deviations of a 3/4 share over 20,000 draws are
+        // about 184 draws.
+        let expected = n * 3 / 4;
+        assert!(
+            counts["7g7f"].abs_diff(expected) <= 184,
+            "7g7f drawn {} times of {n}, expected about {expected}",
+            counts["7g7f"]
+        );
+        assert_eq!(counts["7g7f"] + counts["2g2f"], n);
+    }
+
+    #[test]
+    fn a_one_move_entry_weighted_0_is_always_drawn() {
+        let (_, path) = walk(STARTPOS_B, &[]);
+        let book = build_ykb(
+            &[(path[0], vec![(m16(STARTPOS_B, "5g5f"), 0)], vec![])],
+            &[],
+        );
+        let n = 256;
+        let counts = draw_counts(&book, n);
+        assert_eq!(counts.get("5g5f"), Some(&n), "{counts:?}");
+    }
+
     #[test]
     fn the_yorkie_book_has_no_ply_limit() {
         let (here, path) = walk(STARTPOS_B, &TRANSPOSED);
         let book = build_ykb(
             &[(
                 sfen_pack(&here),
-                vec![(parse_usi_move("8c8d", &here).unwrap().move16(), 10_000)],
+                vec![(parse_usi_move("8c8d", &here).unwrap().move16(), 0)],
                 vec![],
             )],
             &[],
@@ -2196,10 +2267,10 @@ mod tests {
         let (one_ply, p1) = walk(STARTPOS_B, &["7g7f"]);
         let (two_ply, _) = walk(STARTPOS_B, &["7g7f", "3c3d"]);
         let book = build_ykb(
-            &[(path[0], vec![(m16(STARTPOS_B, "7g7f"), 10_000)], vec![])],
+            &[(path[0], vec![(m16(STARTPOS_B, "7g7f"), 0)], vec![])],
             &[(
                 p1[1],
-                vec![(parse_usi_move("3c3d", &one_ply).unwrap().move16(), 10_000)],
+                vec![(parse_usi_move("3c3d", &one_ply).unwrap().move16(), 0)],
                 vec![path[0]],
             )],
         );
@@ -2236,12 +2307,18 @@ mod tests {
         assert_eq!(hit.info_lines[0].score, 0);
     }
 
-    /// The example file of the published format specification: the code block
-    /// after its hex-dump heading, one line per 16 bytes, each led by its
-    /// offset.
+    /// The example file of the published format specification's section for
+    /// the version read: the code block after that section's hex-dump heading,
+    /// one line per 16 bytes, each led by its offset.
     fn documented_example() -> YorkieBook {
         let doc = include_str!("../../../specs/yorkie-book-format.md");
-        let mut lines = doc.lines().skip_while(|l| *l != "#### 16 進ダンプ").skip(1);
+        let mut lines = doc
+            .lines()
+            .skip_while(|l| *l != "## `YKBOOK01` バージョン 3")
+            .skip(1)
+            .take_while(|l| !l.starts_with("## "))
+            .skip_while(|l| *l != "#### 16 進ダンプ")
+            .skip(1);
         lines
             .by_ref()
             .find(|l| l.starts_with("```"))
@@ -2275,10 +2352,11 @@ mod tests {
             .map(|h| usi(h.best))
         };
 
-        // The shared entry: a draw below 6,000 picks 7g7f, the rest 2g2f.
+        // The shared entry: a 16-bit draw below 39,322 picks 7g7f, the rest
+        // 2g2f.
         for seed in 1..=64u64 {
             let (root, path) = walk(STARTPOS_B, &[]);
-            let expected = if Prng::new(seed).rand(10_000) < 6_000 {
+            let expected = if Prng::new(seed).rand_u16() < 39_322 {
                 "7g7f"
             } else {
                 "2g2f"
