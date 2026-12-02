@@ -24,6 +24,11 @@
 //! its own rule; where the summary names that rule (`Declaration`) and it is
 //! not the build's, the client says so in the log when the game is offered.
 //!
+//! A build with `verbose2`, the one whose search reports its score and
+//! principal variation, appends them to each move the search chose, as the
+//! comment floodgate defines (`+7776FU,'* 30 -3334FU`); the comment module
+//! says what is sent in each case. Every other build sends the bare move.
+//!
 //! The move limit is compiled in (`max_moves_to_draw`) and the engine cannot
 //! take the server's at run time. A game whose `Max_Moves` is the build's is
 //! played as is. One whose limit is shorter is played too, with a note in the
@@ -53,6 +58,8 @@
 //! for an offer for those 30 seconds only.
 
 mod clock;
+#[cfg(feature = "verbose2")]
+mod comment;
 mod session;
 mod summary;
 mod wire;
@@ -194,15 +201,6 @@ impl CsaSettings {
         let port = atoi_u16(port.as_bytes())
             .filter(|&p| p != 0)
             .ok_or(SettingsError::Invalid(PORT_VAR))?;
-        let credential = |v: OsString, name: &'static str| {
-            let bytes = v.into_vec();
-            let fits = bytes.len() <= MAX_CREDENTIAL_BYTES;
-            if fits && bytes.iter().all(|&b| b.is_ascii_graphic()) {
-                Ok(bytes)
-            } else {
-                Err(SettingsError::Invalid(name))
-            }
-        };
         if host.to_str().is_none() {
             return Err(SettingsError::Invalid(HOST_VAR));
         }
@@ -215,6 +213,20 @@ impl CsaSettings {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
         })
+    }
+}
+
+/// A login name or password as the `LOGIN` line carries it: printable ASCII
+/// with no space, at most [`MAX_CREDENTIAL_BYTES`] long. Anything else in it —
+/// the comma of a `<game name>,<password>` password among it — is sent as it
+/// is.
+fn credential(v: OsString, name: &'static str) -> Result<Vec<u8>, SettingsError> {
+    let bytes = v.into_vec();
+    let fits = bytes.len() <= MAX_CREDENTIAL_BYTES;
+    if fits && bytes.iter().all(|&b| b.is_ascii_graphic()) {
+        Ok(bytes)
+    } else {
+        Err(SettingsError::Invalid(name))
     }
 }
 
@@ -285,9 +297,13 @@ impl CsaSink {
         self.wire.log.notes(&bytes[..len]);
     }
 
-    /// One PV line, to the log.
+    /// One PV line, to the log; the first line is also what the comment on
+    /// the move is composed from.
     #[cfg(feature = "verbose2")]
     fn log_pv(&self, info: &PvInfo) {
+        if info.multipv == 1 {
+            self.wire.report_line(info.score, &info.pv);
+        }
         let mut bytes = [0u8; crate::usi::INFO_BYTES + 64];
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = crate::usi::write_pv_info(&mut cursor, info);
@@ -331,6 +347,8 @@ impl EngineSink for CsaSink {
         #[cfg(feature = "verbose2")] _hashfull: u32,
         #[cfg(feature = "verbose2")] _time_ms: u64,
     ) {
+        #[cfg(feature = "verbose2")]
+        self.wire.forget_line();
         self.wire.send_reply(Reply::BestMove { mv: hit.best });
         #[cfg(feature = "verbose1")]
         self.log_stats(
@@ -950,6 +968,8 @@ impl CsaEngine {
             Some(fields) => PositionSfen::Sfen(fields),
         };
         wire.arm();
+        #[cfg(feature = "verbose2")]
+        wire.comment_from(&game.pos);
         if engine.set_position(sfen, game.usi_moves()).is_err() {
             // The moves were each checked as they arrived, so only the length
             // of the game can be refused; there is nothing left to search.
@@ -1184,6 +1204,20 @@ mod tests {
         assert_eq!(
             lines(vec![b"LOGIN:a OK\r\n+77", b"76FU,T1\n\n-33", b"34FU,T2\n"]),
             ["LOGIN:a OK", "+7776FU,T1", "", "-3334FU,T2", "<idle>"]
+        );
+    }
+
+    #[test]
+    fn a_password_carrying_a_game_name_is_taken_as_it_is() {
+        let v = OsString::from("floodgate-300-10F,s3cret");
+        assert_eq!(
+            credential(v, PASSWORD_VAR).unwrap(),
+            b"floodgate-300-10F,s3cret"
+        );
+        let spaced = OsString::from("a b");
+        assert_eq!(
+            credential(spaced, PASSWORD_VAR),
+            Err(SettingsError::Invalid(PASSWORD_VAR))
         );
     }
 

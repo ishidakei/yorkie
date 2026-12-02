@@ -7,6 +7,11 @@
 //! search stopped because its game ended still replies, and that reply must
 //! not reach a server that has moved on.
 //!
+//! In a `verbose2` build a move the search chose carries the search's
+//! evaluation and principal variation as a comment on the same line (the
+//! `comment` module beside this one). The comment is composed before the line is written,
+//! so the move and its comment go out in the one write.
+//!
 //! [`Log`] is the record of the exchange: every line received and sent, each
 //! with a timestamp, and the client's own notes, one line each, enough to
 //! reconstruct a game afterwards. The password never reaches it.
@@ -17,15 +22,40 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use yorkie_state::{CsaMoveBuf, TextWriter};
+#[cfg(feature = "verbose2")]
+use yorkie_state::{Move, Position};
+#[cfg(feature = "verbose2")]
+use yorkie_storage::Value;
 
+#[cfg(feature = "verbose2")]
+use super::comment::{COMMENT_BYTES, Commentary};
 use crate::engine::Reply;
 
 /// Room one log line is composed in. A line wider than this is cut short.
 const LOG_LINE_BYTES: usize = 4096;
 
-/// Room one sent line is composed in: the widest is a `LOGIN` with a name and
-/// a password, each bounded by [`MAX_CREDENTIAL_BYTES`].
-const SEND_LINE_BYTES: usize = 2 * MAX_CREDENTIAL_BYTES + 16;
+/// Room a `LOGIN` is composed in: a name and a password, each bounded by
+/// [`MAX_CREDENTIAL_BYTES`].
+const LOGIN_LINE_BYTES: usize = 2 * MAX_CREDENTIAL_BYTES + 16;
+
+/// Room one sent line is composed in: the widest is a `LOGIN`.
+#[cfg(not(feature = "verbose2"))]
+const SEND_LINE_BYTES: usize = LOGIN_LINE_BYTES;
+
+/// Room one sent line is composed in: the widest is a `LOGIN`, or a move with
+/// its comment and the line feed.
+#[cfg(feature = "verbose2")]
+const SEND_LINE_BYTES: usize = {
+    let reply = yorkie_state::CSA_MOVE_LEN + COMMENT_BYTES + 1;
+    if reply > LOGIN_LINE_BYTES {
+        reply
+    } else {
+        LOGIN_LINE_BYTES
+    }
+};
+
+// A sent line, comment included, is logged whole.
+const _: () = assert!(SEND_LINE_BYTES + 64 <= LOG_LINE_BYTES);
 
 /// The longest login name or password accepted.
 pub(crate) const MAX_CREDENTIAL_BYTES: usize = 256;
@@ -142,6 +172,9 @@ struct WireState<W> {
 /// The sending half of the connection, shared by the session and the search.
 pub(crate) struct Wire<W> {
     state: Mutex<WireState<W>>,
+    /// What the comment on the owed move is composed from.
+    #[cfg(feature = "verbose2")]
+    commentary: Mutex<Commentary>,
     pub(crate) log: Log,
 }
 
@@ -155,6 +188,8 @@ impl<W: Write> Wire<W> {
                 last_sent: Instant::now(),
                 broken: false,
             }),
+            #[cfg(feature = "verbose2")]
+            commentary: Mutex::new(Commentary::default()),
             log,
         }
     }
@@ -216,7 +251,7 @@ impl<W: Write> Wire<W> {
 
     /// Send `LOGIN <name> <password>`, logging it with the password masked.
     pub(crate) fn send_login(&self, name: &[u8], password: &[u8]) -> io::Result<()> {
-        let mut bytes = [0u8; SEND_LINE_BYTES];
+        let mut bytes = [0u8; LOGIN_LINE_BYTES];
         let mut line = TextWriter::new(&mut bytes);
         line.bytes(b"LOGIN ").bytes(name).byte(b' ').bytes(password);
         let len = line.len();
@@ -242,6 +277,51 @@ impl<W: Write> Wire<W> {
         self.lock().armed = false;
     }
 
+    #[cfg(feature = "verbose2")]
+    fn commentary(&self) -> MutexGuard<'_, Commentary> {
+        self.commentary.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The owed move is played from `root`; the lines the search reports from
+    /// now on are what its comment is made of.
+    #[cfg(feature = "verbose2")]
+    pub(crate) fn comment_from(&self, root: &Position) {
+        self.commentary().begin(root);
+    }
+
+    /// The search reported its first line: `score` from the side to move at
+    /// the root, and the variation, the root move first.
+    #[cfg(feature = "verbose2")]
+    pub(crate) fn report_line(&self, score: Value, pv: &[Move]) {
+        self.commentary().report(score, pv);
+    }
+
+    /// The reply about to be sent was not searched, and carries no comment.
+    #[cfg(feature = "verbose2")]
+    pub(crate) fn forget_line(&self) {
+        self.commentary().forget();
+    }
+
+    /// `text`, the reply's own, followed by the comment the reply carries,
+    /// composed in `line`.
+    #[cfg(feature = "verbose2")]
+    fn commented<'a>(
+        &self,
+        reply: Reply,
+        text: &'a [u8],
+        line: &'a mut [u8; SEND_LINE_BYTES],
+    ) -> &'a [u8] {
+        let Reply::BestMove { mv } = reply else {
+            return text;
+        };
+        let mut out = TextWriter::new(line);
+        out.bytes(text);
+        // The line feed `write` adds needs its byte.
+        self.commentary().write(mv, &mut out, SEND_LINE_BYTES - 1);
+        let len = out.len();
+        &line[..len]
+    }
+
     /// Send the engine's reply, if a move is owed.
     pub(crate) fn send_reply(&self, reply: Reply) {
         let mut buf = CsaMoveBuf::new();
@@ -250,6 +330,10 @@ impl<W: Write> Wire<W> {
             Reply::Resign => b"%TORYO",
             Reply::Win => b"%KACHI",
         };
+        #[cfg(feature = "verbose2")]
+        let mut line = [0u8; SEND_LINE_BYTES];
+        #[cfg(feature = "verbose2")]
+        let text = self.commented(reply, text, &mut line);
         let result = {
             let mut s = self.lock();
             if !s.armed {
@@ -329,6 +413,110 @@ mod tests {
         let log = w.log.bytes();
         assert!(!log.windows(11).any(|x| x == b"s3cret-pass"));
         assert!(log.ends_with(b" > LOGIN me ********\n"));
+    }
+
+    #[test]
+    fn a_password_with_a_comma_goes_out_as_it_is_in_one_login_line() {
+        // The floodgate login puts the game name in the password field:
+        // `<game name>,<password>`.
+        let w = wire();
+        w.send_login(b"me", b"floodgate-300-10F,s3cret").unwrap();
+        assert_eq!(sent(&w), b"LOGIN me floodgate-300-10F,s3cret\n");
+        assert!(w.log.bytes().ends_with(b" > LOGIN me ********\n"));
+    }
+
+    /// A build without `verbose2` reports no score and no variation, so every
+    /// reply goes out as the bare protocol line.
+    #[cfg(not(feature = "verbose2"))]
+    #[test]
+    fn without_verbose2_a_reply_is_the_bare_protocol_line() {
+        let w = wire();
+        let pos = Position::startpos();
+        let mv = parse_usi_move(b"7g7f", &pos).unwrap();
+        for reply in [Reply::BestMove { mv }, Reply::Resign, Reply::Win] {
+            w.arm();
+            w.send_reply(reply);
+        }
+        assert_eq!(sent(&w), b"+7776FU\n%TORYO\n%KACHI\n");
+        let log = String::from_utf8(w.log.bytes()).unwrap();
+        let logged: Vec<&str> = log.lines().map(|l| &l[25..]).collect();
+        assert_eq!(logged, ["> +7776FU", "> %TORYO", "> %KACHI"]);
+    }
+
+    #[cfg(feature = "verbose2")]
+    fn usi_moves(pos: &Position, usi: &[&str]) -> Vec<Move> {
+        let mut pos = pos.clone();
+        usi.iter()
+            .map(|t| {
+                let m = parse_usi_move(t.as_bytes(), &pos).unwrap();
+                let _ = pos.do_move(m);
+                m
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "verbose2")]
+    #[test]
+    fn a_searched_move_carries_its_comment_in_the_same_line_and_the_log() {
+        let w = wire();
+        let root = Position::startpos();
+        let pv = usi_moves(&root, &["7g7f", "3c3d", "2g2f"]);
+        w.arm();
+        w.comment_from(&root);
+        w.report_line(90, &pv);
+        w.send_reply(Reply::BestMove { mv: pv[0] });
+        assert_eq!(sent(&w), b"+7776FU,'* 100 -3334FU +2726FU\n");
+        assert!(
+            w.log
+                .bytes()
+                .ends_with(b" > +7776FU,'* 100 -3334FU +2726FU\n")
+        );
+    }
+
+    #[cfg(feature = "verbose2")]
+    #[test]
+    fn resigning_declaring_and_a_book_move_carry_no_comment() {
+        let w = wire();
+        let root = Position::startpos();
+        let pv = usi_moves(&root, &["7g7f", "3c3d"]);
+        for reply in [Reply::Resign, Reply::Win] {
+            w.arm();
+            w.comment_from(&root);
+            w.report_line(90, &pv);
+            w.send_reply(reply);
+        }
+        // A book move, even one a stale line happens to start with.
+        w.arm();
+        w.comment_from(&root);
+        w.report_line(90, &pv);
+        w.forget_line();
+        w.send_reply(Reply::BestMove { mv: pv[0] });
+        // And a move with no line reported since it came to be owed.
+        w.arm();
+        w.comment_from(&root);
+        w.send_reply(Reply::BestMove { mv: pv[0] });
+        assert_eq!(sent(&w), b"%TORYO\n%KACHI\n+7776FU\n+7776FU\n");
+    }
+
+    #[cfg(feature = "verbose2")]
+    #[test]
+    fn the_longest_comment_fits_one_sent_line() {
+        let w = wire();
+        let root = Position::startpos();
+        let shuffle = ["2h3h", "8b7b", "3h2h", "7b8b"];
+        let usi: Vec<&str> = shuffle.iter().copied().cycle().take(1000).collect();
+        let pv = usi_moves(&root, &usi);
+        w.arm();
+        w.comment_from(&root);
+        w.report_line(0, &pv);
+        w.send_reply(Reply::BestMove { mv: pv[0] });
+        let line = sent(&w);
+        assert!(line.len() <= SEND_LINE_BYTES);
+        assert!(line.starts_with(b"+2838HI,'* 0 -8272HI +3828HI"));
+        assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
+        // The log holds the whole line.
+        let log = w.log.bytes();
+        assert!(log.ends_with(&[b" > ".as_slice(), &line].concat()));
     }
 
     #[test]

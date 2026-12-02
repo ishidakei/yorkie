@@ -103,7 +103,7 @@ const KEEP_ALIVE_TICKS_PER_NEWLINE: u32 = 50;
 const VALUE_MATE: Value = 32000;
 /// `VALUE_TB_WIN_IN_MAX_PLY`: the `is_decisive` threshold.
 #[cfg(feature = "verbose2")]
-const VALUE_TB_WIN_IN_MAX_PLY: Value = VALUE_MATE - 246;
+pub(crate) const VALUE_TB_WIN_IN_MAX_PLY: Value = VALUE_MATE - 246;
 /// Append a search value to `out` the way the reference USI layer formats it: a
 /// mate distance for decisive scores, else centipawns.
 #[cfg(feature = "verbose2")]
