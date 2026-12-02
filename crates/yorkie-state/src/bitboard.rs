@@ -969,6 +969,52 @@ pub fn rank_mask(rank: u8) -> Bitboard {
     RANK_MASKS[rank as usize]
 }
 
+/// One sentinel bit per file in each lane for [`pawn_drop_mask`]: the rank just
+/// past the last one `color`'s pawn may be dropped on. White's is its own rank
+/// 8; Black's is a virtual rank 9, which is the next file's rank 0 — or, for
+/// the last file of a lane, that lane's spare bit (`p[0]` bit 63, `p[1]` bit 18).
+const fn build_pawn_drop_sentinels() -> [[u64; 2]; Color::COUNT] {
+    let mut t = [[0u64; 2]; Color::COUNT];
+    let mut file = 0;
+    while file < FILES {
+        let (lane, base) = if file < 7 {
+            (0, file * RANKS)
+        } else {
+            (1, (file - 7) * RANKS)
+        };
+        t[0][lane] |= 1u64 << (base + RANKS);
+        t[1][lane] |= 1u64 << (base + RANKS - 1);
+        file += 1;
+    }
+    t
+}
+
+const PAWN_DROP_SENTINELS: [[u64; 2]; Color::COUNT] = build_pawn_drop_sentinels();
+
+/// The squares `color` may drop a pawn on as far as nifu and the last rank go:
+/// every rank but the last, on every file `pawns` (the side's own un-promoted
+/// pawns) leaves free. Occupancy and drop-pawn mate are the caller's.
+///
+/// The subtraction scheme of `yaneurao/YaneuraOu#358`. Each file is a 9-bit
+/// window whose top bit is the sentinel and whose low 8 bits are the ranks a
+/// pawn may stand on; `(s - pawns) & s` keeps the sentinel exactly where the
+/// window holds no pawn, and `t - (t >> 8)` fills those 8 ranks beneath it. No
+/// borrow leaves a window, so the lanes are subtracted as plain `u64`s.
+///
+/// Requires that no pawn of `color` stands on its last rank, which a legal
+/// position guarantees: there a Black pawn would sit on the previous file's
+/// sentinel.
+pub fn pawn_drop_mask(color: Color, pawns: Bitboard) -> Bitboard {
+    let s = PAWN_DROP_SENTINELS[color.index()];
+    let lane = |i: usize| {
+        let t = s[i].wrapping_sub(pawns.p[i]) & s[i];
+        t - (t >> 8)
+    };
+    Bitboard {
+        p: [lane(0), lane(1)],
+    }
+}
+
 /// Per-color promotion zone, matching [`crate::movegen::is_in_promotion_zone`].
 const fn build_promo_zones() -> [Bitboard; Color::COUNT] {
     let black = RANK_MASKS[0].or(RANK_MASKS[1]).or(RANK_MASKS[2]);

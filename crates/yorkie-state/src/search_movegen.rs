@@ -1471,11 +1471,7 @@ impl Position {
             // Nifu (二歩): a promoted pawn lives in the GOLD slot and does not
             // block its file.
             let own_pawns = board.pieces_pattern(stm, crate::board::pat::PAWN);
-            let mut nifu_files = Bitboard::empty();
-            for psq in own_pawns.squares() {
-                nifu_files |= crate::bitboard::file_mask(psq.file());
-            }
-            let mut pawn_target = base & !rank_mask(back_rank) & !nifu_files;
+            let mut pawn_target = base & crate::bitboard::pawn_drop_mask(stm, own_pawns);
 
             // A dropped pawn checks only the square directly ahead of it, so the
             // one square it could ever mate from is the one directly behind the
@@ -2835,6 +2831,156 @@ mod nifu_files_equivalence {
             in_check_visits > 0,
             "playout never visited an in-check position — evasion path unexercised",
         );
+    }
+}
+
+// The subtraction-scheme pawn-drop mask against the per-pawn file walk it
+// stands in for.
+#[cfg(test)]
+mod pawn_drop_mask_equivalence {
+    use crate::bitboard::{Bitboard, file_mask, pawn_drop_mask, rank_mask};
+    use crate::board::pat::PAWN;
+    use crate::color::Color;
+    use crate::move_::{Move, parse_usi_move};
+    use crate::position::Position;
+    use crate::square::Square;
+    use crate::text::test_text::parse_sfen_str as parse_sfen;
+
+    /// Every rank but `color`'s last, on every file without a pawn of `pawns`.
+    fn by_files(color: Color, pawns: Bitboard) -> Bitboard {
+        let last = if color == Color::Black { 0 } else { 8 };
+        let mut blocked = Bitboard::empty();
+        for sq in pawns.squares() {
+            blocked |= file_mask(sq.file());
+        }
+        !rank_mask(last) & !blocked
+    }
+
+    fn assert_position(p: &Position, ctx: &str) {
+        for color in [Color::Black, Color::White] {
+            let pawns = p.board().pieces_pattern(color, PAWN);
+            assert_eq!(
+                pawn_drop_mask(color, pawns),
+                by_files(color, pawns),
+                "{ctx}: {color:?}",
+            );
+        }
+    }
+
+    const PERFT_FIXTURES: [&str; 6] = [
+        include_str!("../../../tests/fixtures/perft/startpos.json"),
+        include_str!("../../../tests/fixtures/perft/drop-heavy.json"),
+        include_str!("../../../tests/fixtures/perft/mid-game-tactical.json"),
+        include_str!("../../../tests/fixtures/perft/check-evasion.json"),
+        include_str!("../../../tests/fixtures/perft/promotion-zone-edges.json"),
+        include_str!("../../../tests/fixtures/perft/sennichite.json"),
+    ];
+
+    const SEARCH_FIXTURES: [&str; 6] = [
+        include_str!("../../../tests/fixtures/search-depth8/check-evasion.json"),
+        include_str!("../../../tests/fixtures/search-depth8/drop-heavy.json"),
+        include_str!("../../../tests/fixtures/search-depth8/mid-game-tactical.json"),
+        include_str!("../../../tests/fixtures/search-depth8/promotion-zone-edges.json"),
+        include_str!("../../../tests/fixtures/search-depth8/sennichite.json"),
+        include_str!("../../../tests/fixtures/search-depth8/startpos.json"),
+    ];
+
+    /// A fixture's root with its `moves` (and `pv`, when it has one) played,
+    /// every position on the way visited.
+    fn replay(text: &str, visit: &mut impl FnMut(&Position)) -> Position {
+        let json: serde_json::Value = serde_json::from_str(text).unwrap();
+        let mut pos = parse_sfen(json["sfen"].as_str().unwrap()).unwrap();
+        let empty = Vec::new();
+        let played = json["moves"].as_array().unwrap_or(&empty);
+        let pv = json["pv"].as_array().unwrap_or(&empty);
+        visit(&pos);
+        for usi in played.iter().chain(pv) {
+            let m = parse_usi_move(usi.as_str().unwrap().as_bytes(), &pos).unwrap();
+            pos.do_move(m);
+            visit(&pos);
+        }
+        pos
+    }
+
+    fn perft_walk(pos: &mut Position, depth: u32, visit: &mut impl FnMut(&Position)) {
+        visit(pos);
+        if depth == 0 {
+            return;
+        }
+        let mut moves: Vec<Move> = Vec::new();
+        pos.generate_legal_all(&mut moves);
+        for m in moves {
+            let undo = pos.do_move(m);
+            perft_walk(pos, depth - 1, visit);
+            pos.undo_move(m, undo);
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn matches_the_file_walk_on_the_perft_trees_and_fixture_lines() {
+        let mut n = 0usize;
+        for (i, text) in PERFT_FIXTURES.iter().enumerate() {
+            let mut visit = |p: &Position| {
+                n += 1;
+                assert_position(p, &format!("perft fixture {i}"));
+            };
+            let mut root = replay(text, &mut visit);
+            perft_walk(&mut root, 2, &mut visit);
+        }
+        for (i, text) in SEARCH_FIXTURES.iter().enumerate() {
+            replay(text, &mut |p| {
+                n += 1;
+                assert_position(p, &format!("search fixture {i}"));
+            });
+        }
+        assert!(n > 10_000, "only {n} positions visited");
+    }
+
+    /// Random pawn sets, up to two pawns on a file, never on the colour's last
+    /// rank — every file pattern a legal position can hold and some it cannot.
+    #[test]
+    fn matches_the_file_walk_on_random_pawn_placements() {
+        let mut x: u64 = 0x5DEE_CE66_D1CE_4E5B;
+        let mut next = || {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let trials = if cfg!(miri) { 64 } else { 20_000 };
+        for color in [Color::Black, Color::White] {
+            let legal_ranks: [u8; 8] = if color == Color::Black {
+                [1, 2, 3, 4, 5, 6, 7, 8]
+            } else {
+                [0, 1, 2, 3, 4, 5, 6, 7]
+            };
+            for _ in 0..trials {
+                let mut pawns = Bitboard::empty();
+                for file in 0..Square::FILES {
+                    for _ in 0..(next() % 3) {
+                        let rank = legal_ranks[(next() % 8) as usize];
+                        pawns.set(Square::new(file, rank).unwrap());
+                    }
+                }
+                assert_eq!(
+                    pawn_drop_mask(color, pawns),
+                    by_files(color, pawns),
+                    "{color:?} pawns {pawns:?}",
+                );
+            }
+            assert_eq!(
+                pawn_drop_mask(color, Bitboard::empty()),
+                by_files(color, Bitboard::empty()),
+            );
+            for &rank in &legal_ranks {
+                let pawns = Bitboard::FULL & rank_mask(rank);
+                assert!(
+                    pawn_drop_mask(color, pawns).is_empty(),
+                    "{color:?} rank {rank}"
+                );
+            }
+        }
     }
 }
 
