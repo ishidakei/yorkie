@@ -1255,7 +1255,8 @@ pub struct WorkerResult {
     /// deepening — the reference `uciPvSent` return of `iterative_deepening`.
     /// The coordinator's final-PV fallback keys off this so a fully throttled
     /// search still emits one PV before `bestmove`. Always `false` for a helper
-    /// (helpers never emit).
+    /// (helpers never emit), and for a worker stopped inside an iteration,
+    /// which prints none of that iteration's lines.
     #[cfg(feature = "verbose2")]
     pub uci_pv_sent: bool,
     /// The last completed iteration's top-`multiPV` root moves, in score order —
@@ -3421,11 +3422,14 @@ impl<N: NetworkParams> QSearch<N> {
                     first_line_nodes = self.nodes;
                 }
 
+                // A stopped iteration is discarded and the search answers with
+                // the last completed one, whose lines the end of the search
+                // prints; a line printed here would name the partial
+                // iteration's move instead (as YaneuraOu does, only a search
+                // still running prints here).
                 if self.pv_sink.is_some()
-                    && (self.stopped
-                        || pv_idx + 1 == multi_pv
-                        || self.aggregate_nodes() > 10_000_000)
-                    && !(self.stopped && is_loss(root_moves[0].uci_score))
+                    && !self.stopped
+                    && (pv_idx + 1 == multi_pv || self.aggregate_nodes() > 10_000_000)
                     && self.pv_interval_elapsed()
                 {
                     self.emit_pv(root_pos, root_moves, pv_idx, root_depth, multi_pv);
@@ -7324,6 +7328,82 @@ mod tests {
         assert_eq!(out.completed_depth, 1);
         assert!(is_loss(out.best.score), "got {}", out.best.score);
         assert!(out.score_proved);
+    }
+
+    /// A search stopped inside an iteration answers with the last completed
+    /// iteration's move, so the PV the GUI sees last names that move: the
+    /// stopped iteration prints no PV, and the end of the search prints the
+    /// completed lines when the iteration printed nothing. Checked at stop points
+    /// spread over the first iterations, some of which stop after the partial
+    /// iteration has put another move first.
+    #[cfg(feature = "verbose2")]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_stopped_search_prints_last_the_pv_of_the_move_it_answers() {
+        use std::sync::{Arc, Mutex};
+
+        struct Recorder(Arc<Mutex<Vec<PvInfo>>>);
+        impl PvSink for Recorder {
+            fn emit(&mut self, info: &PvInfo) {
+                self.0.lock().expect("recorder lock").push(info.clone());
+            }
+        }
+
+        static STOP: AtomicBool = AtomicBool::new(true);
+        // Black's second iteration, and some later ones, put first a move other
+        // than the one the iteration before chose.
+        const BEST_MOVE_CHANGES: &str = "7nl/7k1/9/7P1/9/9/9/9/K8 b GS 1";
+        let p = pos(BEST_MOVE_CHANGES);
+        let net = zero_net();
+        let mut stopped_on_another_move = 0;
+        for checkpoint in (1..1200).step_by(11) {
+            let _tt = fresh_tt();
+            let mut q = QSearch::new(net.network());
+            q.set_control(SearchControl {
+                stop: Some(&STOP),
+                ..SearchControl::default()
+            });
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            q.set_pv_output(
+                PvOutputConfig {
+                    pv_interval: Duration::ZERO,
+                    consideration_mode: false,
+                    output_fail_lh_pv: true,
+                    start_time: Instant::now(),
+                },
+                Box::new(Recorder(Arc::clone(&lines))),
+            );
+            q.first_checkpoint = Some(checkpoint);
+            let out = q.run_worker(&p, generate_root_moves(&p), MAX_PLY);
+            if out.completed_depth == 0 {
+                continue;
+            }
+            if q.last_root_moves[0].mv != out.best.mv {
+                stopped_on_another_move += 1;
+            }
+            // What the end of the search prints last: the worker's own line
+            // when it reports one sent, else the result's.
+            let last_pv_move = if out.uci_pv_sent {
+                let lines = lines.lock().expect("recorder lock");
+                lines
+                    .iter()
+                    .rev()
+                    .find(|info| info.multipv == 1)
+                    .expect("a sent line 1")
+                    .pv[0]
+            } else {
+                out.best.mv
+            };
+            assert_eq!(
+                last_pv_move, out.best.mv,
+                "stopped at checkpoint {checkpoint}, depth {} completed",
+                out.completed_depth
+            );
+        }
+        assert!(
+            stopped_on_another_move > 0,
+            "some stop leaves the partial iteration on another move"
+        );
     }
 
     /// A reduction takes depth off, down to one ply; a negative one adds at most
