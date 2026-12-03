@@ -909,9 +909,23 @@ fn a_faulty_yorkie_book_list_is_an_error() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn negative_values_round_trip() {
-    let out = compile(&default_config_text()).expect("compiles");
+    let out = compile(&default_with(
+        "draw_value_black",
+        Some("draw_value_black = -240"),
+    ))
+    .expect("compiles");
     assert!(out.contains("pub const BOOK_EVAL_WHITE_LIMIT: i64 = -140;"));
     assert!(out.contains("pub const DRAW_VALUE_BLACK: i64 = -240;"));
+}
+
+/// The default takes a draw as worth nothing to either colour; a game that
+/// counts a draw unevenly sets the two values in its own config.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn the_default_scores_a_draw_zero_for_both_colours() {
+    let out = compile(&default_config_text()).expect("compiles");
+    assert!(out.contains("pub const DRAW_VALUE_BLACK: i64 = 0;"));
+    assert!(out.contains("pub const DRAW_VALUE_WHITE: i64 = 0;"));
 }
 
 /// The play config consults the `.ybb` book at every ply and matches its

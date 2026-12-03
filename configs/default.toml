@@ -1,5 +1,5 @@
-# The engine's compile-time configuration — the config the engine plays with,
-# and the one a build reads when nothing selects another.
+# The engine's compile-time configuration — the config a build reads when
+# nothing selects another.
 #
 # The engine carries no runtime configuration. Every setting below is read at
 # build time and emitted as a `pub const`, so changing one means rebuilding.
@@ -400,13 +400,18 @@ consideration_mode = false
 output_fail_lh_pv = true
 
 # Per-colour draw score in centipawns, from each colour's own perspective
-# (`DrawValueBlack` / `DrawValueWhite`). Set for a game in which a draw counts
-# 0.4 to black and 0.6 to white: under the win-rate model
-# `1 / (1 + exp(-cp / 600))` those expectations are about -243 cp and +243 cp,
-# rounded here to -240 and +240. Black then avoids a draw unless it is more than
-# 240 cp behind, and white takes one unless it is more than 240 cp ahead.
-draw_value_black = -240
-draw_value_white = 240
+# (`DrawValueBlack` / `DrawValueWhite`): the score the search gives a draw for
+# that colour. `0` for both takes a draw as neither good nor bad for either
+# side. A game that counts a draw unevenly sets these two keys in its own
+# config.
+#
+# A draw's expected score `p` for a colour converts to centipawns through the
+# win-rate model `1 / (1 + exp(-cp / 600))`, that is `cp = 600 * ln(p / (1 - p))`:
+# a draw worth 0.4 of a win is about -243 cp, one worth 0.6 about +243 cp. A
+# colour whose value is -N avoids a draw unless it is more than N cp behind, and
+# one whose value is +N takes a draw unless it is more than N cp ahead.
+draw_value_black = 0
+draw_value_white = 0
 
 # Resign when the centipawn-normalized best score is at or below `-this`
 # (`ResignValue`). The default is effectively unreachable.
