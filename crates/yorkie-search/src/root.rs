@@ -228,6 +228,10 @@ pub struct WorkerVote {
     pub pv_len: usize,
     /// `completedDepth` — the last fully-completed iterative-deepening depth.
     pub completed_depth: i32,
+    /// Whether `score` is proved: `false` for a loss a worker read off a first
+    /// iteration it was stopped inside (YaneuraOu's `is_inexact()`). A decisive
+    /// score that is not proved votes as a non-decisive one does.
+    pub proved: bool,
 }
 
 /// `YaneuraOuWorker::get_best_thread`: pick the index of the worker whose
@@ -276,10 +280,10 @@ pub fn select_best_worker(workers: &[WorkerVote]) -> usize {
         let best_vote = vote_total(cur.pv0);
         let new_vote = vote_total(th.pv0);
 
-        let best_in_win = is_win(best_score);
-        let new_in_win = is_win(new_score);
-        let best_in_loss = best_score != -VALUE_INFINITE && is_loss(best_score);
-        let new_in_loss = new_score != -VALUE_INFINITE && is_loss(new_score);
+        let best_in_win = cur.proved && is_win(best_score);
+        let new_in_win = th.proved && is_win(new_score);
+        let best_in_loss = cur.proved && best_score != -VALUE_INFINITE && is_loss(best_score);
+        let new_in_loss = th.proved && new_score != -VALUE_INFINITE && is_loss(new_score);
 
         // The truncated-PV guard: a vote total only counts when the PV has more
         // than two moves (`pv.size() > 2`).
@@ -1118,6 +1122,16 @@ mod tests {
             pv0,
             pv_len,
             completed_depth,
+            proved: true,
+        }
+    }
+
+    /// A worker stopped inside its first iteration: no completed depth, and a
+    /// score that is proved only when `proved` says so.
+    fn stopped_in_first(score: Value, pv0: Move, proved: bool) -> WorkerVote {
+        WorkerVote {
+            proved,
+            ..vote(score, pv0, 1, 0)
         }
     }
 
@@ -1162,6 +1176,43 @@ mod tests {
         assert_eq!(select_best_worker(&workers), 1);
         // A higher proven-loss score does not displace the incumbent.
         let workers = [vote(mated_in(3), a, 1, 8), vote(mated_in(7), b, 1, 8)];
+        assert_eq!(select_best_worker(&workers), 0);
+    }
+
+    #[test]
+    fn a_loss_not_proved_does_not_replace_a_non_decisive_incumbent() {
+        let (a, b) = two_moves();
+        let loss = -VALUE_MATE + 2;
+        let proved = [vote(100, a, 3, 8), stopped_in_first(loss, b, true)];
+        assert_eq!(select_best_worker(&proved), 1, "a proved loss replaces it");
+        let not_proved = [vote(100, a, 3, 8), stopped_in_first(loss, b, false)];
+        assert_eq!(select_best_worker(&not_proved), 0);
+    }
+
+    #[test]
+    fn a_win_not_proved_does_not_win_the_choice() {
+        let (a, b) = two_moves();
+        let win = VALUE_MATE - 3;
+        let proved = [vote(100, a, 3, 8), stopped_in_first(win, b, true)];
+        assert_eq!(select_best_worker(&proved), 1, "a proved win takes it");
+        let not_proved = [vote(100, a, 3, 8), stopped_in_first(win, b, false)];
+        assert_eq!(select_best_worker(&not_proved), 0);
+        // As the incumbent it keeps nothing a proved win would: the deeper
+        // worker's vote replaces it.
+        let incumbent = [stopped_in_first(win, a, false), vote(100, b, 3, 8)];
+        assert_eq!(select_best_worker(&incumbent), 1);
+        let incumbent = [stopped_in_first(win, a, true), vote(100, b, 3, 8)];
+        assert_eq!(select_best_worker(&incumbent), 0);
+    }
+
+    #[test]
+    fn a_main_worker_with_a_loss_not_proved_is_replaced_by_the_vote() {
+        let (a, b) = two_moves();
+        let loss = -VALUE_MATE + 2;
+        let workers = [stopped_in_first(loss, a, false), vote(100, b, 3, 8)];
+        assert_eq!(select_best_worker(&workers), 1);
+        // A proved loss is replaced only by a lower proved loss.
+        let workers = [stopped_in_first(loss, a, true), vote(100, b, 3, 8)];
         assert_eq!(select_best_worker(&workers), 0);
     }
 

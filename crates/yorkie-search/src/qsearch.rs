@@ -934,6 +934,12 @@ pub struct QSearch<N: NetworkParams> {
     /// for the tests that read what a search did per root move.
     #[cfg(test)]
     last_root_moves: Vec<RootMove>,
+    /// Test-only: how many checkpoints into its search the next
+    /// [`Self::run_worker`] first reads the stop flag, in place of
+    /// [`CHECK_INTERVAL`]. A first iteration searches fewer nodes than the
+    /// interval, so a flag set beforehand would otherwise be read only after it.
+    #[cfg(test)]
+    first_checkpoint: Option<i32>,
 
     /// The single set of live worker history tables, read **everywhere** in the
     /// search tree, so that an interior update is visible to a later leaf
@@ -1189,6 +1195,13 @@ pub struct WorkerResult {
     /// The last completed iteration's `rootMoves[0]` (or, on an abort before any
     /// iteration completed, the best-so-far after the partial iteration's sort).
     pub best: RootMove,
+    /// Whether `best.score` is a score the search proved. `false` only for a
+    /// loss read off an iteration the search was stopped inside, with no
+    /// completed iteration before it: the moves not yet searched may delay or
+    /// refute that loss. A win is read off a root move searched to its end, so
+    /// it stays proved, as in YaneuraOu. The thread vote and the resign rule
+    /// count a decisive score as one only when it is proved.
+    pub score_proved: bool,
     /// `completedDepth` — the last fully-completed iterative-deepening depth (`0`
     /// if none completed). Reported as `info depth` for the chosen worker and fed
     /// to the thread vote.
@@ -1481,6 +1494,8 @@ impl<N: NetworkParams> QSearch<N> {
             verify_accumulator: false,
             #[cfg(test)]
             last_root_moves: Vec::new(),
+            #[cfg(test)]
+            first_checkpoint: None,
             histories,
             seek_mate: false,
             fail_high_recovery: 0,
@@ -3230,6 +3245,10 @@ impl<N: NetworkParams> QSearch<N> {
         // checkpoint lands a full interval in (see [`CHECK_INTERVAL`]).
         self.stopped = false;
         self.calls_cnt = CHECK_INTERVAL;
+        #[cfg(test)]
+        if let Some(n) = self.first_checkpoint.take() {
+            self.calls_cnt = n;
+        }
         // Fresh time-management bookkeeping for this `go` (reference
         // `pre_start_searching` / per-thread reset).
         self.completed_depth = 0;
@@ -3630,7 +3649,14 @@ impl<N: NetworkParams> QSearch<N> {
         {
             self.last_root_moves = root_moves.clone();
         }
-        let best = completed_best.unwrap_or_else(|| root_moves.swap_remove(0));
+        let (best, score_proved) = match completed_best {
+            Some(best) => (best, true),
+            None => {
+                let best = root_moves.swap_remove(0);
+                let proved = best.score == -VALUE_INFINITE || !is_loss(best.score);
+                (best, proved)
+            }
+        };
         #[cfg(feature = "verbose2")]
         if completed_lines.is_empty() {
             completed_lines = vec![best.clone()];
@@ -3638,6 +3664,7 @@ impl<N: NetworkParams> QSearch<N> {
 
         WorkerResult {
             best,
+            score_proved,
             completed_depth,
             nodes: self.nodes,
             #[cfg(feature = "verbose1")]
@@ -7249,6 +7276,54 @@ mod tests {
         assert!(root_moves.len() > 1);
         let efforts: u64 = root_moves.iter().map(|rm| rm.effort).sum();
         assert_eq!(efforts, out.nodes);
+    }
+
+    /// A stop flag read inside the first iteration, once a root move that is
+    /// mated has been searched and before the others are, leaves the worker that
+    /// loss as its result, marked not proved. The same search run to its end
+    /// proves the loss.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_loss_from_a_first_iteration_stopped_inside_is_not_proved() {
+        // White to move has five pawn pushes and no king move; whichever it
+        // plays, Black's gold drop on 1b mates.
+        const EVERY_MOVE_IS_MATED: &str = "8k/6+R2/ppppp4/9/9/9/9/9/4K4 w G 1";
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let p = pos(EVERY_MOVE_IS_MATED);
+        let moves = legal_moves(&p);
+        assert_eq!(moves.len(), 5);
+        for mv in moves {
+            let mut child = p.clone();
+            child.do_move(mv);
+            assert!(child.mate_1ply().is_some(), "{mv:?} is mated in one");
+        }
+        let net = zero_net();
+
+        let _tt = fresh_tt();
+        let mut q = QSearch::new(net.network());
+        q.set_control(SearchControl {
+            stop: Some(&STOP),
+            ..SearchControl::default()
+        });
+        // The root node, its first move and the second move's first node: the
+        // flag is read inside the second move, whose value is discarded.
+        q.first_checkpoint = Some(3);
+        let out = q.run_worker(&p, generate_root_moves(&p), 5);
+        assert_eq!(out.completed_depth, 0, "stopped inside the first iteration");
+        assert!(
+            out.best.score != -VALUE_INFINITE && is_loss(out.best.score),
+            "the searched move's loss, got {}",
+            out.best.score
+        );
+        assert!(!out.score_proved);
+        drop(_tt);
+
+        let _tt = fresh_tt();
+        let mut q = QSearch::new(net.network());
+        let out = q.run_worker(&p, generate_root_moves(&p), 1);
+        assert_eq!(out.completed_depth, 1);
+        assert!(is_loss(out.best.score), "got {}", out.best.score);
+        assert!(out.score_proved);
     }
 
     /// A reduction takes depth off, down to one ply; a negative one adds at most

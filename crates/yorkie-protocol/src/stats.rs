@@ -1504,6 +1504,7 @@ mod tests {
             let moves: Vec<RootMove> = generate_root_moves(&pos);
             let worker = |depth: i32, on: Option<usize>| WorkerResult {
                 best: moves[0].clone(),
+                score_proved: true,
                 completed_depth: depth,
                 nodes: 0,
                 tt_updates: 0,

@@ -340,6 +340,23 @@ fn to_cp(v: Value) -> Value {
     100 * v / PAWN_VALUE
 }
 
+/// Whether the search's chosen root move resigns by `ResignValue`, a threshold
+/// in centipawns: its score, read as YaneuraOu does off `uci_score` (an unset
+/// one as `0`), at or below `-resign_value`. A score the search did not prove
+/// never resigns, since the moves a stopped search left unsearched may delay or
+/// refute the loss.
+fn resigns_by_value(best: &RootMove, score_proved: bool, resign_value: Value) -> bool {
+    if !score_proved || best.score == -VALUE_INFINITE {
+        return false;
+    }
+    let resign_score = if best.uci_score == -VALUE_INFINITE {
+        0
+    } else {
+        best.uci_score
+    };
+    to_cp(resign_score) <= -resign_value
+}
+
 /// The file the evaluation network in memory was read from.
 ///
 /// The path is retained so [`Engine::ready`] is idempotent: a repeat reuses what is
@@ -4287,6 +4304,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             pv0: r.best.pv[0],
             pv_len: r.best.pv.len(),
             completed_depth: r.completed_depth,
+            proved: r.score_proved,
         }));
         select_best_worker(&votes)
     };
@@ -4311,17 +4329,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
 
     // `ResignValue` is decided *before* the final PV output, because a
     // resign-by-value forces that PV out so the GUI can see the score behind the
-    // decision. The reference judges on `rootMoves[0].uciScore` normalized to
-    // centipawns, not on the raw internal score, and an unset `uciScore` maps to
-    // `VALUE_ZERO` rather than resigning outright.
-    let resign_by_value = best.score != -VALUE_INFINITE && {
-        let resign_score = if best.uci_score == -VALUE_INFINITE {
-            0
-        } else {
-            best.uci_score
-        };
-        to_cp(resign_score) <= -RESIGN_VALUE
-    };
+    // decision.
+    let resign_by_value = resigns_by_value(&best, chosen_result.score_proved, RESIGN_VALUE);
 
     // Final PV output before the reply. `pv_idx == lines.len()` makes every
     // line exact, matching the reference's `pv()` after the MultiPV loop.
@@ -4416,6 +4425,26 @@ mod tests {
         image.extend_from_slice(&digest);
         image.extend_from_slice(b"YKBOOKED");
         YorkieBook::from_bytes(image).expect("valid empty book")
+    }
+
+    /// Under a low `ResignValue` a proved loss resigns, and the same loss read
+    /// off a first iteration the search was stopped inside does not.
+    #[test]
+    fn a_loss_not_proved_does_not_resign() {
+        const LOW_RESIGN_VALUE: Value = 100;
+        let mut best = generate_root_moves(&Position::startpos()).swap_remove(0);
+        // Mated in two plies: `VALUE_MATE - 2`, the flat mate being
+        // `VALUE_MATE + 1`.
+        let mated = -(yorkie_search::VALUE_MATE_FLAT - 3);
+        best.score = mated;
+        best.uci_score = mated;
+        assert!(resigns_by_value(&best, true, LOW_RESIGN_VALUE));
+        assert!(!resigns_by_value(&best, false, LOW_RESIGN_VALUE));
+        // A score above the threshold resigns neither way.
+        best.score = -50;
+        best.uci_score = -50;
+        assert!(!resigns_by_value(&best, true, LOW_RESIGN_VALUE));
+        assert!(!resigns_by_value(&best, false, LOW_RESIGN_VALUE));
     }
 
     #[test]
