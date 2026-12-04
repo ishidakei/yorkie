@@ -240,10 +240,16 @@ yorkie_book_files = []
 # sets this to the preamble's length, 4 in that example, in its own copy of
 # this config.
 #
+# The same positions are left out of the `.ybb` book's repeated-root check
+# (`book_ignore_repeated_root` below): there the starting position and the
+# positions after moves 1 to N-1 are not earlier occurrences of the position to
+# move from. The preamble's length is one fact, so this one key carries it for
+# both books.
+#
 # `0` counts every position, and is free: with it the probe reads exactly the
-# positions it would without this key. Nothing but the path-dependent entries'
-# support check reads it — shared entries, the `.ybb` book, the search and its
-# repetition detection all see the whole game. An integer from 0 to 1024.
+# positions it would without this key. Nothing but those two checks reads it —
+# the yorkie book's shared entries, the rest of the `.ybb` probe, the search and
+# its repetition detection all see the whole game. An integer from 0 to 1024.
 yorkie_book_path_skip_moves = 0
 
 # V1 only (`BookEvalDiff`): reject a book move whose value trails the best book
@@ -324,11 +330,14 @@ book_repetition_ply = 16
 # Leave the `.ybb` book when the position to move from has already occurred in
 # the game: the move the book gave there last time did not break the cycle, so
 # the search answers instead, and the draw values above steer it. The count
-# covers the whole game of the `position` command, so after a server preamble
-# that returns to the initial position (`5i5h 5a5b 5h5i 5b5a`), the first move
-# of the game proper is a repeated root and is searched. The yorkie book is not
-# affected: it is probed first, and a position it answers never reaches this
-# check.
+# covers the game of the `position` command less the leading moves
+# `yorkie_book_path_skip_moves` leaves out. After a server preamble that returns
+# to the initial position (`5i5h 5a5b 5h5i 5b5a`), the initial board is
+# therefore a repeated root unless that key is set to the preamble's length (4
+# there): at `0` the first move of the game proper is searched, at 4 it is
+# taken from the `.ybb` book. A position that recurs in the game proper is a
+# repeated root either way. The yorkie book is not affected: it is probed
+# first, and a position it answers never reaches this check.
 book_ignore_repeated_root = true
 
 # ---------------------------------------------------------------------------

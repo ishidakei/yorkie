@@ -201,6 +201,12 @@ pub struct BookConfig {
     pub repetition_ply: u16,
     /// Leave the book when the root position has already occurred in the game.
     pub ignore_repeated_root: bool,
+    /// How many leading moves of the game the repeated-root check leaves out:
+    /// the game's starting position and the positions after its first
+    /// `n - 1` moves are not earlier occurrences of the root. A preamble a
+    /// server plays before the game proper is left out this way; `0` leaves
+    /// nothing out.
+    pub repeated_root_skip_moves: usize,
 }
 
 impl BookConfig {
@@ -503,10 +509,11 @@ pub fn probe_book(
     }
 
     // A root the game has already reached means the book's answer here did not
-    // break the cycle last time, so the search answers instead. Checked only
-    // once an entry is found, so a miss costs nothing more.
+    // break the cycle last time, so the search answers instead. The leading
+    // moves of a server's preamble are not the game, and are left out of the
+    // count. Checked only once an entry is found, so a miss costs nothing more.
     if config.ignore_repeated_root {
-        let occurrences = pos.occurrences_on_line();
+        let occurrences = pos.occurrences_on_line_from(config.repeated_root_skip_moves);
         if occurrences >= 2 {
             #[cfg(feature = "verbose1")]
             result
@@ -1181,6 +1188,7 @@ mod tests {
             flipped_book: false,
             repetition_ply: 1,
             ignore_repeated_root: false,
+            repeated_root_skip_moves: 0,
         }
     }
 

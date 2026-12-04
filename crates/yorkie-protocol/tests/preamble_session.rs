@@ -211,6 +211,7 @@ fn book_config(book_moves: i64) -> BookConfig {
         flipped_book: false,
         repetition_ply: 1,
         ignore_repeated_root: false,
+        repeated_root_skip_moves: 0,
     }
 }
 
@@ -438,4 +439,118 @@ fn without_a_book_a_go_behind_the_preamble_searches_a_legal_move_for_either_side
             "{side}: `{reply}` is not a legal move: {out}"
         );
     }
+}
+
+/// What the `.ybb` book alone plays at the position the game `moves` reaches,
+/// with the repeated-root check on and the game's first `skip_moves` moves
+/// left out of it. The book is consulted at every ply, and its entries match
+/// whatever ply they were recorded at.
+fn probe_repeated_root(moves: &[&str], ybb: &Book, skip_moves: usize) -> Option<Move> {
+    let pos = startpos_after(moves);
+    let config = BookConfig {
+        ignore_repeated_root: true,
+        repeated_root_skip_moves: skip_moves,
+        ..book_config(10_000)
+    };
+    probe_book(
+        None,
+        std::slice::from_ref(ybb),
+        true,
+        &pos,
+        &config,
+        &mut Prng::new(TEST_BOOK_SEED),
+    )
+    .hit
+    .map(|hit| hit.best)
+}
+
+/// The move `usi` in the position the game `moves` reaches.
+fn move_after(moves: &[&str], usi: &str) -> Move {
+    yorkie_state::parse_usi_move(usi.as_bytes(), &startpos_after(moves)).expect("legal move")
+}
+
+/// Behind the preamble the initial board has occurred twice in the
+/// `position` command: as its starting position and after the preamble's last
+/// move. With the preamble's four moves left out, the second is the first
+/// occurrence and the `.ybb` entry for the initial board is played; with
+/// nothing left out, the root is a repeated one and the book stands aside.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn a_preamble_left_out_is_not_a_repeated_root_for_the_ybb_book() {
+    let dir = TempDir::new("preamble-repeated-root");
+    let ybb = initial_board_ybb(&dir, 1);
+
+    assert_eq!(
+        probe_repeated_root(&PREAMBLE, &ybb, 4),
+        Some(preamble_move("7g7f")),
+        "skip 4: the initial board behind the preamble is played from the book"
+    );
+    assert_eq!(
+        probe_repeated_root(&PREAMBLE, &ybb, 0),
+        None,
+        "skip 0: the initial board behind the preamble is a repeated root"
+    );
+}
+
+/// With the preamble left out, a position that recurs in the game proper is
+/// still a repeated root: here the position after `7g7f 3c3d`, reached again
+/// by four rook moves.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn a_repetition_in_the_game_proper_is_a_repeated_root_with_the_preamble_left_out() {
+    let dir = TempDir::new("game-proper-repeated-root");
+    let path = dir.path().join("opened.ybb");
+    write_ybb(
+        &path,
+        &[(
+            "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 1",
+            vec![("2g2f", 0, 0)],
+        )],
+    );
+    let ybb = Book::open_in_memory(&path).expect("open the .ybb book");
+
+    let opened = after_preamble(&["7g7f", "3c3d"]);
+    assert_eq!(
+        probe_repeated_root(&opened, &ybb, 4),
+        Some(move_after(&opened, "2g2f")),
+        "the first occurrence is played from the book"
+    );
+
+    let repeated = after_preamble(&["7g7f", "3c3d", "2h3h", "8b7b", "3h2h", "7b8b"]);
+    assert_eq!(
+        sfen_pack(&startpos_after(&repeated)),
+        sfen_pack(&startpos_after(&opened))
+    );
+    assert_eq!(
+        probe_repeated_root(&repeated, &ybb, 4),
+        None,
+        "the second occurrence is a repeated root"
+    );
+}
+
+/// The initial board reached again in the game proper is a repeated root with
+/// the preamble left out: the position the preamble ends on counts once, as
+/// the first occurrence.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn the_initial_board_reached_again_after_the_preamble_is_a_repeated_root() {
+    let dir = TempDir::new("initial-board-again");
+    let ybb = initial_board_ybb(&dir, 1);
+
+    let again = after_preamble(&["2h3h", "8b7b", "3h2h", "7b8b"]);
+    assert_eq!(
+        sfen_pack(&startpos_after(&again)),
+        sfen_pack(&Position::startpos())
+    );
+    assert_eq!(
+        probe_repeated_root(&again, &ybb, 4),
+        None,
+        "the end of the preamble is an earlier occurrence"
+    );
+    // With the game proper's first four moves left out too, only the initial
+    // board they end on counts, and the book answers it.
+    assert_eq!(
+        probe_repeated_root(&again, &ybb, 8),
+        Some(move_after(&again, "7g7f"))
+    );
 }

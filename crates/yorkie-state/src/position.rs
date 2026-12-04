@@ -792,9 +792,21 @@ impl Position {
     /// Neither a look-back window nor a null move bounds the count, and nothing
     /// is allocated; the cost grows with the length of the line.
     pub fn occurrences_on_line(&self) -> usize {
+        self.occurrences_on_line_from(0)
+    }
+
+    /// [`Self::occurrences_on_line`], counting the earlier states of the line
+    /// only from the position after its `first`-th move on: the setup
+    /// position and the positions after the first `first - 1` moves are left
+    /// out. The current state always counts, so a line shorter than `first`
+    /// moves returns `1`; `0` leaves nothing out.
+    pub fn occurrences_on_line_from(&self, first: usize) -> usize {
+        let len = self.history.len();
         let mut count = 1;
-        let mut dist = 2;
-        while let Some(state) = self.state_back(dist) {
+        let mut dist: usize = 2;
+        while dist.saturating_add(first) <= len
+            && let Some(state) = self.state_back(dist)
+        {
             if self.matches_current_state(state) {
                 count += 1;
             }
@@ -1674,6 +1686,30 @@ mod tests {
         let first = shuffle_cycle()[0];
         p.do_move(first);
         assert_eq!(p.occurrences_on_line(), 3);
+    }
+
+    #[test]
+    fn occurrences_on_line_from_leave_out_the_leading_states() {
+        let cycle = shuffle_cycle();
+        let mut p = setup_king_shuffle_pos();
+        for m in cycle {
+            p.do_move(m);
+        }
+        let n = cycle.len();
+        // Back at the setup position after one cycle: the setup position is
+        // the only earlier occurrence.
+        assert_eq!(p.occurrences_on_line_from(0), 2);
+        assert_eq!(p.occurrences_on_line_from(1), 1);
+        assert_eq!(p.occurrences_on_line_from(n), 1);
+        assert_eq!(p.occurrences_on_line_from(n + 5), 1);
+        // A second cycle: the position after the first cycle's last move
+        // counts from `first = n` and not past it.
+        for m in cycle {
+            p.do_move(m);
+        }
+        assert_eq!(p.occurrences_on_line_from(0), 3);
+        assert_eq!(p.occurrences_on_line_from(n), 2);
+        assert_eq!(p.occurrences_on_line_from(n + 1), 1);
     }
 
     #[test]

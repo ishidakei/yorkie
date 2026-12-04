@@ -329,6 +329,9 @@ const BOOK_CONFIG: BookConfig = BookConfig {
     flipped_book: crate::config::FLIPPED_BOOK,
     repetition_ply: crate::config::BOOK_REPETITION_PLY as u16,
     ignore_repeated_root: crate::config::BOOK_IGNORE_REPEATED_ROOT,
+    // The engine's own count, which a test may override, is what each `go`
+    // probes with: `CoordinatorJob::path_skip`.
+    repeated_root_skip_moves: crate::config::YORKIE_BOOK_PATH_SKIP_MOVES as usize,
 };
 
 /// The reference `USIEngine::to_cp`: `100 * v / NormalizeToPawnValue`, with
@@ -916,8 +919,9 @@ pub struct Engine<P: EngineSink> {
     /// entry until the first one.
     yorkie_choice: usize,
     /// How many leading moves of the `position` command [`Self::fill_game_path`]
-    /// leaves out of the game path: the config's `yorkie_book_path_skip_moves`,
-    /// overridable through [`Self::set_yorkie_book_path_skip_moves`].
+    /// leaves out of the game path, and the `.ybb` book's repeated-root check
+    /// out of the game: the config's `yorkie_book_path_skip_moves`, overridable
+    /// through [`Self::set_yorkie_book_path_skip_moves`].
     yorkie_path_skip: usize,
     /// The generator [`Self::new_game`] draws the yorkie book from, seeded from
     /// the session seed so [`Engine::with_book_seed`] pins it too.
@@ -1209,8 +1213,9 @@ impl<P: EngineSink> Engine<P> {
     }
 
     /// Override how many leading moves of the `position` command the yorkie
-    /// book's game path leaves out: the starting position and the positions
-    /// after the first `moves - 1` moves do not count as having occurred.
+    /// book's game path and the `.ybb` book's repeated-root check leave out:
+    /// the starting position and the positions after the first `moves - 1`
+    /// moves do not count as having occurred.
     ///
     /// `yorkie_book_path_skip_moves` is compiled in like every other setting,
     /// so a test that drives a session under another count names it here.
@@ -2315,7 +2320,7 @@ impl<P: EngineSink> Engine<P> {
 
         // Book state for this `go`: the loaded book, the `USI_OwnBook` gate and
         // a fresh seed. The selection settings are [`BOOK_CONFIG`] and travel
-        // with no job.
+        // with no job, all but the path skip, which a session may override.
         let book = self.book;
         let own_book = self.settings.usi_own_book();
         let yorkie = yorkie_for_go(own_book, self.chosen_yorkie_book(), |out| {
@@ -2381,6 +2386,7 @@ impl<P: EngineSink> Engine<P> {
             book,
             yorkie,
             own_book,
+            path_skip: self.yorkie_path_skip,
             book_seed,
             ponder,
             #[cfg(feature = "verbose2")]
@@ -3897,6 +3903,10 @@ struct CoordinatorJob<P: EngineSink> {
     yorkie: Option<&'static YorkieBook>,
     /// `USI_OwnBook` — the master gate; when off the book is never probed.
     own_book: bool,
+    /// How many leading moves of the game the `.ybb` book's repeated-root
+    /// check leaves out: the session's yorkie-book path skip, so the one
+    /// count leaves a preamble out of both books.
+    path_skip: usize,
     /// The seed for this `go`'s book PRNG (deterministic within a session).
     book_seed: u64,
     /// What this coordinator keeps searching on once its reply is out.
@@ -4005,6 +4015,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         book,
         yorkie,
         own_book,
+        path_skip,
         book_seed,
         ponder,
         #[cfg(feature = "verbose2")]
@@ -4108,7 +4119,10 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             book.map_or(&[], |loaded| &loaded.books[..]),
             book.is_some_and(|loaded| loaded.ignore_book_ply),
             &pos,
-            &BOOK_CONFIG,
+            &BookConfig {
+                repeated_root_skip_moves: path_skip,
+                ..BOOK_CONFIG
+            },
             &mut prng,
         );
         // The path is not held through the thinking-ahead search a hit starts.
