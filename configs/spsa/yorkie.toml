@@ -12,98 +12,98 @@
 # gives a value that is not an integer inside the range the engine accepts.
 
 # Razoring at an all node: alpha - razor_base - razor_depth * depth.
-razor_base = 0
-razor_depth = 342
+razor_base = 4
+razor_depth = 338
 
 # Futility pruning per ply: min(this + futility_mult_depth * depth,
 # futility_mult_max); the no-TT-hit margin is that less futility_tt_miss.
-futility_mult = 45
-futility_mult_depth = 4
-futility_mult_max = 85
+futility_mult = 62
+futility_mult_depth = 6
+futility_mult_max = 90
 
 # Futility pruning returns (this * beta + (1024 - this) * eval) / 1024.
-futility_beta_weight = 661
+futility_beta_weight = 754
 
 # Null move: tried while static eval >= beta - nmp_depth_margin * depth
 # - nmp_improving * improving + this.
-nmp_margin = 378
+nmp_margin = 393
 
 # Null move: R = this + depth / 3.
-nmp_reduction = 7
+nmp_reduction = 10
 
 # ProbCut beta = beta + this - probcut_improving * improving.
-probcut_margin = 224
+probcut_margin = 251
 
 # TT ProbCut at the head of the move loop: beta + this.
-small_probcut_margin = 416
+small_probcut_margin = 417
 
 # Singular beta = ttValue - (this + singular_off_pv * off-PV ttPv) * depth
 # / singular_margin_div.
-singular_margin = 947
+singular_margin = 894
 
 # LMR base reduction: ... + lmr_base.
-lmr_base = 1133
+lmr_base = 1164
 
 # LMR at a cut node: r += this + lmr_cut_node_no_tt_move * no TT move.
-lmr_cut_node = 3611
+lmr_cut_node = 3579
 
 # Quiet futility at shallow depth: per ply of the reduced depth.
-quiet_futility_depth = 119
+quiet_futility_depth = 128
 
 # Quiescence search futility margin.
-qs_futility_margin = 328
+qs_futility_margin = 354
 
 # Quiescence search SEE threshold for a capture.
 qs_see_margin = -73
 
 # Quiescence search: a stand pat at or above beta returns
 # (this * eval + (1024 - this) * beta) / 1024.
-qs_stand_pat_weight = 441
+qs_stand_pat_weight = 504
 
 # Quiescence search: a node that fails high returns (qs_fail_high_best * best
 # + qs_fail_high_beta * beta) / 1024.
-qs_fail_high_best = 462
-qs_fail_high_beta = 562
+qs_fail_high_best = 473
+qs_fail_high_beta = 565
 
 # Aspiration window half-width before the score-spread term.
-aspiration_delta = 5
+aspiration_delta = 9
 
 # The divisors of the formulas above. A small divisor `d` is registered as
 # `k = 1024 * d` and read as `x * 1024 / k`, so a step of 1 on `k` moves the
 # quotient by about a thousandth.
 #
 # Aspiration half-width: aspiration_delta + |mean squared score| / this.
-aspiration_spread_div = 9000
+aspiration_spread_div = 8804
 
 # Aspiration window: each fail adds delta * this / 128 to the half-width,
 # and at least 1.
-aspiration_widen = 47
+aspiration_widen = 41
 
 # Aspiration loop: depth - 3 * (search-again count + 1) * 1024 / this.
-search_again_div = 4096
+search_again_div = 3440
 
 # Futility margin: ... + |correction value| / this.
-futility_correction_div = 180600
+futility_correction_div = 159135
 
 # Null move: R = nmp_reduction + depth * 1024 / this.
-nmp_depth_div = 3072
+nmp_depth_div = 3228
 
 # Null-move verification: nmpMinPly = ply + 3 * (depth - R) * 1024 / this.
-nmp_verify_div = 4096
+nmp_verify_div = 4204
 
 # Singular beta: ... * depth / this.
-singular_margin_div = 1024
+singular_margin_div = 882
 
 # Singular search depth: new_depth * 1024 / this.
-singular_depth_div = 2048
+singular_depth_div = 1705
 
 # Quiet pruning at shallow depth: lmr_depth += history / (this +
 # lmr_history_div_depth * (d - 9) * (d - 8)), d = min(depth, 16).
-lmr_history_div = 2989
-lmr_history_div_depth = 6
+lmr_history_div = 3046
+lmr_history_div_depth = 3
 
 # LMR: r -= |correction value| / this.
-lmr_correction_div = 25600
+lmr_correction_div = 28301
 
 # The time allocation.
 #
@@ -157,48 +157,48 @@ tm_deepen_share = 503
 # The pruning constants beside the ones above: the terms of the futility,
 # null-move, ProbCut and shallow-depth margins, and the depth and move-count
 # gates that switch each pruning on.
-futility_tt_miss = 21
-futility_improving = 2686
-futility_worsening = 362
+futility_tt_miss = 18
+futility_improving = 2185
+futility_worsening = 378
 futility_max_depth = 19
-nmp_depth_margin = 16
-nmp_improving = 53
-nmp_verify_depth = 16
-nmp_fail_high = 50
-nmp_min_beta = -2000
-nmp_eval_div = 256
-nmp_eval_ply_div = 2
-iir_min_depth = 6
-hindsight_extend = 3
+nmp_depth_margin = 15
+nmp_improving = 60
+nmp_verify_depth = 18
+nmp_fail_high = 51
+nmp_min_beta = -2030
+nmp_eval_div = 278
+nmp_eval_ply_div = 3
+iir_min_depth = 9
+hindsight_extend = 6
 hindsight_reduce = 2
-hindsight_eval_sum = 173
-probcut_improving = 61
-probcut_min_depth = 3
+hindsight_eval_sum = 159
+probcut_improving = 58
+probcut_min_depth = 5
 probcut_reduction = 3
 probcut_reduction_improving = 2
-small_probcut_depth = 4
-tt_cutoff_depth = 5
-tt_penalize_depth = 5
-tt_child_probe_depth = 7
+small_probcut_depth = 3
+tt_cutoff_depth = 8
+tt_penalize_depth = 7
+tt_child_probe_depth = 5
 move_count_prune_base = 3
-capture_futility_base = 218
-capture_futility_depth = 223
-capture_futility_history = 131
-capture_futility_max_depth = 7
-capture_see_depth = 167
-capture_see_history = 34
-cont_history_prune = -4097
-history_prune_cont_1 = 961
-history_prune_cont_2 = 923
-history_prune_pawn = 1012
-main_history_prune = 71
-quiet_futility_base = 164
-quiet_futility_eval = 90
-quiet_futility_max_depth = 13
-quiet_see = 25
-alpha_raise_min_depth = 3
-alpha_raise_max_depth = 12
-qs_move_count = 2
+capture_futility_base = 196
+capture_futility_depth = 243
+capture_futility_history = 129
+capture_futility_max_depth = 8
+capture_see_depth = 159
+capture_see_history = 33
+cont_history_prune = -5196
+history_prune_cont_1 = 755
+history_prune_cont_2 = 1021
+history_prune_pawn = 1038
+main_history_prune = 69
+quiet_futility_base = 160
+quiet_futility_eval = 100
+quiet_futility_max_depth = 16
+quiet_see = 24
+alpha_raise_min_depth = 5
+alpha_raise_max_depth = 10
+qs_move_count = 4
 
 # The late-move reduction's terms, in 1024ths of a ply.
 lmr_not_improving = 206
