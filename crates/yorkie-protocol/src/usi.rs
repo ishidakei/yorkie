@@ -415,9 +415,9 @@ impl<O: UsiOutput> EngineSink for UsiSink<O> {
 /// The main worker's per-iteration / fail-high-low PV lines go straight to the
 /// shared USI output. Helpers are given no sink and emit nothing.
 ///
-/// `verbose2` only. Without that feature the main worker is given no sink either,
-/// which is what keeps the tournament build's search free of PV work: the
-/// search's emission sites are all behind `pv_sink.is_some()`.
+/// `verbose2` only. Without that feature the search has no sink parameter and no
+/// emission site, which is what keeps the tournament build's search free of PV
+/// work.
 #[cfg(feature = "verbose2")]
 impl<O: UsiOutput> PvSink for UsiSink<O> {
     fn emit(&mut self, info: &PvInfo) {

@@ -4244,7 +4244,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     #[cfg(feature = "verbose2")]
     qs.set_multi_pv(multi_pv);
     #[cfg(feature = "verbose2")]
-    qs.set_pv_output(pv_config, Box::new(sink.pv_output()));
+    qs.set_pv_output(pv_config);
     #[cfg(feature = "dupstats")]
     qs.set_search_start(search_start);
     #[cfg(all(feature = "dupstats", feature = "verbose3"))]
@@ -4255,6 +4255,9 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // the search's own maximum, because neither source of one exists.
     #[cfg(not(feature = "verbose2"))]
     let depth = SEARCH_MAX_DEPTH;
+    #[cfg(feature = "verbose2")]
+    let main_result = qs.run_worker_with_pv(&pos, root_moves, depth, &mut sink.pv_output());
+    #[cfg(not(feature = "verbose2"))]
     let main_result = qs.run_worker(&pos, root_moves, depth);
 
     // The `go infinite` hold (the SKIP_SEARCH wait loop): the reply waits for

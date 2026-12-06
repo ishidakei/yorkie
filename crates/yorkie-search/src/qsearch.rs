@@ -1054,11 +1054,6 @@ pub struct QSearch<N: NetworkParams> {
     /// line). Set per `go` by [`Self::set_multi_pv`].
     #[cfg(feature = "verbose2")]
     multi_pv: usize,
-    /// The per-iteration / final PV output sink (`main_manager()->pv()`). `None`
-    /// on every worker but the main one, so helpers and the parity path emit
-    /// nothing.
-    #[cfg(feature = "verbose2")]
-    pv_sink: Option<Box<dyn PvSink>>,
     /// The main worker's PV-output configuration for this `go` (`None` elsewhere).
     #[cfg(feature = "verbose2")]
     pv_config: Option<PvOutputConfig>,
@@ -1321,13 +1316,31 @@ pub struct PvInfo {
 }
 
 /// Sink for per-iteration / final PV `info` output (the reference
-/// `main_manager()->pv()` call sites). Only the **main** worker is given one;
-/// helper workers and the direct fixed-depth [`QSearch::run_root`] path leave it
-/// unset, so they never emit and the parity path is untouched.
+/// `main_manager()->pv()` call sites). Only the **main** worker is given one,
+/// through [`QSearch::run_worker_with_pv`], and only for that search; helper
+/// workers and the direct fixed-depth [`QSearch::run_root`] path run through
+/// [`QSearch::run_worker`], which has no sink, so they never emit and the
+/// parity path is untouched.
+///
+/// The search is generic over the sink's type, so each emission is a direct
+/// call, and nothing is allocated to hold the sink.
 #[cfg(feature = "verbose2")]
 pub trait PvSink: Send {
     /// Emit one PV line.
     fn emit(&mut self, info: &PvInfo);
+}
+
+/// The sink type of a search that has no sink: it has no value, so the
+/// `Option` that would hold one is always `None` and every emission site
+/// folds away.
+#[cfg(feature = "verbose2")]
+enum NoPvSink {}
+
+#[cfg(feature = "verbose2")]
+impl PvSink for NoPvSink {
+    fn emit(&mut self, _info: &PvInfo) {
+        match *self {}
+    }
 }
 
 /// The PV-output configuration snapshot for one `go`, as the reference derives
@@ -1524,8 +1537,6 @@ impl<N: NetworkParams> QSearch<N> {
             pv_idx: 0,
             #[cfg(feature = "verbose2")]
             multi_pv: 1,
-            #[cfg(feature = "verbose2")]
-            pv_sink: None,
             #[cfg(feature = "verbose2")]
             pv_config: None,
             #[cfg(feature = "verbose2")]
@@ -1835,15 +1846,16 @@ impl<N: NetworkParams> QSearch<N> {
         self.root_width = HeldWidth::new(width);
     }
 
-    /// Install the PV-output configuration and sink on the **main** worker (the
+    /// Install the PV-output configuration on the **main** worker (the
     /// reference `main_manager()->pv()` owner). This sets the computed PV
     /// interval and the consideration / fail-LH flags, and seeds `lastPvInfoTime`
-    /// to the search start; the sink receives each emitted line.
+    /// to the search start. The sink that receives each emitted line is handed
+    /// to [`Self::run_worker_with_pv`]; the configuration outlives that search,
+    /// since [`Self::build_pv_infos`] reads it for the final lines.
     #[cfg(feature = "verbose2")]
-    pub fn set_pv_output(&mut self, config: PvOutputConfig, sink: Box<dyn PvSink>) {
+    pub fn set_pv_output(&mut self, config: PvOutputConfig) {
         self.last_pv_info_time = config.start_time;
         self.pv_config = Some(config);
-        self.pv_sink = Some(sink);
     }
 
     /// Consume the driver and return its history tables so the session can carry
@@ -3203,6 +3215,20 @@ impl<N: NetworkParams> QSearch<N> {
         self.run_worker_on(root_pos, &mut root_moves, limit_depth)
     }
 
+    /// [`Self::run_worker`] for the **main** worker, which emits each PV line
+    /// to `sink` while it searches. The PV configuration is installed
+    /// beforehand by [`Self::set_pv_output`].
+    #[cfg(feature = "verbose2")]
+    pub fn run_worker_with_pv<S: PvSink>(
+        &mut self,
+        root_pos: &Position,
+        mut root_moves: Vec<RootMove>,
+        limit_depth: i32,
+        sink: &mut S,
+    ) -> WorkerResult {
+        self.drive_worker(root_pos, &mut root_moves, limit_depth, Some(sink))
+    }
+
     /// [`Self::run_worker`] on a root-move list the caller keeps: once the
     /// search is over, each move in it carries the `effort` spent on its
     /// subtree.
@@ -3215,6 +3241,23 @@ impl<N: NetworkParams> QSearch<N> {
         root_pos: &Position,
         root_moves: &mut Vec<RootMove>,
         limit_depth: i32,
+    ) -> WorkerResult {
+        #[cfg(feature = "verbose2")]
+        let result = self.drive_worker(root_pos, root_moves, limit_depth, None::<&mut NoPvSink>);
+        #[cfg(not(feature = "verbose2"))]
+        let result = self.drive_worker(root_pos, root_moves, limit_depth);
+        result
+    }
+
+    /// The body of [`Self::run_worker_on`]: one worker's iterative deepening.
+    /// A `verbose2` build also enters it from `run_worker_with_pv`, and emits
+    /// the PV lines to `pv` when there is one.
+    fn drive_worker<#[cfg(feature = "verbose2")] S: PvSink>(
+        &mut self,
+        root_pos: &Position,
+        root_moves: &mut Vec<RootMove>,
+        limit_depth: i32,
+        #[cfg(feature = "verbose2")] mut pv: Option<&mut S>,
     ) -> WorkerResult {
         self.set_root_side(root_pos.side_to_move());
         self.set_read_tt(true);
@@ -3413,6 +3456,7 @@ impl<N: NetworkParams> QSearch<N> {
                     root_pos,
                     pv_idx,
                     multi_pv,
+                    pv.as_deref_mut(),
                 );
 
                 // A later line may have out-scored an earlier one.
@@ -3427,12 +3471,12 @@ impl<N: NetworkParams> QSearch<N> {
                 // prints; a line printed here would name the partial
                 // iteration's move instead (as YaneuraOu does, only a search
                 // still running prints here).
-                if self.pv_sink.is_some()
+                if let Some(sink) = pv.as_deref_mut()
                     && !self.stopped
                     && (pv_idx + 1 == multi_pv || self.aggregate_nodes() > 10_000_000)
                     && self.pv_interval_elapsed()
                 {
-                    self.emit_pv(root_pos, root_moves, pv_idx, root_depth, multi_pv);
+                    self.emit_pv(sink, root_pos, root_moves, pv_idx, root_depth, multi_pv);
                     self.last_pv_info_time = Instant::now();
                     uci_pv_sent = pv_idx + 1 == multi_pv;
                 }
@@ -3749,7 +3793,7 @@ impl<N: NetworkParams> QSearch<N> {
     // compiles the `verbose2` reporting parameters, so this cannot be an
     // `expect`.
     #[allow(clippy::too_many_arguments)]
-    fn aspiration_search(
+    fn aspiration_search<#[cfg(feature = "verbose2")] S: PvSink>(
         &mut self,
         work: &mut Position,
         root_moves: &mut Vec<RootMove>,
@@ -3758,6 +3802,7 @@ impl<N: NetworkParams> QSearch<N> {
         #[cfg(feature = "verbose2")] root_pos: &Position,
         #[cfg(feature = "verbose2")] pv_idx: usize,
         #[cfg(feature = "verbose2")] multi_pv: usize,
+        #[cfg(feature = "verbose2")] mut pv: Option<&mut S>,
     ) -> Value {
         self.sel_depth = 0;
 
@@ -3872,8 +3917,16 @@ impl<N: NetworkParams> QSearch<N> {
             }
 
             #[cfg(feature = "verbose2")]
-            if self.should_output_fail_lh(multi_pv, best_value, alpha, beta, root_depth) {
-                self.emit_pv(root_pos, root_moves, pv_idx, root_depth, multi_pv);
+            if self.should_output_fail_lh(
+                pv.is_some(),
+                multi_pv,
+                best_value,
+                alpha,
+                beta,
+                root_depth,
+            ) && let Some(sink) = pv.as_deref_mut()
+            {
+                self.emit_pv(sink, root_pos, root_moves, pv_idx, root_depth, multi_pv);
                 self.last_pv_info_time = Instant::now();
             }
 
@@ -3943,11 +3996,12 @@ impl<N: NetworkParams> QSearch<N> {
     }
 
     /// The reference's fail-high/low PV-output gate, bound to this worker's
-    /// live state. Only the main worker owns a sink and PV config, so only it
-    /// can pass.
+    /// live state. Only the main worker is given a sink and PV config, so only
+    /// it can pass.
     #[cfg(feature = "verbose2")]
     fn should_output_fail_lh(
         &self,
+        has_sink: bool,
         multi_pv: usize,
         best_value: Value,
         alpha: Value,
@@ -3958,7 +4012,7 @@ impl<N: NetworkParams> QSearch<N> {
             return false;
         };
         fail_lh_pv_gate(
-            self.pv_sink.is_some(),
+            has_sink,
             multi_pv,
             best_value,
             alpha,
@@ -3971,25 +4025,21 @@ impl<N: NetworkParams> QSearch<N> {
     }
 
     /// Build and emit the per-line PV `info` output — the reference's
-    /// `main_manager()->pv()`. A no-op when no sink is installed.
+    /// `main_manager()->pv()`.
     #[cfg(feature = "verbose2")]
-    fn emit_pv(
+    fn emit_pv<S: PvSink>(
         &mut self,
+        sink: &mut S,
         root_pos: &Position,
         root_moves: &[RootMove],
         pv_idx: usize,
         depth: i32,
         multi_pv: usize,
     ) {
-        if self.pv_sink.is_none() {
-            return;
-        }
         let nodes = self.aggregate_nodes();
         let infos = self.build_pv_infos(root_pos, root_moves, pv_idx, depth, multi_pv, nodes);
-        if let Some(sink) = self.pv_sink.as_mut() {
-            for info in &infos {
-                sink.emit(info);
-            }
+        for info in &infos {
+            sink.emit(info);
         }
     }
 
@@ -7364,17 +7414,15 @@ mod tests {
                 ..SearchControl::default()
             });
             let lines = Arc::new(Mutex::new(Vec::new()));
-            q.set_pv_output(
-                PvOutputConfig {
-                    pv_interval: Duration::ZERO,
-                    consideration_mode: false,
-                    output_fail_lh_pv: true,
-                    start_time: Instant::now(),
-                },
-                Box::new(Recorder(Arc::clone(&lines))),
-            );
+            q.set_pv_output(PvOutputConfig {
+                pv_interval: Duration::ZERO,
+                consideration_mode: false,
+                output_fail_lh_pv: true,
+                start_time: Instant::now(),
+            });
             q.first_checkpoint = Some(checkpoint);
-            let out = q.run_worker(&p, generate_root_moves(&p), MAX_PLY);
+            let mut recorder = Recorder(Arc::clone(&lines));
+            let out = q.run_worker_with_pv(&p, generate_root_moves(&p), MAX_PLY, &mut recorder);
             if out.completed_depth == 0 {
                 continue;
             }
