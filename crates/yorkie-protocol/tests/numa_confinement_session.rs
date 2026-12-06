@@ -16,6 +16,9 @@
 //! The confinement is presented to the driver rather than imposed on the test
 //! process, which shares its CPUs with the rest of the suite.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use std::collections::BTreeSet;

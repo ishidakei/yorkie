@@ -22,6 +22,9 @@
 //! network and enters a fixture root. The working directory is process-global,
 //! so the two halves must not interleave under a threaded `cargo test`.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{drive, stage_configured_eval_dir};

@@ -46,7 +46,7 @@ use yorkie_search::{
     probe_book, select_best_worker,
 };
 // The PV-line surface: only a `verbose2` build renders one, so only it needs
-// the line's data type, the sink trait the search emits through and the output
+// the line's data type, the sink the search emits through and the output
 // config.
 #[cfg(feature = "verbose2")]
 use yorkie_search::{PvInfo, PvOutputConfig, PvSink};
@@ -824,11 +824,6 @@ fn write_cpu_list<'c>(cpus: impl IntoIterator<Item = &'c CpuIndex>, out: &mut Te
 /// with writes to the process's standard output and is zero-sized, so the clone
 /// is nothing at all.
 pub trait EngineSink: Clone + Send + 'static {
-    /// The per-iteration PV renderer this protocol layer installs on the main
-    /// worker — a concrete type, like the sink itself.
-    #[cfg(feature = "verbose2")]
-    type PvOutput: PvSink + 'static;
-
     /// One initialisation-phase notice — where the table and the network went,
     /// which CPUs the workers took, what the book load found. Present in every
     /// build: they are how a failed startup is diagnosed at all.
@@ -865,10 +860,17 @@ pub trait EngineSink: Clone + Send + 'static {
     #[cfg(feature = "verbose2")]
     fn pv_block(&self, infos: &[PvInfo]);
 
-    /// A renderer for the per-iteration PV lines, for the main worker to emit
-    /// through. Built once per `go`, and only in a build that prints them.
+    /// Where the main worker writes its per-iteration PV lines: the search's
+    /// one sink type, aimed at this protocol layer's output. Built once per
+    /// `go`, and only in a build that prints them.
     #[cfg(feature = "verbose2")]
-    fn pv_output(&self) -> Self::PvOutput;
+    fn pv_sink(&self) -> PvSink<'_>;
+
+    /// The main worker's search is over, and `sink` holds what it wrote. The
+    /// CSA client takes from it the line the comment on its move is composed
+    /// from; it is called before [`Self::pv_block`] and [`Self::reply`].
+    #[cfg(all(feature = "verbose2", feature = "csa"))]
+    fn searched(&self, sink: &PvSink<'_>);
 }
 
 /// The engine: the position, the pool, the search and everything they need,
@@ -2416,7 +2418,7 @@ impl<P: EngineSink> Engine<P> {
     /// `stop_first`, in a `dupstats` build, ends each search when the first of
     /// its workers finishes rather than when the main one does, and reports
     /// that worker's result.
-    #[cfg(feature = "verbose3")]
+    #[cfg(all(feature = "verbose3", not(feature = "csa")))]
     pub fn bench_run_one(
         &mut self,
         params: GoParams,
@@ -3100,7 +3102,7 @@ impl ThreadPool {
     /// this process's own affinity gives it — the pool unit tests use this, so
     /// they never pin a test thread to a CPU the test runner may not use. No job
     /// is dispatched to such a pool, so its helpers are handed no shared tables.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "csa")))]
     fn new(size: usize) -> Self {
         Self::with_binding(size, WorkerPlan::of_allowed_cpus(size), &[])
     }
@@ -3121,7 +3123,7 @@ impl ThreadPool {
 
     /// Resize to `size` slots over this process's own CPUs — used only by the
     /// pool unit tests.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "csa")))]
     fn set(&mut self, size: usize) {
         self.set_with_binding(size, WorkerPlan::of_allowed_cpus(size), &[]);
     }
@@ -3326,7 +3328,7 @@ impl WorkerPlan {
     /// A plan over the CPUs this process is actually allowed on, all of them on
     /// one node — what a unit test spawning a pool needs, so its helper threads
     /// pin themselves somewhere the test runner permits.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "csa")))]
     fn of_allowed_cpus(requested: usize) -> Self {
         static ALLOWED: std::sync::OnceLock<(Vec<usize>, Vec<NumaIndex>)> =
             std::sync::OnceLock::new();
@@ -3957,9 +3959,9 @@ struct CoordinatedOutcome {
     /// session that lent them.
     vote_buffers: VoteBuffers,
     /// `bench` is the only reader (the async `go` path takes its node total off
-    /// the wire), and `bench` is `verbose3`, so a build below it neither carries
-    /// nor sums the total.
-    #[cfg(feature = "verbose3")]
+    /// the wire), and `bench` is a `verbose3` command of the USI engine, so
+    /// neither a build below that feature nor the CSA client carries the total.
+    #[cfg(all(feature = "verbose3", not(feature = "csa")))]
     nodes: u64,
     time_state: Option<(Value, Value, Option<f64>)>,
     /// What the search past the reply left, if one ran.
@@ -4064,7 +4066,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         return CoordinatedOutcome {
             histories,
             vote_buffers,
-            #[cfg(feature = "verbose3")]
+            #[cfg(all(feature = "verbose3", not(feature = "csa")))]
             nodes: 0,
             time_state: skip_search_carry(-MATE_IN_ONE),
             ponder: None,
@@ -4096,7 +4098,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         return CoordinatedOutcome {
             histories,
             vote_buffers,
-            #[cfg(feature = "verbose3")]
+            #[cfg(all(feature = "verbose3", not(feature = "csa")))]
             nodes: 0,
             time_state: skip_search_carry(MATE_IN_ONE),
             ponder: None,
@@ -4172,7 +4174,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             return CoordinatedOutcome {
                 histories,
                 vote_buffers,
-                #[cfg(feature = "verbose3")]
+                #[cfg(all(feature = "verbose3", not(feature = "csa")))]
                 nodes: 0,
                 time_state: skip_search_carry(book_value(hit.value)),
                 ponder,
@@ -4256,7 +4258,13 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     #[cfg(not(feature = "verbose2"))]
     let depth = SEARCH_MAX_DEPTH;
     #[cfg(feature = "verbose2")]
-    let main_result = qs.run_worker_with_pv(&pos, root_moves, depth, &mut sink.pv_output());
+    let main_result = {
+        let mut pv_sink = sink.pv_sink();
+        let result = qs.run_worker_with_pv(&pos, root_moves, depth, &mut pv_sink);
+        #[cfg(feature = "csa")]
+        sink.searched(&pv_sink);
+        result
+    };
     #[cfg(not(feature = "verbose2"))]
     let main_result = qs.run_worker(&pos, root_moves, depth);
 
@@ -4291,7 +4299,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     crate::stats::add_search(&results);
     #[cfg(feature = "dupstats")]
     crate::stats::add_spread(&results);
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+    #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
     crate::stats::add_timelines(&results);
 
     // Aggregated node count for the `info` line and for `bench` — every worker's
@@ -4404,7 +4412,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     CoordinatedOutcome {
         histories,
         vote_buffers: VoteBuffers { results, votes },
-        #[cfg(feature = "verbose3")]
+        #[cfg(all(feature = "verbose3", not(feature = "csa")))]
         nodes: total_nodes,
         time_state: Some((
             out_best_previous_score,
@@ -4417,7 +4425,9 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     }
 }
 
-#[cfg(test)]
+// The engine's own tests drive it through the USI sink, which a `csa` build
+// does not compile; the build without `csa` runs them.
+#[cfg(all(test, not(feature = "csa")))]
 mod tests {
     use super::*;
 

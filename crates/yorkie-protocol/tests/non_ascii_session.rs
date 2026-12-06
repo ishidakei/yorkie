@@ -8,6 +8,9 @@
 //! keyword and parse as no number, so the command they belong to takes the path
 //! a malformed ASCII token takes, and the session goes on.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{bestmove_lines, drive, drive_bytes, stage_configured_eval_dir};

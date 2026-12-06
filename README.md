@@ -117,7 +117,7 @@ cargo build --release -F verbose3   # 解析・計測用ビルド
 | --- | --- |
 | `tt-entry16` | 置換表のエントリを 10 バイトから 16 バイトに広げ、増えた分をすべてキーに充てる（下位 16 ビットではなく 64 ビットのハッシュ全体を保持するので、局面の同一性判定が厳密になる）。クラスタは 32 バイトのままなので 1 クラスタあたりのエントリ数は 3 から 2 に減る |
 | `random` | 評価値に局面ごとのノイズを載せる。既定ビルドは同じ局面をいつでも同じ値で評価するため毎回同じ将棋を指すが、この feature を付けたビルドは対局ごとに指し手が変わる。1 局のあいだは同じ局面が必ず同じ評価値になり、`usinewgame` のたびに変わる |
-| `csa` | USI エンジンの `yorkie` に加えて、CSA サーバープロトコルのクライアント `yorkie-csa` をビルドする（[CSA サーバーとの対局](#csa-サーバーとの対局)を参照） |
+| `csa` | バイナリ `yorkie` を USI エンジンではなく CSA サーバープロトコルのクライアントとしてビルドする。USI エンジンの部分は含まれない（[CSA サーバーとの対局](#csa-サーバーとの対局)を参照） |
 
 ```bash
 cargo build --release -F verbose3,tt-entry16
@@ -181,8 +181,17 @@ YORKIE_CONFIG=configs/test.toml cargo build --release  # こちらを読む
   （理由は各キーのコメントにあります）。テストはこの config を指定して走らせます。
 
   ```bash
-  YORKIE_CONFIG=configs/test.toml cargo nextest run --all-features
+  YORKIE_CONFIG=configs/test.toml cargo nextest run \
+    -F capture,dupstats,lazy-smp-defer,lazy-smp-spread,low-priority-worker,param-probes,random,repetition-index,source-network,tt-entry16,verbose1,verbose2,verbose3
+  YORKIE_CONFIG=configs/test.toml cargo nextest run \
+    -p yorkie -p yorkie-protocol -p yorkie-search --all-features
   ```
+
+  1 つのビルドに入るプロトコルは 1 つだけです。`csa` を含む `--all-features` は
+  CSA クライアントのビルドになり、USI エンジンの部分はコンパイルされません。そこで
+  1 行目では `csa` 以外の feature をすべて並べて、USI エンジンのテストを走らせます。
+  2 行目は CSA クライアントのテストで、`csa` で中身が変わる 3 つのクレートだけを
+  選んでいます。
 
 - [`configs/test-limits.toml`](configs/test-limits.toml) は 2 つめのテスト用 config です。
   一部の設定を `configs/test.toml` と別の値にしてあります。設定は 1 ビルドに 1 つの値
@@ -190,8 +199,12 @@ YORKIE_CONFIG=configs/test.toml cargo build --release  # こちらを読む
   を検証するテストはこちらでビルドして走らせます。
 
   ```bash
-  YORKIE_CONFIG=configs/test-limits.toml cargo nextest run -p yorkie-protocol --all-features
+  YORKIE_CONFIG=configs/test-limits.toml cargo nextest run -p yorkie-protocol \
+    -F dupstats,lazy-smp-defer,lazy-smp-spread,low-priority-worker,random,tt-entry16,verbose3
   ```
+
+  こちらのテストは USI のセッションを動かすので、`csa` を除くすべての feature を
+  指定します。
 
 探索の枝刈り・延長・手の並べ替えの係数や、時間配分の係数の値は、config とは別の
 **SPSA 設定値ファイル**に書かれ、こちらもビルド時に定数として埋め込まれます。
@@ -627,19 +640,21 @@ info string stats nodes=4183920 tt_update=2791044 eval_dup=10233 evals=2397140 e
 
 ## CSA サーバーとの対局
 
-Cargo feature `csa` を付けてビルドすると、USI エンジンの `yorkie` に加えて、
-CSA サーバープロトコル（バージョン 1.2.1）のクライアント `yorkie-csa` が
-できます。`yorkie-csa` は対局サーバーに TCP で接続してログインし、サーバーが
-提示した対局を指し、終わると次の対局を待ちます。USI のコマンドは読みません。feature なしの
-ビルドにはこのクライアントが含まれず、`yorkie` はどのビルドでも USI エンジンの
-ままです。
+Cargo feature `csa` を付けてビルドすると、バイナリ `yorkie` は USI エンジンでは
+なく、CSA サーバープロトコル（バージョン 1.2.1）のクライアントになります。
+クライアントは対局サーバーに TCP で接続してログインし、サーバーが提示した
+対局を指し、終わると次の対局を待ちます。1 つのビルドに入るプロトコルは 1 つだけなので、
+このビルドには USI のコマンドを読む部分が含まれません。反対に、feature なしの
+ビルドにはクライアントが含まれません。
 
 ```bash
-cargo build --release -p yorkie -F csa --bin yorkie-csa
-# target/release/yorkie-csa ができる
+cargo build --release -p yorkie -F csa
+# target/release/yorkie が CSA クライアントになる
 ```
 
-`--bin yorkie-csa` を付けないと、USI エンジンの `yorkie` もいっしょにビルドされます。
+クライアントは USI エンジンと同じ `target/release/yorkie` に書き出されるので、
+あとからビルドしたほうがもう一方を置き換えます。両方を手元に置くときは、どちらかを
+`--target-dir` で別のディレクトリにビルドしてください。
 
 ### 接続先の設定
 
@@ -688,7 +703,7 @@ cargo build --release -p yorkie -F csa --bin yorkie-csa
   認められなければ `#ILLEGAL_MOVE` と `#LOSE` が届き、どちらの場合もその結果を
   ログに書きます。ビルドのルールとサーバーのルールが違うと、エンジンが宣言
   できると判断した局面でサーバーが宣言を認めず、その対局は負けになります。
-- verbosity feature の `verbose2` 以上でビルドした `yorkie-csa` は、探索で選んだ
+- verbosity feature の `verbose2` 以上でビルドしたクライアントは、探索で選んだ
   指し手の行に、探索の評価値と読み筋をコメントとして付けて送ります。形式は
   floodgate で使われている拡張のもので、`+7776FU,'* 30 -3334FU +2726FU` のように、
   指し手のあとにカンマと `'* ` を置き、先手から見た評価値（センチポーン）と、
@@ -769,7 +784,7 @@ cargo build --release -p yorkie -F csa --bin yorkie-csa
 - `SIGTERM` を受け取ったとき、対局していなければ `LOGOUT` を送って終了します。
   対局中（`AGREE` を返して開始を待っているあいだと、接続が切れて中断した対局が
   再開を待っているあいだを含む）は、その対局を最後まで指してからログアウトします。
-- ログには、受信した行（`<`）、送信した行（`>`）、クライアント自身の記録（`#`）を
+- ログには受信した行（`<`）、送信した行（`>`）、クライアント自身の記録（`#`）を
   1 行ずつ、UTC でミリ秒までの時刻を付けて書きます。開始時と各手のあとには
   `clock +<先手の残り> -<後手の残り>` を（サーバーの時間単位で）書くので、対局を
   あとから再現できます。エンジンの `info string` もここに書き、どこまで書くかは

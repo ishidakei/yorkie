@@ -13,6 +13,8 @@
 //! asserted unconditionally; the argument-rejection lines are diagnostics and
 //! are asserted only under `verbose1`.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose3")]
 
 mod common;

@@ -25,6 +25,9 @@
 //!
 //! Gated on `verbose1` for the two markers a search after a reply prints when
 //! it starts and stops.
+
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose1")]
 
 mod common;

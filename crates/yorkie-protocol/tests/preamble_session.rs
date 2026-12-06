@@ -14,6 +14,9 @@
 //! the probe the engine runs for a `go` is driven directly, with its settings
 //! spelled out.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{

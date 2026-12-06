@@ -19,9 +19,9 @@ use std::time::Instant;
 
 use yorkie_search::BookHit;
 // The PV-line surface: only a `verbose2` build renders one, so only it needs
-// the line's data type, its bound marker and the sink trait.
+// the line's data type, the search's sink and the line's rendering.
 #[cfg(feature = "verbose2")]
-use yorkie_search::{PvBound, PvInfo, PvSink, VALUE_MATE_FLAT};
+use yorkie_search::{INFO_BYTES, PvInfo, PvOut, PvSink, write_pv_info, write_score};
 use yorkie_state::TextWriter;
 // A move's text inside a longer line: what is left of it are the optional
 // surfaces that interpolate a move into one. A `bestmove` reply, which every
@@ -38,31 +38,29 @@ use yorkie_state::{SfenBuf, parse_sfen};
 #[cfg(feature = "verbose2")]
 use yorkie_storage::Value;
 // The per-reply allocation tally: raised by the counting global allocator this
-// feature installs, and read by the statistics line that reports it.
+// feature installs, and started afresh by a new game.
 #[cfg(feature = "verbose1")]
-use yorkie_storage::{clear_alloc_count, take_alloc_count};
+use yorkie_storage::clear_alloc_count;
 
+pub use crate::ENGINE_NAME;
 #[cfg(feature = "verbose3")]
 use crate::bench;
 use crate::bestmove::BestmoveBuf;
 #[cfg(feature = "verbose1")]
 use crate::engine::MAX_POSITION_MOVES;
-#[cfg(feature = "verbose2")]
-use crate::engine::PAWN_VALUE;
 use crate::engine::{
     Engine, EngineSink, GoOutcome, GoParams, NOTICE_BYTES, PositionRefusal, PositionSfen,
     ReadyOutcome, Reply,
 };
 use crate::formatter::Formatter;
 use crate::parser::{Command, MAX_LINE_BYTES, parse_line};
+#[cfg(feature = "verbose3")]
+use crate::stats::StatsBuf;
 #[cfg(feature = "verbose1")]
-use crate::stats::{StatsBuf, clear_search_counts, take_search_counts};
+use crate::stats::{clear_search_counts, emit_stats};
 
-/// The public values used in the `id name` / `id author` lines.
-///
-/// The version part is this project's own generation number (see
-/// `CHANGELOG.md`), not an upstream-tracking number.
-pub const ENGINE_NAME: &[u8] = b"Yorkie 3.3.0";
+/// The public value used in the `id author` line; [`ENGINE_NAME`] is the
+/// `id name` one.
 pub const ENGINE_AUTHOR: &[u8] = b"Kei Ishida <ishida.kei@gmail.com>";
 
 /// Room a diagnostic `info string` body is composed in.
@@ -77,10 +75,6 @@ pub const ENGINE_AUTHOR: &[u8] = b"Kei Ishida <ishida.kei@gmail.com>";
 #[cfg(feature = "verbose1")]
 const DIAG_BYTES: usize = 1024;
 
-/// Room the `verbose2` PV / book `info` body is composed in: the fixed fields,
-/// then a principal variation as deep as the search can return.
-#[cfg(feature = "verbose2")]
-pub(crate) const INFO_BYTES: usize = 128 + (yorkie_state::MAX_USI_MOVE_LEN + 1) * 256;
 // --- isready keep-alive (reference `Engine::run_heavy_job`).
 /// How often the keep-alive helper thread polls the stop flag while the heavy
 /// `isready` initialisation runs (reference: `sleep_for(100ms)`).
@@ -92,52 +86,6 @@ const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// network's — a copy of a few hundred mebibytes per node, where the machine
 /// calls for copies — run between `isready` and `readyok`.
 const KEEP_ALIVE_TICKS_PER_NEWLINE: u32 = 50;
-// Reference USI score conversion.
-//
-// The mate scale is only needed to *render* a score, and both surfaces that
-// render one are optional, so the default build compiles neither the two
-// constants nor `write_score`. `PAWN_VALUE` is unconditional: `to_cp` and the
-// draw-contempt scaling read it in every build.
-/// `VALUE_MATE`.
-#[cfg(feature = "verbose2")]
-const VALUE_MATE: Value = 32000;
-/// `VALUE_TB_WIN_IN_MAX_PLY`: the `is_decisive` threshold.
-#[cfg(feature = "verbose2")]
-pub(crate) const VALUE_TB_WIN_IN_MAX_PLY: Value = VALUE_MATE - 246;
-/// Append a search value to `out` the way the reference USI layer formats it: a
-/// mate distance for decisive scores, else centipawns.
-#[cfg(feature = "verbose2")]
-fn write_score(out: &mut TextWriter<'_>, v: Value) {
-    if v.abs() >= VALUE_TB_WIN_IN_MAX_PLY {
-        let distance = VALUE_MATE - v.abs();
-        let mate = if v > 0 { distance } else { -distance };
-        out.bytes(b"mate ").i64(i64::from(mate));
-    } else {
-        out.bytes(b"cp ").i64(i64::from(100 * v / PAWN_VALUE));
-    }
-}
-
-/// Append the score of one PV line: [`write_score`], except for a mate the
-/// engine delivers under `flatten_winning_mate`, whose value carries no
-/// distance. Its distance is read off the PV instead, as the first ply at or
-/// past the PV's end on which the mate can fall — odd when the side to move at
-/// the root delivers it, even when that side suffers it. The PV can stop one
-/// ply short of the mate, where a shortcut proved the last move without
-/// playing it.
-#[cfg(feature = "verbose2")]
-fn write_pv_score(out: &mut TextWriter<'_>, v: Value, pv_len: usize) {
-    if crate::config::FLATTEN_WINNING_MATE && v.abs() == VALUE_MATE_FLAT {
-        let plies = pv_len as i64;
-        let mate = if v > 0 {
-            plies | 1
-        } else {
-            -((plies + 1) & !1).max(2)
-        };
-        out.bytes(b"mate ").i64(mate);
-    } else {
-        write_score(out, v);
-    }
-}
 
 /// Where a session's lines are written: one output the main thread and the
 /// search threads share, each line written whole while the guard [`Self::lock`]
@@ -154,6 +102,11 @@ pub trait UsiOutput: Clone + Send + 'static {
 
     /// Take exclusive use of the output.
     fn lock(&self) -> Self::Guard<'_>;
+
+    /// The same output, as the search's PV sink names it: the main worker
+    /// writes its lines there while it searches.
+    #[cfg(feature = "verbose2")]
+    fn pv_out(&self) -> PvOut;
 }
 
 /// The process's standard output, which is what a session played over USI
@@ -189,6 +142,11 @@ impl UsiOutput for Stdout {
 
     fn lock(&self) -> StdoutGuard {
         StdoutGuard(io::stdout().lock())
+    }
+
+    #[cfg(feature = "verbose2")]
+    fn pv_out(&self) -> PvOut {
+        PvOut::Stdout
     }
 }
 
@@ -310,11 +268,6 @@ fn render_reply(payload: &mut BestmoveBuf, reply: Reply) -> &[u8] {
 }
 
 impl<O: UsiOutput> EngineSink for UsiSink<O> {
-    // A clone of this sink is what renders the PV lines, so the renderer is this
-    // very type.
-    #[cfg(feature = "verbose2")]
-    type PvOutput = Self;
-
     fn notice(&self, msg: &[u8]) -> io::Result<()> {
         self.info_string(msg)
     }
@@ -406,23 +359,11 @@ impl<O: UsiOutput> EngineSink for UsiSink<O> {
         }
     }
 
+    /// The main worker's per-iteration / fail-high-low PV lines go straight to
+    /// the shared USI output. Helpers are given no sink and emit nothing.
     #[cfg(feature = "verbose2")]
-    fn pv_output(&self) -> Self {
-        self.clone()
-    }
-}
-
-/// The main worker's per-iteration / fail-high-low PV lines go straight to the
-/// shared USI output. Helpers are given no sink and emit nothing.
-///
-/// `verbose2` only. Without that feature the search has no sink parameter and no
-/// emission site, which is what keeps the tournament build's search free of PV
-/// work.
-#[cfg(feature = "verbose2")]
-impl<O: UsiOutput> PvSink for UsiSink<O> {
-    fn emit(&mut self, info: &PvInfo) {
-        let mut guard = self.lock();
-        let _ = write_pv_info(&mut *guard, info);
+    fn pv_sink(&self) -> PvSink<'_> {
+        PvSink::new(self.out.pv_out())
     }
 }
 
@@ -1010,69 +951,6 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
     }
 }
 
-/// Write one PV `info` line from a [`PvInfo`] — the reference's
-/// `on_update_full` as this port surfaces it, carrying every field the
-/// reference prints and in its order: `nodes nps hashfull time pv`. `seldepth`
-/// is emitted only when it is non-zero, as the reference does — a line with no
-/// search behind it (a book hit, a root with no legal move) reads badly with a
-/// ` seldepth 0` on it.
-///
-/// `verbose2` only: the default build renders no PV line.
-#[cfg(feature = "verbose2")]
-pub(crate) fn write_pv_info<W: Write + ?Sized>(w: &mut W, info: &PvInfo) -> io::Result<()> {
-    let mut bytes = [0u8; INFO_BYTES];
-    let mut body = TextWriter::new(&mut bytes);
-    body.bytes(b"depth ").i64(i64::from(info.depth));
-    if info.sel_depth != 0 {
-        body.bytes(b" seldepth ").i64(i64::from(info.sel_depth));
-    }
-    body.bytes(b" multipv ").u64(info.multipv as u64);
-    body.bytes(b" score ");
-    write_pv_score(&mut body, info.score, info.pv.len());
-    match info.bound {
-        PvBound::Lower => {
-            body.bytes(b" lowerbound");
-        }
-        PvBound::Upper => {
-            body.bytes(b" upperbound");
-        }
-        PvBound::Exact => {}
-    }
-    body.bytes(b" nodes ")
-        .u64(info.nodes)
-        .bytes(b" nps ")
-        .u64(info.nps)
-        .bytes(b" hashfull ")
-        .u64(u64::from(info.hashfull))
-        .bytes(b" time ")
-        .u64(info.time_ms);
-    if !info.pv.is_empty() {
-        body.bytes(b" pv");
-        for m in &info.pv {
-            body.byte(b' ');
-            write_usi_move(*m, &mut body);
-        }
-    }
-    Formatter::new(w).info(body.as_bytes())
-}
-
-#[cfg(feature = "verbose1")]
-pub(crate) fn emit_stats<W: Write + ?Sized>(
-    w: &mut W,
-    #[cfg(feature = "verbose3")] marks: ReplyMarks,
-) {
-    let mut buf = StatsBuf::new();
-    if let Some(line) = crate::stats::render(
-        &mut buf,
-        take_alloc_count(),
-        take_search_counts(),
-        #[cfg(feature = "verbose3")]
-        marks,
-    ) {
-        let _ = Formatter::new(w).composed_line(line);
-    }
-}
-
 /// What one read of the input produced.
 enum LineRead {
     /// A line, filling that many bytes of the buffer.
@@ -1219,9 +1097,6 @@ mod tests {
 
     use std::time::Instant;
 
-    #[cfg(feature = "verbose2")]
-    use yorkie_state::{Position, parse_usi_move};
-
     use crate::engine::MAX_POSITION_MOVES;
     use crate::{Buffer, king_shuffle, serial_session};
 
@@ -1252,126 +1127,6 @@ mod tests {
         } else {
             String::new()
         }
-    }
-
-    /// Render one PV line exactly as [`write_pv_info`] would put it on the wire.
-    #[cfg(feature = "verbose2")]
-    fn pv_line(info: &PvInfo) -> String {
-        let mut buf = Vec::<u8>::new();
-        write_pv_info(&mut buf, info).expect("write to Vec cannot fail");
-        String::from_utf8(buf).expect("utf-8")
-    }
-
-    #[cfg(feature = "verbose2")]
-    fn pv_info_fixture(score: Value, bound: PvBound, pv: &[&str]) -> PvInfo {
-        let pos = Position::startpos();
-        PvInfo {
-            depth: 12,
-            sel_depth: 19,
-            multipv: 2,
-            score,
-            bound,
-            nodes: 1_234_567_890,
-            nps: 2_469_135_780,
-            hashfull: 314,
-            time_ms: 500,
-            pv: pv
-                .iter()
-                .map(|s| parse_usi_move(s.as_bytes(), &pos).expect("fixture move parses"))
-                .collect(),
-        }
-    }
-
-    /// The `info` PV line is byte-exact. `write_pv_info` assembles it from
-    /// `NumBuffer`-backed digits rather than `format!` temporaries, so pin the
-    /// full wire bytes for every branch of the line (cp / mate, both signs, the
-    /// three bounds, and an empty PV) rather than just the fields' presence.
-    #[cfg(feature = "verbose2")]
-    #[test]
-    fn pv_info_line_is_byte_exact() {
-        assert_eq!(
-            pv_line(&pv_info_fixture(90, PvBound::Exact, &["7g7f", "3c3d"])),
-            "info depth 12 seldepth 19 multipv 2 score cp 100 nodes 1234567890 nps 2469135780 hashfull 314 time 500 pv 7g7f 3c3d\n"
-        );
-        // Truncating division toward zero, negative side.
-        assert_eq!(
-            pv_line(&pv_info_fixture(-95, PvBound::Lower, &["7g7f"])),
-            "info depth 12 seldepth 19 multipv 2 score cp -105 lowerbound nodes 1234567890 nps 2469135780 hashfull 314 time 500 pv 7g7f\n"
-        );
-        assert_eq!(
-            pv_line(&pv_info_fixture(0, PvBound::Upper, &[])),
-            "info depth 12 seldepth 19 multipv 2 score cp 0 upperbound nodes 1234567890 nps 2469135780 hashfull 314 time 500\n"
-        );
-        // Decisive scores switch to `mate <distance>`, signed by the side.
-        assert_eq!(
-            pv_line(&pv_info_fixture(VALUE_MATE - 5, PvBound::Exact, &["7g7f"])),
-            "info depth 12 seldepth 19 multipv 2 score mate 5 nodes 1234567890 nps 2469135780 hashfull 314 time 500 pv 7g7f\n"
-        );
-        assert_eq!(
-            pv_line(&pv_info_fixture(
-                -(VALUE_MATE - 5),
-                PvBound::Exact,
-                &["7g7f"]
-            )),
-            "info depth 12 seldepth 19 multipv 2 score mate -5 nodes 1234567890 nps 2469135780 hashfull 314 time 500 pv 7g7f\n"
-        );
-    }
-
-    /// Under `flatten_winning_mate` the flat mate's distance is the PV's: the
-    /// first ply of the right parity at or past its end, so a PV stopped one
-    /// ply short of the mating move still reports the mate it proves. A
-    /// gradient build never produces the flat value, and renders its
-    /// neighbours by distance as before.
-    #[cfg(feature = "verbose2")]
-    #[test]
-    fn a_flat_mate_reports_the_distance_its_pv_shows() {
-        let score = |v: Value, pv: &[&str]| {
-            let mut bytes = [0u8; 64];
-            let mut out = TextWriter::new(&mut bytes);
-            write_pv_score(&mut out, v, pv.len());
-            String::from_utf8(out.as_bytes().to_vec()).expect("ASCII")
-        };
-        let three = ["7g7f", "3c3d", "2g2f"];
-        if crate::config::FLATTEN_WINNING_MATE {
-            assert_eq!(score(VALUE_MATE_FLAT, &three), "mate 3");
-            assert_eq!(score(VALUE_MATE_FLAT, &three[..2]), "mate 3");
-            assert_eq!(score(VALUE_MATE_FLAT, &three[..1]), "mate 1");
-            assert_eq!(score(-VALUE_MATE_FLAT, &three[..2]), "mate -2");
-            assert_eq!(score(-VALUE_MATE_FLAT, &three), "mate -4");
-            assert_eq!(score(-VALUE_MATE_FLAT, &three[..1]), "mate -2");
-        }
-        assert_eq!(score(VALUE_MATE - 5, &three), "mate 5");
-        assert_eq!(score(-(VALUE_MATE - 4), &three), "mate -4");
-        assert_eq!(score(100, &three), "cp 111");
-    }
-
-    /// A drop move, the `depth 0` / `nodes 0` / `nps 0` extremes, the floored
-    /// `time 1`, and both ends of the `hashfull` permille range still round-trip
-    /// byte-for-byte (the digit paths that `NumBuffer` owns). A zero
-    /// `sel_depth` drops the field entirely, which is what the reference prints.
-    #[cfg(feature = "verbose2")]
-    #[test]
-    fn pv_info_line_covers_zero_and_drop_extremes() {
-        let mut info = pv_info_fixture(0, PvBound::Exact, &[]);
-        info.depth = 0;
-        info.sel_depth = 0;
-        info.multipv = 1;
-        info.nodes = 0;
-        info.nps = 0;
-        info.hashfull = 0;
-        info.time_ms = 1;
-        assert_eq!(
-            pv_line(&info),
-            "info depth 0 multipv 1 score cp 0 nodes 0 nps 0 hashfull 0 time 1\n"
-        );
-
-        let pos = yorkie_state::parse_sfen(b"4k4/9/9/9/9/9/9/9/4K4 b P 1").expect("sfen parses");
-        info.pv = vec![parse_usi_move(b"P*5e", &pos).expect("drop parses")];
-        info.hashfull = 1000;
-        assert_eq!(
-            pv_line(&info),
-            "info depth 0 multipv 1 score cp 0 nodes 0 nps 0 hashfull 1000 time 1 pv P*5e\n"
-        );
     }
 
     #[cfg_attr(miri, ignore)]

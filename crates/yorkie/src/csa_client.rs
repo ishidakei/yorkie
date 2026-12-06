@@ -12,16 +12,18 @@ use yorkie_state::TextWriter;
 
 const USAGE: &[u8] = b"\
 usage:
-  yorkie-csa        # connect to the CSA server and play
+  yorkie            # connect to the CSA server and play
 environment:
   YORKIE_CSA_HOST      the server's host name or address
   YORKIE_CSA_PORT      its port
   YORKIE_CSA_ID        the login name
   YORKIE_CSA_PASSWORD  the password
   YORKIE_CSA_LOG       optional: the file the session log is appended to
+This binary was built with the `csa` feature, which makes it the CSA client;
+build it without that feature for the USI engine.
 ";
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     let mut bytes = [0u8; 1024];
     let mut message = TextWriter::new(&mut bytes);
     let code = run(&mut message);
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
 fn run(message: &mut TextWriter<'_>) -> ExitCode {
     if std::env::args_os().len() > 1 {
         message
-            .bytes(b"yorkie-csa takes no arguments\n")
+            .bytes(b"the CSA client takes no arguments\n")
             .bytes(USAGE);
         return ExitCode::from(2);
     }

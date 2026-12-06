@@ -22,6 +22,10 @@ pub mod causes;
 #[cfg(feature = "dupstats")]
 pub mod channels;
 mod config;
+// The CSA client's log, which the main worker's PV lines are written to in a
+// `csa` build: only that build.
+#[cfg(feature = "csa")]
+pub mod csa_log;
 // Parallel workers putting off a move another worker is searching: only a
 // build that asks for it, through the config or the feature.
 #[cfg(lazy_smp_defer)]
@@ -37,6 +41,10 @@ pub mod params;
 #[cfg(feature = "param-probes")]
 #[doc(hidden)]
 pub mod probes;
+// Where the main worker's PV lines go, and how one is rendered: only a build
+// that prints them.
+#[cfg(feature = "verbose2")]
+pub mod pv_sink;
 pub mod qsearch;
 pub mod root;
 // Parallel workers shifting their move order apart: only a build that asks for
@@ -81,8 +89,12 @@ pub use qsearch::{
 #[cfg(feature = "random")]
 pub use qsearch::{new_game_seed, noise};
 // The PV-output surface: only a build that prints a search `info` line has it.
+#[cfg(all(feature = "verbose2", not(feature = "csa")))]
+pub use pv_sink::PvOut;
 #[cfg(feature = "verbose2")]
-pub use qsearch::{PvBound, PvInfo, PvOutputConfig, PvSink, fail_lh_pv_gate};
+pub use pv_sink::{INFO_BYTES, PvSink, VALUE_DECISIVE, write_pv_info, write_score};
+#[cfg(feature = "verbose2")]
+pub use qsearch::{PvBound, PvInfo, PvOutputConfig, fail_lh_pv_gate};
 pub use root::{
     EnteringKingConfig, EnteringKingRule, RootKind, RootMove, RootOutcome, WorkerVote,
     declaration_win, generate_root_moves, select_best_worker,

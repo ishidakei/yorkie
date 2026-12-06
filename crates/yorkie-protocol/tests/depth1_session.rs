@@ -17,6 +17,8 @@
 //! a build without that feature refuses rather than reinterprets, and the
 //! assertions read a search `info` line.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;

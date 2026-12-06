@@ -1,7 +1,7 @@
 # The config the test suite runs against. Select it with the `YORKIE_CONFIG`
 # environment variable:
 #
-#     YORKIE_CONFIG=configs/test.toml cargo nextest run --all-features
+#     YORKIE_CONFIG=configs/test.toml cargo nextest run
 #
 # No build has a runtime option surface, so a test cannot dial a setting in with
 # `setoption`: the values below are the values every session test sees. Three are

@@ -28,9 +28,10 @@
 //! longest line it can produce and handed to the writer as those bytes, so
 //! nothing on this path reaches the heap.
 
+use std::io::Write;
 #[cfg(feature = "dupstats")]
 use std::sync::Mutex;
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,15 +44,16 @@ use yorkie_search::defer::DeferCounts;
 use yorkie_search::dupstats::{
     DupCounts, EVENT_KEYS, Event, PRESENCE_KEYS, PresenceKind, STORE_KEYS, StoreKind,
 };
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 use yorkie_search::dupstats::{NODE_TYPE_NAMES, NodeHist};
 #[cfg(lazy_smp_spread)]
 use yorkie_search::spread::SpreadCounts;
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 use yorkie_search::timeline::{Iteration, Timeline};
 use yorkie_state::TextWriter;
 #[cfg(all(test, feature = "verbose3"))]
 use yorkie_storage::ValueMarks;
+use yorkie_storage::take_alloc_count;
 
 /// What every line starts with.
 const PREFIX: &[u8] = b"info string stats";
@@ -452,21 +454,21 @@ static INTERVAL: Tally = Tally::new();
 
 /// The tally of the `bench` run in progress. Every reply takes the interval's
 /// tally, and a run answers once per position, so the run's sum is kept apart.
-#[cfg(feature = "verbose3")]
+#[cfg(all(feature = "verbose3", not(feature = "csa")))]
 static BENCH_RUN: Tally = Tally::new();
 
 /// The tally of the position a `bench` run is searching: the run's tally, taken
 /// after each position.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 static BENCH_POSITION: Tally = Tally::new();
 
 /// Add the counts of finished workers to the interval's tally.
 pub(crate) fn add_search<'a>(results: impl IntoIterator<Item = &'a WorkerResult>) {
     for r in results {
         INTERVAL.add(r);
-        #[cfg(feature = "verbose3")]
+        #[cfg(all(feature = "verbose3", not(feature = "csa")))]
         BENCH_RUN.add(r);
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+        #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
         BENCH_POSITION.add(r);
     }
 }
@@ -477,15 +479,15 @@ pub(crate) fn add_search<'a>(results: impl IntoIterator<Item = &'a WorkerResult>
 pub(crate) fn add_spread(results: &[WorkerResult]) {
     let spread = Spread::of(results);
     INTERVAL.add_spread(&spread);
-    #[cfg(feature = "verbose3")]
+    #[cfg(all(feature = "verbose3", not(feature = "csa")))]
     BENCH_RUN.add_spread(&spread);
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+    #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
     BENCH_POSITION.add_spread(&spread);
 }
 
 /// What a `bench` run keeps of one worker of one search: when it finished each
 /// iteration, and where its nodes were.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) struct BenchWorker {
     pub(crate) timeline: Box<Timeline>,
     pub(crate) node_hist: Box<NodeHist>,
@@ -494,13 +496,13 @@ pub(crate) struct BenchWorker {
 /// The timelines and node histograms of every worker of every search of the
 /// `bench` run in progress, in the order the searches ended; `None` while no
 /// run is.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 static BENCH_TIMELINES: Mutex<Option<Vec<BenchWorker>>> = Mutex::new(None);
 
 /// Keep the timelines and node histograms of the workers of one finished
 /// search, `results` holding every one of them, when a `bench` run is in
 /// progress.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn add_timelines(results: &[WorkerResult]) {
     let mut held = BENCH_TIMELINES
         .lock()
@@ -514,7 +516,7 @@ pub(crate) fn add_timelines(results: &[WorkerResult]) {
 }
 
 /// Start keeping the timelines of a `bench` run's searches.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn start_bench_timelines() {
     *BENCH_TIMELINES
         .lock()
@@ -522,7 +524,7 @@ pub(crate) fn start_bench_timelines() {
 }
 
 /// The workers kept since the run started or since the last take.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn take_bench_timelines() -> Vec<BenchWorker> {
     BENCH_TIMELINES
         .lock()
@@ -533,7 +535,7 @@ pub(crate) fn take_bench_timelines() -> Vec<BenchWorker> {
 }
 
 /// Stop keeping timelines: the `bench` run is over.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn stop_bench_timelines() {
     *BENCH_TIMELINES
         .lock()
@@ -543,7 +545,7 @@ pub(crate) fn stop_bench_timelines() {
 /// The widest `iter` line body: the lead, every key and a 20-digit value for
 /// each, a move and a root-entry word, and the root-move split's moves and
 /// values.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 const ITER_LINE: usize = 1024;
 
 /// Hand `emit` the body of the `iter` line of iteration `it` of worker `worker`
@@ -558,7 +560,7 @@ const ITER_LINE: usize = 1024;
 /// the first root moves it searched with the nodes under it, in the order it
 /// first searched them (`none` when it searched none), and `other` the nodes
 /// under every root move past those.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn iteration_line<E>(
     position: u64,
     worker: u8,
@@ -631,13 +633,13 @@ pub(crate) fn clear_search_counts() {
 
 /// Read the `bench` run's tally — every search since the previous
 /// [`clear_bench_counts`] — and reset it to zero.
-#[cfg(feature = "verbose3")]
+#[cfg(all(feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn take_bench_counts() -> SearchCounts {
     BENCH_RUN.take()
 }
 
 /// Start a `bench` run's tally from zero.
-#[cfg(feature = "verbose3")]
+#[cfg(all(feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn clear_bench_counts() {
     BENCH_RUN.clear();
     #[cfg(feature = "dupstats")]
@@ -646,21 +648,21 @@ pub(crate) fn clear_bench_counts() {
 
 /// Read the tally of the `bench` run's searches since the previous take — one
 /// position's, when taken after each — and reset it to zero.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn take_position_counts() -> SearchCounts {
     BENCH_POSITION.take()
 }
 
 /// The items of a line [`render`] composed: what follows its prefix, starting
 /// with the space before the first item.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn line_items(line: &[u8]) -> &[u8] {
     line.strip_prefix(PREFIX).unwrap_or(line)
 }
 
 /// The widest `nodehist` line body: the lead, three keys and their 20-digit
 /// values, then every bucket of the three rows as a 20-digit value and a comma.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 const NODE_HIST_LINE: usize = 64
     + 4 * U64_DIGITS
     + (yorkie_search::dupstats::NODE_PLY_BUCKETS
@@ -677,7 +679,7 @@ const NODE_HIST_LINE: usize = 64
 /// `ply` has one value per ply from 0, `depth` one per remaining depth from 0
 /// (0 is the quiescence search); each list stops at its last non-zero bucket,
 /// and the last bucket of [`NodeHist`] holds every deeper one.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn node_hist_line<E>(
     position: u64,
     worker: u8,
@@ -740,6 +742,28 @@ impl StatsBuf {
 /// judgements matched, when there are any, and `pathdep_open=1` when there may
 /// be others the list does not name.
 ///
+/// Write the line for the interval a reply ends to `w`, and start the next
+/// interval: the allocations and search counts it reports are taken, not read.
+/// The USI engine writes it before `bestmove`, the CSA client to its log.
+pub(crate) fn emit_stats<W: Write + ?Sized>(
+    w: &mut W,
+    #[cfg(feature = "verbose3")] marks: ReplyMarks,
+) {
+    let mut buf = StatsBuf::new();
+    if let Some(line) = render(
+        &mut buf,
+        take_alloc_count(),
+        take_search_counts(),
+        #[cfg(feature = "verbose3")]
+        marks,
+    ) {
+        let _ = w
+            .write_all(line)
+            .and_then(|()| w.write_all(b"\n"))
+            .and_then(|()| w.flush());
+    }
+}
+
 /// [`MAX_LINE`] is the widest line the items can make, so nothing here can run
 /// out of room — and a truncated line would be worse than no line, so the
 /// impossible case is asserted rather than discarded.
@@ -847,7 +871,7 @@ fn dup_items(search: &SearchCounts) -> impl Iterator<Item = (&'static str, u64)>
 
 /// The widest histogram line: the `duphist ` lead and a key, then each
 /// dimension's name and its buckets as 20-digit values.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 const HIST_LINE: usize = 1024;
 
 /// Hand `emit` the body of each histogram line of `search`: first the bucket
@@ -858,7 +882,7 @@ const HIST_LINE: usize = 1024;
 /// (`lost=<1>,<2>,<3>,<4+>`) — and last the workers' spread
 /// (`duphist spread behind=<0>,<1>,<2>,<3+>`). A body is what follows
 /// `info string `.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
+#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
 pub(crate) fn histogram_lines<E>(
     search: &SearchCounts,
     mut emit: impl FnMut(&[u8]) -> Result<(), E>,
@@ -1547,7 +1571,7 @@ mod tests {
 
         #[test]
         fn the_histogram_lines_carry_every_outcome_and_the_spread() {
-            #[cfg(feature = "verbose3")]
+            #[cfg(all(feature = "verbose3", not(feature = "csa")))]
             {
                 use yorkie_search::dupstats::Overwrite;
                 let mut dup = DupCounts::ZERO;

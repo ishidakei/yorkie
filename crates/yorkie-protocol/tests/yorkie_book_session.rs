@@ -6,6 +6,9 @@
 //! through [`yorkie_protocol::UsiEngine::with_yorkie_books`]. The network is the
 //! synthetic all-zero one ([`common::stage_configured_eval_dir`]).
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{

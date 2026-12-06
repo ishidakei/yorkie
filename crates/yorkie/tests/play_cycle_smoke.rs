@@ -3,6 +3,9 @@
 //! line is well-formed and the binary exits 0. Confirms the `main` ↔
 //! `UsiEngine` wiring carries the new position/go path end-to-end.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

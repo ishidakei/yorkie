@@ -6,8 +6,11 @@
 # a setting's other value branches on the compiled-in constant, and this file is
 # the build that takes the second branch. Run it with:
 #
-#     YORKIE_CONFIG=configs/test-limits.toml \
-#         cargo nextest run -p yorkie-protocol --all-features
+#     YORKIE_CONFIG=configs/test-limits.toml cargo nextest run -p yorkie-protocol \
+#         -F dupstats,lazy-smp-defer,lazy-smp-spread,low-priority-worker,random,tt-entry16,verbose3
+#
+# That is every feature of the crate except `csa`, which would make the build
+# the CSA client and leave out the USI sessions these tests drive.
 #
 # Everything not listed as a DIFFERENCE below is `configs/test.toml`'s value, so
 # the two runs differ only in the settings under test.

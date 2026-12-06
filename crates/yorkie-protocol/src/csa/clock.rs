@@ -62,6 +62,8 @@ impl Clock {
     /// increment, and the byoyomi of the side to move — USI has one byoyomi
     /// value, and it is the mover's that bounds this move. A clause the time
     /// control does not use is left out, as a host leaves it out of a `go`.
+    // Below `verbose2` these five clauses are every field a `GoParams` has.
+    #[cfg_attr(not(feature = "verbose2"), expect(clippy::needless_update))]
     pub(crate) fn go_params(&self, to_move: Color) -> GoParams {
         let ms =
             |side: Color, units: u64| units.saturating_mul(self.sides[side.index()].time.unit_ms);

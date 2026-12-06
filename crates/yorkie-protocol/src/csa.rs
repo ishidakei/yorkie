@@ -77,16 +77,16 @@ use std::time::{Duration, Instant};
 use yorkie_search::causes::ReplyMarks;
 use yorkie_search::{BookHit, EnteringKingRule};
 #[cfg(feature = "verbose2")]
-use yorkie_search::{PvInfo, PvSink};
+use yorkie_search::{INFO_BYTES, PvInfo, PvSink, write_pv_info};
 use yorkie_state::text::atoi_u16;
 use yorkie_state::{Color, TextWriter};
 #[cfg(feature = "verbose1")]
 use yorkie_storage::clear_alloc_count;
 
+use crate::ENGINE_NAME;
 use crate::engine::{
     Engine, EngineSink, GoOutcome, NOTICE_BYTES, PositionSfen, ReadyOutcome, Reply,
 };
-use crate::usi::ENGINE_NAME;
 use session::{BuildRules, EndReason, LimitCheck, Phase, Resumption, RuleCheck, Session, Step};
 use summary::SideTime;
 
@@ -288,7 +288,7 @@ impl CsaSink {
     fn log_stats(&self, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
         let mut bytes = [0u8; 4096];
         let mut cursor = io::Cursor::new(&mut bytes[..]);
-        crate::usi::emit_stats(
+        crate::stats::emit_stats(
             &mut cursor,
             #[cfg(feature = "verbose3")]
             marks,
@@ -297,25 +297,24 @@ impl CsaSink {
         self.wire.log.notes(&bytes[..len]);
     }
 
-    /// One PV line, to the log; the first line is also what the comment on
-    /// the move is composed from.
+    /// One PV line of the final block, to the log; the first line is also what
+    /// the comment on the move is composed from. The lines the main worker
+    /// writes while it searches take the same way through the search's
+    /// [`PvSink`].
     #[cfg(feature = "verbose2")]
     fn log_pv(&self, info: &PvInfo) {
         if info.multipv == 1 {
             self.wire.report_line(info.score, &info.pv);
         }
-        let mut bytes = [0u8; crate::usi::INFO_BYTES + 64];
+        let mut bytes = [0u8; INFO_BYTES + 64];
         let mut cursor = io::Cursor::new(&mut bytes[..]);
-        let _ = crate::usi::write_pv_info(&mut cursor, info);
+        let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
         self.wire.log.notes(&bytes[..len]);
     }
 }
 
 impl EngineSink for CsaSink {
-    #[cfg(feature = "verbose2")]
-    type PvOutput = Self;
-
     fn notice(&self, msg: &[u8]) -> io::Result<()> {
         self.wire.log.note(&[b"info string ", msg]);
         Ok(())
@@ -364,16 +363,18 @@ impl EngineSink for CsaSink {
         }
     }
 
+    /// The main worker logs its PV lines while it searches, and keeps the
+    /// last first line, which [`Self::searched`] hands on to the comment.
     #[cfg(feature = "verbose2")]
-    fn pv_output(&self) -> Self {
-        self.clone()
+    fn pv_sink(&self) -> PvSink<'_> {
+        PvSink::new(&self.wire.log)
     }
-}
 
-#[cfg(feature = "verbose2")]
-impl PvSink for CsaSink {
-    fn emit(&mut self, info: &PvInfo) {
-        self.log_pv(info);
+    #[cfg(feature = "verbose2")]
+    fn searched(&self, sink: &PvSink<'_>) {
+        if let Some((score, pv)) = sink.first_line() {
+            self.wire.report_line(score, pv);
+        }
     }
 }
 
@@ -1236,9 +1237,9 @@ mod tests {
 
     #[test]
     fn a_line_too_long_is_skipped_to_its_end() {
-        let long: &'static [u8] = Box::leak(vec![b'x'; 5 * LINE_BYTES].into_boxed_slice());
+        static LONG: [u8; 5 * LINE_BYTES] = [b'x'; 5 * LINE_BYTES];
         assert_eq!(
-            lines(vec![b"a\n", long, b"y\nb\n"]),
+            lines(vec![b"a\n", &LONG, b"y\nb\n"]),
             ["a", "<too long>", "b", "<idle>"]
         );
     }

@@ -17,6 +17,8 @@
 //! search-report assertions read the `info depth …` lines, which only a
 //! `verbose2` build emits.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;

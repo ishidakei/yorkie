@@ -8,7 +8,7 @@
 # value is a path to a TOML file, resolved against the repository root when
 # relative:
 #
-#     YORKIE_CONFIG=configs/test.toml cargo nextest run --all-features
+#     YORKIE_CONFIG=configs/test.toml cargo nextest run
 #
 # Format rules, each a hard build error and never a silent fallback:
 #

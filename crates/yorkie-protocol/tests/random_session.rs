@@ -23,6 +23,8 @@
 //! `info` lines' scores, and drive a `go depth`, both of which that feature
 //! brings.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(all(feature = "random", feature = "verbose2"))]
 
 mod common;

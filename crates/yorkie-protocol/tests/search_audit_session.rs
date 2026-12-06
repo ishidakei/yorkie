@@ -18,6 +18,9 @@
 //!   converts the value with a throwing parser ends the process. Every option
 //!   of this engine is fixed when it is built, so the value is never read.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{bestmove_lines, diag_line, drive, stage_configured_eval_dir};

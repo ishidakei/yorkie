@@ -47,6 +47,12 @@ jobs:
       - run: cargo --version
       - run: cargo fmt --all --check
 
+  # A build speaks one protocol: the `csa` feature makes the `yorkie` binary a
+  # client of the CSA server protocol and leaves the USI engine out of it. So
+  # `--all-features` is the CSA client with every other feature on, and the
+  # USI engine with every other feature on is the `-F` list below (every
+  # feature a crate declares except `csa`). The lint and the tests run once
+  # for each.
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -54,6 +60,7 @@ jobs:
       - run: cargo --version
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets -F capture,dupstats,lazy-smp-defer,lazy-smp-spread,low-priority-worker,param-probes,random,repetition-index,source-network,tt-entry16,verbose1,verbose2,verbose3 -- -D warnings
 
   build:
     runs-on: ubuntu-latest
@@ -63,13 +70,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
 
+  # The USI engine with every other feature on, then the CSA client: only the
+  # crates `csa` changes, since the others compile the same either way.
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       YORKIE_CONFIG: configs/test.toml
     steps:
       - uses: actions/checkout@v4
       - run: cargo --version
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --all-features
+      - run: cargo test -F capture,dupstats,lazy-smp-defer,lazy-smp-spread,low-priority-worker,param-probes,random,repetition-index,source-network,tt-entry16,verbose1,verbose2,verbose3
+      - run: cargo test -p yorkie -p yorkie-protocol -p yorkie-search --all-features

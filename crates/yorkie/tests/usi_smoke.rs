@@ -2,6 +2,9 @@
 //! stdout. Both build shapes reply identically here, since neither advertises an
 //! option nor replies to a `setoption`.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

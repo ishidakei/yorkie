@@ -34,6 +34,10 @@ yorkie-numa = { path = "../yorkie-numa" }
 libc = "0.2"
 serde = { version = "~1.0", features = ["derive"] }
 serde_json = "~1.0"
+# The tests read back what a session wrote, PV lines included, and the CSA
+# client's log: the search's sink writes to an in-memory buffer only with
+# `capture`, which no release build has.
+yorkie-search = { path = "../yorkie-search", features = ["capture"] }
 
 # One axis decides how much of the USI surface a build reads and prints. Each
 # feature contains the one before it, and a build with no verbosity feature is
@@ -123,12 +127,17 @@ serde_json = "~1.0"
 # the same code in; the feature is how the tests reach it under a config that
 # leaves the key off. Off by default.
 #
-# `csa` compiles in the client of the CSA server protocol (the `csa` module),
-# which the binary crate's `yorkie-csa` runs. Orthogonal to the verbosity axis,
-# which decides what that client writes to its log beside the protocol lines.
-# Off by default.
+# `csa` makes the build the client of the CSA server protocol (the `csa`
+# module) instead of the USI engine: a build speaks one protocol. With it, the
+# USI front end — the `usi` module's command loop and output path, the line
+# parser, the formatter, the `bestmove` composer and the `bench` command — is
+# not compiled; the engine, the statistics line and the PV rendering the client
+# shares with it are. It turns on `yorkie-search/csa`, which sends the main
+# worker's PV lines to the client's log rather than to standard output.
+# Orthogonal to the verbosity axis, which decides what that client writes to its
+# log beside the protocol lines. Off by default.
 [features]
-csa = ["dep:libc"]
+csa = ["dep:libc", "yorkie-search/csa"]
 lazy-smp-defer = ["yorkie-search/lazy-smp-defer"]
 lazy-smp-spread = ["yorkie-search/lazy-smp-spread"]
 low-priority-worker = []

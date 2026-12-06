@@ -52,6 +52,8 @@ use crate::history::{
 };
 use crate::movepick::{MovePicker, PickerScratch};
 use crate::params;
+#[cfg(feature = "verbose2")]
+use crate::pv_sink::PvSink;
 use crate::root::{
     ENTERING_KING_RULE, EnteringKingConfig, EnteringKingRule, RootKind, RootMove, RootOutcome,
     declaration_win, generate_root_moves, may_declare,
@@ -76,7 +78,7 @@ pub(crate) const MAX_PLY: i32 = 246;
 /// the engine keeps the gradient, so the longest defence is still preferred.
 const FLATTEN: bool = crate::config::FLATTEN_WINNING_MATE;
 /// `VALUE_MATE`.
-const VALUE_MATE: Value = 32000;
+pub(crate) const VALUE_MATE: Value = 32000;
 /// The single score of a forced mate the engine delivers, in a build with the
 /// `flatten_winning_mate` setting on: above the whole `mate_in` gradient, so no
 /// distance-scored mate outranks it, and below [`VALUE_INFINITE`].
@@ -1281,11 +1283,11 @@ pub enum PvBound {
 }
 
 /// One PV line's data for a USI `info` output — the reference `InfoFull` as
-/// this port surfaces it. The Protocol layer formats it into the wire line; the
-/// `Value`→`cp`/`mate` and `Move`→USI conversions live there.
+/// this port surfaces it. [`write_pv_info`](crate::pv_sink::write_pv_info)
+/// renders it into the line.
 ///
-/// The whole PV-output surface below — this type, its bound marker, the sink
-/// trait, the configuration and every method that assembles or emits a line —
+/// The whole PV-output surface below — this type, its bound marker, the sink,
+/// the configuration and every method that assembles or emits a line —
 /// exists only to produce those `info` lines, so a build that prints none
 /// compiles none of it.
 #[cfg(feature = "verbose2")]
@@ -1315,34 +1317,6 @@ pub struct PvInfo {
     pub pv: Vec<Move>,
 }
 
-/// Sink for per-iteration / final PV `info` output (the reference
-/// `main_manager()->pv()` call sites). Only the **main** worker is given one,
-/// through [`QSearch::run_worker_with_pv`], and only for that search; helper
-/// workers and the direct fixed-depth [`QSearch::run_root`] path run through
-/// [`QSearch::run_worker`], which has no sink, so they never emit and the
-/// parity path is untouched.
-///
-/// The search is generic over the sink's type, so each emission is a direct
-/// call, and nothing is allocated to hold the sink.
-#[cfg(feature = "verbose2")]
-pub trait PvSink: Send {
-    /// Emit one PV line.
-    fn emit(&mut self, info: &PvInfo);
-}
-
-/// The sink type of a search that has no sink: it has no value, so the
-/// `Option` that would hold one is always `None` and every emission site
-/// folds away.
-#[cfg(feature = "verbose2")]
-enum NoPvSink {}
-
-#[cfg(feature = "verbose2")]
-impl PvSink for NoPvSink {
-    fn emit(&mut self, _info: &PvInfo) {
-        match *self {}
-    }
-}
-
 /// The PV-output configuration snapshot for one `go`, as the reference derives
 /// it per search. Installed on the main worker only, via
 /// [`QSearch::set_pv_output`].
@@ -1364,8 +1338,9 @@ pub struct PvOutputConfig {
     pub start_time: Instant,
 }
 
-/// `Eval::PawnValue`, used to scale the contempt setting.
-const PAWN_VALUE: i32 = 90;
+/// `Eval::PawnValue`, used to scale the contempt setting and, in a `verbose2`
+/// build, to render a score in centipawns.
+pub(crate) const PAWN_VALUE: i32 = 90;
 
 /// `drawValueTable[REPETITION_DRAW][BLACK]`: the `DrawValueBlack` setting scaled
 /// by [`PAWN_VALUE`], truncated toward zero as the reference's integer division
@@ -3219,12 +3194,12 @@ impl<N: NetworkParams> QSearch<N> {
     /// to `sink` while it searches. The PV configuration is installed
     /// beforehand by [`Self::set_pv_output`].
     #[cfg(feature = "verbose2")]
-    pub fn run_worker_with_pv<S: PvSink>(
+    pub fn run_worker_with_pv(
         &mut self,
         root_pos: &Position,
         mut root_moves: Vec<RootMove>,
         limit_depth: i32,
-        sink: &mut S,
+        sink: &mut PvSink<'_>,
     ) -> WorkerResult {
         self.drive_worker(root_pos, &mut root_moves, limit_depth, Some(sink))
     }
@@ -3243,7 +3218,7 @@ impl<N: NetworkParams> QSearch<N> {
         limit_depth: i32,
     ) -> WorkerResult {
         #[cfg(feature = "verbose2")]
-        let result = self.drive_worker(root_pos, root_moves, limit_depth, None::<&mut NoPvSink>);
+        let result = self.drive_worker(root_pos, root_moves, limit_depth, None);
         #[cfg(not(feature = "verbose2"))]
         let result = self.drive_worker(root_pos, root_moves, limit_depth);
         result
@@ -3252,12 +3227,18 @@ impl<N: NetworkParams> QSearch<N> {
     /// The body of [`Self::run_worker_on`]: one worker's iterative deepening.
     /// A `verbose2` build also enters it from `run_worker_with_pv`, and emits
     /// the PV lines to `pv` when there is one.
-    fn drive_worker<#[cfg(feature = "verbose2")] S: PvSink>(
+    ///
+    /// The sink is one concrete type, so this is compiled once. A search with
+    /// no sink (a helper, the thinking-ahead search, the fixed-depth root
+    /// path) pays one test of `pv` where an iteration ends and where an
+    /// aspiration window fails, and nothing else: no line is assembled,
+    /// rendered or timed for it.
+    fn drive_worker(
         &mut self,
         root_pos: &Position,
         root_moves: &mut Vec<RootMove>,
         limit_depth: i32,
-        #[cfg(feature = "verbose2")] mut pv: Option<&mut S>,
+        #[cfg(feature = "verbose2")] mut pv: Option<&mut PvSink<'_>>,
     ) -> WorkerResult {
         self.set_root_side(root_pos.side_to_move());
         self.set_read_tt(true);
@@ -3793,7 +3774,7 @@ impl<N: NetworkParams> QSearch<N> {
     // compiles the `verbose2` reporting parameters, so this cannot be an
     // `expect`.
     #[allow(clippy::too_many_arguments)]
-    fn aspiration_search<#[cfg(feature = "verbose2")] S: PvSink>(
+    fn aspiration_search(
         &mut self,
         work: &mut Position,
         root_moves: &mut Vec<RootMove>,
@@ -3802,7 +3783,7 @@ impl<N: NetworkParams> QSearch<N> {
         #[cfg(feature = "verbose2")] root_pos: &Position,
         #[cfg(feature = "verbose2")] pv_idx: usize,
         #[cfg(feature = "verbose2")] multi_pv: usize,
-        #[cfg(feature = "verbose2")] mut pv: Option<&mut S>,
+        #[cfg(feature = "verbose2")] mut pv: Option<&mut PvSink<'_>>,
     ) -> Value {
         self.sel_depth = 0;
 
@@ -3917,14 +3898,8 @@ impl<N: NetworkParams> QSearch<N> {
             }
 
             #[cfg(feature = "verbose2")]
-            if self.should_output_fail_lh(
-                pv.is_some(),
-                multi_pv,
-                best_value,
-                alpha,
-                beta,
-                root_depth,
-            ) && let Some(sink) = pv.as_deref_mut()
+            if let Some(sink) = pv.as_deref_mut()
+                && self.should_output_fail_lh(multi_pv, best_value, alpha, beta, root_depth)
             {
                 self.emit_pv(sink, root_pos, root_moves, pv_idx, root_depth, multi_pv);
                 self.last_pv_info_time = Instant::now();
@@ -3995,13 +3970,12 @@ impl<N: NetworkParams> QSearch<N> {
         }
     }
 
-    /// The reference's fail-high/low PV-output gate, bound to this worker's
-    /// live state. Only the main worker is given a sink and PV config, so only
-    /// it can pass.
+    /// The reference's fail-high/low PV-output gate, bound to the live state
+    /// of a worker that holds a sink. Only the main worker is given a sink and
+    /// PV config, so only it can pass.
     #[cfg(feature = "verbose2")]
     fn should_output_fail_lh(
         &self,
-        has_sink: bool,
         multi_pv: usize,
         best_value: Value,
         alpha: Value,
@@ -4012,7 +3986,7 @@ impl<N: NetworkParams> QSearch<N> {
             return false;
         };
         fail_lh_pv_gate(
-            has_sink,
+            true,
             multi_pv,
             best_value,
             alpha,
@@ -4027,9 +4001,9 @@ impl<N: NetworkParams> QSearch<N> {
     /// Build and emit the per-line PV `info` output — the reference's
     /// `main_manager()->pv()`.
     #[cfg(feature = "verbose2")]
-    fn emit_pv<S: PvSink>(
+    fn emit_pv(
         &mut self,
-        sink: &mut S,
+        sink: &mut PvSink<'_>,
         root_pos: &Position,
         root_moves: &[RootMove],
         pv_idx: usize,
@@ -7390,15 +7364,6 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_stopped_search_prints_last_the_pv_of_the_move_it_answers() {
-        use std::sync::{Arc, Mutex};
-
-        struct Recorder(Arc<Mutex<Vec<PvInfo>>>);
-        impl PvSink for Recorder {
-            fn emit(&mut self, info: &PvInfo) {
-                self.0.lock().expect("recorder lock").push(info.clone());
-            }
-        }
-
         static STOP: AtomicBool = AtomicBool::new(true);
         // Black's second iteration, and some later ones, put first a move other
         // than the one the iteration before chose.
@@ -7413,7 +7378,6 @@ mod tests {
                 stop: Some(&STOP),
                 ..SearchControl::default()
             });
-            let lines = Arc::new(Mutex::new(Vec::new()));
             q.set_pv_output(PvOutputConfig {
                 pv_interval: Duration::ZERO,
                 consideration_mode: false,
@@ -7421,8 +7385,9 @@ mod tests {
                 start_time: Instant::now(),
             });
             q.first_checkpoint = Some(checkpoint);
-            let mut recorder = Recorder(Arc::clone(&lines));
-            let out = q.run_worker_with_pv(&p, generate_root_moves(&p), MAX_PLY, &mut recorder);
+            let capture = crate::pv_sink::Capture::default();
+            let mut sink = capture.sink();
+            let out = q.run_worker_with_pv(&p, generate_root_moves(&p), MAX_PLY, &mut sink);
             if out.completed_depth == 0 {
                 continue;
             }
@@ -7432,13 +7397,7 @@ mod tests {
             // What the end of the search prints last: the worker's own line
             // when it reports one sent, else the result's.
             let last_pv_move = if out.uci_pv_sent {
-                let lines = lines.lock().expect("recorder lock");
-                lines
-                    .iter()
-                    .rev()
-                    .find(|info| info.multipv == 1)
-                    .expect("a sent line 1")
-                    .pv[0]
+                capture.last_first_move(&sink, &p).expect("a sent line 1")
             } else {
                 out.best.mv
             };

@@ -122,6 +122,13 @@ impl UsiOutput for Transcript {
     fn lock(&self) -> MutexGuard<'_, Vec<u8>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The PV lines the main worker writes while it searches go into the same
+    /// transcript, in the order they are written.
+    #[cfg(feature = "verbose2")]
+    fn pv_out(&self) -> yorkie_search::PvOut {
+        yorkie_search::PvOut::Memory(Arc::clone(&self.0))
+    }
 }
 
 /// The message [`evaluation_is_noise_free`]'s callers skip with.

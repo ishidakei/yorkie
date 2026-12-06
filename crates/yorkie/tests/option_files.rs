@@ -9,6 +9,9 @@
 //! which a single-process test cannot change safely, so this spawns the built
 //! binary with its own working directory instead.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

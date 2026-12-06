@@ -14,6 +14,9 @@
 //!
 //! Gated on `verbose2`, which contains `verbose1`: the markers come from the
 //! first and the fixed-depth `go` clauses from the second.
+
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;

@@ -9,6 +9,9 @@
 //! unknown-command and too-long lines are diagnostics and go through
 //! [`diag_line`].
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{Transcript, serial_session};

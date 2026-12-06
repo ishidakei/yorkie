@@ -11,6 +11,8 @@
 //! arrives at `verbose1` — which `verbose2` contains, so the one gate covers
 //! both needs.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;

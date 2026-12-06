@@ -9,13 +9,13 @@ publish = false
 name = "parity_perft"
 path = "tests/parity/perft.rs"
 
-# The CSA server-protocol client: a binary of its own, so that `yorkie` stays the
-# USI engine in every build, the `--all-features` test run included, and the
-# client binary never reads USI. Built only with `csa`.
-[[bin]]
-name = "yorkie-csa"
-path = "src/bin/yorkie-csa.rs"
-required-features = ["csa"]
+# One binary, `yorkie`, speaking the one protocol the build was made for. Cargo
+# cannot leave a target out because a feature is on, so the choice is made
+# inside the target instead: `src/main.rs` compiles the USI engine without the
+# `csa` feature and the CSA client with it, and the protocol crate compiles
+# only the matching front end. No feature set builds both, so there is no
+# combination to refuse: `--all-features` is the CSA client with every other
+# feature on.
 
 [dependencies]
 yorkie-protocol = { path = "../yorkie-protocol" }
@@ -37,8 +37,8 @@ yorkie-eval = { path = "../yorkie-eval" }
 # which drives `bench` and prints the search `info` lines its guards read.
 # `dupstats` adds the counts of how parallel search workers repeat each other's
 # work to the statistics line; it slows the search, so a build measuring time to
-# depth leaves it off. `csa` adds the `yorkie-csa` binary, a client of the CSA
-# server protocol.
+# depth leaves it off. `csa` makes the binary a client of the CSA server
+# protocol instead of the USI engine.
 [features]
 csa = ["yorkie-protocol/csa"]
 dupstats = ["yorkie-protocol/dupstats"]

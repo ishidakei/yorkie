@@ -20,6 +20,9 @@
 //! No network is loaded, so every `go` resolves through the no-eval path — the
 //! one search outcome that is deterministic to the byte.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use common::{diag_line, drive, without_stats};

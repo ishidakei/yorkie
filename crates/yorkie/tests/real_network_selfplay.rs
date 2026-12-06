@@ -13,6 +13,8 @@
 //! Gated on `verbose2`: the session drives analysis-only `go` clauses, and the
 //! spawned `yorkie` binary has that feature only when the test binary does.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;

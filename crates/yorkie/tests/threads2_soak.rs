@@ -22,6 +22,9 @@
 //! SOAK_SECS=120 cargo test --release -p yorkie --test threads2_soak -- --ignored --nocapture
 //! ```
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
+
 mod common;
 
 use std::io::{BufRead, BufReader, Write};

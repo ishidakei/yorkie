@@ -33,11 +33,11 @@
 //! - `%TORYO` and `%KACHI`: no comment. They end the game rather than move in
 //!   it, and the extension is defined for moves.
 
+use yorkie_search::VALUE_DECISIVE;
 use yorkie_state::{CSA_MOVE_LEN, Color, CsaMoveBuf, Move, Position, TextWriter, parse_csa_move};
 use yorkie_storage::Value;
 
 use crate::engine::PAWN_VALUE;
-use crate::usi::VALUE_TB_WIN_IN_MAX_PLY;
 
 /// The evaluation sent for a mate, signed by the winner from Black's point of
 /// view.
@@ -123,7 +123,7 @@ fn legal(pos: &Position, m: Move) -> bool {
 
 /// `v`, a score from `side`'s point of view, in centipawns from Black's.
 fn black_cp(v: Value, side: Color) -> i64 {
-    let cp = if v.abs() >= VALUE_TB_WIN_IN_MAX_PLY {
+    let cp = if v.abs() >= VALUE_DECISIVE {
         MATE_CP * i64::from(v.signum())
     } else {
         i64::from(100 * v / PAWN_VALUE)

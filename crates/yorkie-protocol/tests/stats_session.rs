@@ -17,6 +17,8 @@
 //! reply rests on — are in the `value_marks` module at the end, gated on that
 //! feature.
 
+// A USI session: only the build without `csa` speaks the protocol.
+#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose1")]
 
 mod common;
