@@ -5,7 +5,7 @@ USI 将棋エンジンです。
 
 > 名称について
 > 公開リポジトリ名は `yorkie`、ビルドされるバイナリ名は `yorkie`、USI の
-> `id name` は `Yorkie 3.3.0` です。
+> `id name` は `Yorkie 3.4.0` です。
 
 ## 大会での実績
 

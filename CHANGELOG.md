@@ -1,5 +1,77 @@
 # Changelog
 
+## 3.4.0
+
+A build speaks one protocol: the `csa`
+feature makes the `yorkie` binary a
+client of the CSA server protocol
+(version 1.2.1) in place of the USI
+engine. The client reads its server and
+login from `YORKIE_CSA_*` environment
+variables, holds the server's move
+limit and declaration rule against the
+build's, logs in again after a lost
+connection and resumes the game the
+server offers back, and in `verbose2`
+builds sends the evaluation and the
+principal variation as a comment on
+each searched move. The `tune` feature
+and `YORKIE_TUNE` are gone: the search
+and time-allocation parameters are
+compiled in from an SPSA settings file
+named by the new `spsa_config` key or
+by `YORKIE_SPSA_CONFIG`.
+`configs/spsa/yaneuraou.toml` holds
+YaneuraOu's values and
+`configs/spsa/yorkie.toml`, which the
+default config names, the tuned values
+the engine plays with. The search
+follows YaneuraOu's V9.96 search and
+the upstream changes after it,
+including its entering-king declaration
+checks, its packed transposition-table
+cluster and the side to move as bit 0
+of every key. The default config values
+a draw at 0 for both colours.
+`quick_draw` is gone: the sixteen-ply
+repetition check is always on, and the
+new `repetition_look_back` sets its
+window (16 by default). New keys:
+`mate_on_max_move` (`"draw"` or `"win"`
+for a mate delivered by the last move
+`max_moves_to_draw` allows; `"draw"` by
+default), and `book_repetition_ply` and
+`book_ignore_repeated_root` (the `.ybb`
+probe values a candidate whose book line
+repeats as a draw, and leaves the book
+at a position the game has already
+reached; both on by default), the
+latter also leaving out the moves
+`yorkie_book_path_skip_moves` names.
+`book_file` takes any `.ybb` file name.
+The yorkie book is read in its version 3
+layout only, specified in
+`specs/yorkie-book-format.md`.
+`isready`'s book reports name the
+format and the file, a `verbose1` build
+names the book a book move came from,
+and a `verbose2` search stopped inside
+an iteration prints none of that
+iteration's PV lines. On AVX-512 the
+feature-transformer weights are packed
+to a byte each, accumulator updates run
+in register tiles, and the bishop and
+rook attacks have their own kernels.
+The accumulator is derived at the first
+evaluation instead of at every move,
+the search's history tables live in
+large-page blocks per worker and per
+NUMA node, the pawn-drop mask follows
+yaneurao/YaneuraOu#358, and functions
+are aligned to 32 bytes, raising search
+throughput. The toolchain pin moves to
+Rust 1.100.0.
+
 ## 3.3.0
 
 The play config now consults the `.ybb`

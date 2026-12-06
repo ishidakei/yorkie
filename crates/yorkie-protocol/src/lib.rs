@@ -44,7 +44,7 @@ pub use usi::{Stdout, UsiEngine, UsiOutput};
 ///
 /// The version part is this project's own generation number (see
 /// `CHANGELOG.md`), not an upstream-tracking number.
-pub const ENGINE_NAME: &[u8] = b"Yorkie 3.3.0";
+pub const ENGINE_NAME: &[u8] = b"Yorkie 3.4.0";
 
 /// Serialises the tests that build an engine or a worker pool.
 ///
