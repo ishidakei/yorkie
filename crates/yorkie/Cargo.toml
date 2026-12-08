@@ -2,6 +2,7 @@
 name = "yorkie"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 # The `[[test]]` below is not auto-discovered, since it lives one directory down.

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+The toolchain pin moves to Rust
+1.100.1. Every crate declares Rust 1.100
+as its minimum (`rust-version`), and
+cargo refuses to build the workspace
+with an older toolchain.
+
 ## 3.4.0
 
 A build speaks one protocol: the `csa`

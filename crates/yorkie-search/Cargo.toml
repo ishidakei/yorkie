@@ -2,6 +2,7 @@
 name = "yorkie-search"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 # Search layer: may depend on Evaluation and State, never on Protocol. It also

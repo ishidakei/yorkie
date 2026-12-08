@@ -2,6 +2,7 @@
 name = "yorkie-eval"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 # Evaluation layer: may import State and Storage, never Protocol or Search.

@@ -8,6 +8,12 @@ edition = "2024"
 # generation number, matching `CHANGELOG.md`; it does not encode the upstream
 # YaneuraOu baseline the port tracks. The USI `id name` derives from it.
 version = "3.4.0"
+# The oldest Rust this workspace builds with; code may rely on anything it
+# provides. It names the minor release, not the point release
+# `rust-toolchain.toml` pins, so a crate of this workspace taken as a git
+# dependency still builds under another project's pin of an earlier 1.100
+# point release.
+rust-version = "1.100"
 
 # The lint only sees workspace members, so vendored non-member sources are out of
 # its reach by construction, and it leaves the `tests/<name>/mod.rs`

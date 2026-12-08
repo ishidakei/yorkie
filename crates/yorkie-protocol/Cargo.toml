@@ -2,6 +2,7 @@
 name = "yorkie-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 # Protocol layer: may import Search, Storage and State, never Evaluation

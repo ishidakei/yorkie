@@ -2,6 +2,7 @@
 name = "yorkie-storage"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 # Storage layer: a substrate that may depend on std and utility crates only, and
