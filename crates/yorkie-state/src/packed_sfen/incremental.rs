@@ -29,8 +29,9 @@ use core::marker::PhantomData;
 
 use super::bits::{Backend, Native};
 use super::{
-    BOARD_CODES, Code, HAND_CODES, HAND_ORDER, PACKED_SFEN_BITS, PIECE_BOX_CODES, PIECE_BOX_START,
-    PackedSfen, bytes_to_words, kind_counts, pack_words, piece_index, words_to_bytes,
+    BOARD_CODES, Code, EMPTY, HAND_CODES, HAND_ORDER, PACKED_SFEN_BITS, PIECE_BOX_CODES,
+    PIECE_BOX_START, PackedSfen, bytes_to_words, kind_counts, pack_words, piece_index,
+    words_to_bytes,
 };
 use crate::color::Color;
 use crate::move_::Move;
@@ -96,9 +97,6 @@ impl Edit {
         self.off + self.old
     }
 }
-
-/// The empty square's code.
-const EMPTY: Code = Code { bits: 0, len: 1 };
 
 /// The sign of a segment's shift, as far as the call site knows it.
 #[derive(Clone, Copy)]
@@ -252,41 +250,32 @@ struct Change {
 }
 
 impl<B: Backend> Tracker<B> {
-    pub(crate) fn new(pos: &Position) -> Option<Self> {
-        pos.king_square(Color::Black)?;
-        pos.king_square(Color::White)?;
+    /// The value for `pos`, which has one king a side and no more of a kind
+    /// than one set holds; [`pack_words`] asserts it in a debug build.
+    pub(crate) fn new(pos: &Position) -> Self {
         let mut len_sets = [0u128; 4];
-        let mut kings = 0;
         let mut counts = kind_counts(pos.hand(Color::Black)) + kind_counts(pos.hand(Color::White));
         for (sq, square) in pos.board().squares().iter().enumerate() {
             match square {
                 None => len_sets[0] |= 1 << sq,
-                Some(p) if p.kind == PieceKind::King => kings += 1,
+                Some(p) if p.kind == PieceKind::King => {}
                 Some(p) => {
                     len_sets[class_of(p.kind)] |= 1 << sq;
                     counts += 1 << (8 * p.kind.index());
                 }
             }
         }
-        if kings != 2 {
-            return None;
-        }
         let mut box_len = 0;
         for (k, &start) in PIECE_BOX_START.iter().enumerate() {
             let left = start - i32::from((counts >> (8 * k)) as u8);
-            if left < 0 {
-                return None;
-            }
             box_len += left as u32 * u32::from(PIECE_BOX_CODES[k].len);
         }
-        let (words, len) = pack_words(pos);
-        debug_assert_eq!(len, PACKED_SFEN_BITS);
-        Some(Self {
-            words,
+        Self {
+            words: pack_words(pos),
             len_sets,
             top: PACKED_SFEN_BITS as u32 - box_len,
             _backend: PhantomData,
-        })
+        }
     }
 
     #[cfg(test)]
@@ -680,8 +669,8 @@ const fn after_piece(c: Change) -> Piece {
 ///
 /// It covers every position with exactly one king per side and no more of a
 /// kind than the piece set holds — the even game and every handicap — and
-/// every legal move between such positions; [`Self::new`] turns the others
-/// away. On a build targeting AVX-512F, VL and VBMI2 the string is edited in
+/// every legal move between such positions, the shape every [`PackedSfen`]
+/// has. On a build targeting AVX-512F, VL and VBMI2 the string is edited in
 /// one 256-bit register, otherwise in four 64-bit words; the bytes are the
 /// same either way.
 ///
@@ -689,7 +678,7 @@ const fn after_piece(c: Change) -> Piece {
 /// use yorkie_state::{IncrementalPackedSfen, Position, sfen_pack};
 ///
 /// let mut pos = Position::startpos();
-/// let mut packed = IncrementalPackedSfen::new(&pos).unwrap();
+/// let mut packed = IncrementalPackedSfen::new(&pos);
 /// let mut moves = Vec::new();
 /// pos.generate_legal_all(&mut moves);
 /// let m = moves[0];
@@ -706,10 +695,11 @@ const fn after_piece(c: Change) -> Piece {
 pub struct IncrementalPackedSfen(Tracker<Native>);
 
 impl IncrementalPackedSfen {
-    /// The value for `pos`, or `None` when `pos` lacks a king, has more than
-    /// one king on a side, or holds more of a kind than the piece set has.
-    pub fn new(pos: &Position) -> Option<Self> {
-        Tracker::new(pos).map(Self)
+    /// The value for `pos`, which has one king a side and no more of a kind
+    /// than one set of pieces holds, as [`super::sfen_pack`] requires; nothing
+    /// here checks it.
+    pub fn new(pos: &Position) -> Self {
+        Self(Tracker::new(pos))
     }
 
     /// The current 32 bytes.

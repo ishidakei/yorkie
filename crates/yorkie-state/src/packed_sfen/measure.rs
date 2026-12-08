@@ -313,7 +313,7 @@ fn perft_stream<B: Backend>(trees: &[(Position, Vec<Event>)], moves: usize, inve
     let carried = || {
         for (root, events) in trees {
             let mut pos = root.clone();
-            let mut t = Tracker::<B>::new(&pos).unwrap();
+            let mut t = Tracker::<B>::new(&pos);
             let mut stack = Vec::with_capacity(8);
             for &e in black_box(events) {
                 match e {
@@ -357,7 +357,7 @@ fn game_chain<B: Backend>(games: &[Vec<Move>]) -> f64 {
     let carried = || {
         for line in black_box(games) {
             let mut pos = root.clone();
-            let mut t = Tracker::<B>::new(&pos).unwrap();
+            let mut t = Tracker::<B>::new(&pos);
             for &m in line {
                 t.advance(&pos, m);
                 pos.do_move(m);
@@ -381,7 +381,7 @@ fn game_back_chain<B: Backend>(games: &[Vec<Move>], inverse: bool) -> f64 {
         .iter()
         .map(|line| {
             let mut pos = Position::startpos();
-            let mut t = Tracker::<B>::new(&pos).unwrap();
+            let mut t = Tracker::<B>::new(&pos);
             let mut stack = Vec::new();
             for &m in line {
                 let saved = t.advance(&pos, m);
@@ -429,7 +429,7 @@ fn incremental<B: Backend>(
     for (t, samples) in per_type_samples {
         let s: Vec<Sample<B>> = samples
             .iter()
-            .map(|(p, m)| (p.clone(), Tracker::<B>::new(p).unwrap(), *m))
+            .map(|(p, m)| (p.clone(), Tracker::<B>::new(p), *m))
             .collect();
         let (advance, locate) = per_type(&s);
         println!(
@@ -449,6 +449,113 @@ fn incremental<B: Backend>(
         game_back_chain::<B>(lines, true),
         game_back_chain::<B>(lines, false),
     );
+}
+
+/// Every position of `n` random legal games from the start position, sampled
+/// down to `keep`.
+fn game_positions(n: usize, keep: usize) -> Vec<Position> {
+    let mut chain = Reservoir::new(keep, 2);
+    for line in &games(n) {
+        let mut pos = Position::startpos();
+        for &m in line {
+            pos.do_move(m);
+            chain.offer(|| pos.clone());
+        }
+    }
+    chain.items
+}
+
+/// Ticks per pack and per unpack over the positions of random games.
+#[test]
+#[ignore = "a timing measurement, run by hand"]
+fn pack_and_unpack() {
+    println!("tsc {:.3} GHz", tsc_ghz());
+    let all = game_positions(2000, 24_576);
+    for (label, set) in [("all", &all[..]), ("first 512", &all[..512])] {
+        pack_and_unpack_over(label, set);
+    }
+}
+
+fn pack_and_unpack_over(label: &str, set: &[Position]) {
+    let packed: Vec<PackedSfen> = set.iter().map(sfen_pack).collect();
+    let n = set.len();
+    for round in 0..5 {
+        let pack = net(
+            n,
+            || {
+                for p in black_box(set) {
+                    black_box(sfen_pack(p));
+                }
+            },
+            || {
+                for p in black_box(set) {
+                    black_box(p);
+                }
+            },
+        );
+        let unpack = net(
+            n,
+            || {
+                for b in black_box(&packed) {
+                    black_box(position_from_packed_sfen(b).ok());
+                }
+            },
+            || {
+                for b in black_box(&packed) {
+                    black_box(b);
+                }
+            },
+        );
+        println!("{label} | round {round} | {n} | pack {pack:.1} | unpack {unpack:.1}");
+    }
+}
+
+/// The positions and their bytes the instruction counts run over: 512 game
+/// positions, few enough that a counting run stays short.
+fn instruction_set() -> (Vec<Position>, Vec<PackedSfen>) {
+    let set = game_positions(200, 512);
+    let packed = set.iter().map(sfen_pack).collect();
+    (set, packed)
+}
+
+/// The three loops below are for an instruction counter run over the test
+/// binary (`valgrind --tool=cachegrind`, one test at a time): each goes over
+/// [`instruction_set`] 100 times, so an operation's total less the base's,
+/// divided by 51 200, is the instructions of one call.
+#[test]
+#[ignore = "an instruction-count measurement, run by hand"]
+fn instructions_pack() {
+    let (set, _) = instruction_set();
+    for _ in 0..100 {
+        for p in black_box(&set) {
+            black_box(sfen_pack(p));
+        }
+    }
+}
+
+#[test]
+#[ignore = "an instruction-count measurement, run by hand"]
+fn instructions_unpack() {
+    let (_, packed) = instruction_set();
+    for _ in 0..100 {
+        for b in black_box(&packed) {
+            black_box(position_from_packed_sfen(b).ok());
+        }
+    }
+}
+
+#[test]
+#[ignore = "an instruction-count measurement, run by hand"]
+fn instructions_base() {
+    let (set, packed) = instruction_set();
+    for _ in 0..100 {
+        for p in black_box(&set) {
+            black_box(p);
+        }
+        for b in black_box(&packed) {
+            black_box(b);
+        }
+    }
 }
 
 #[test]

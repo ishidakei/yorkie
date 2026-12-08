@@ -1,7 +1,7 @@
 //! The word-at-a-time encoder against the bit-by-bit one, on every position
 //! set the tests can reach: perft trees, fixture games, handicap and mate
-//! problem shapes, random legal games, and random boards that ignore the piece
-//! complement and the kings altogether.
+//! problem shapes, random legal games, and random boards of one king a side
+//! and part of one set of pieces, placed with no regard for legality.
 
 mod incremental;
 
@@ -143,61 +143,74 @@ pub(super) fn random_game(root: &Position, rng: &mut Rng, plies: usize) -> Vec<M
     line
 }
 
-/// A board of random pieces at random density, kings optional and possibly
-/// doubled, with random hands: nothing about it need be legal or within the
-/// piece complement.
-fn random_board(rng: &mut Rng) -> Position {
-    const KINDS: [PieceKind; 8] = [
-        PieceKind::Pawn,
-        PieceKind::Lance,
-        PieceKind::Knight,
-        PieceKind::Silver,
-        PieceKind::Gold,
-        PieceKind::Bishop,
-        PieceKind::Rook,
-        PieceKind::King,
-    ];
+/// A random arrangement of one set of pieces, or part of one: a king for each
+/// side on random squares, then pieces at random density drawn from what the
+/// set has left, any of them promoted, and random hands from the rest. Nothing
+/// else about it need be legal — a side not to move may stand in check, a pawn
+/// may sit on the last rank.
+pub(super) fn random_board(rng: &mut Rng) -> Position {
     let mut pos = Position::empty();
-    let density = rng.below(100);
+    let mut left = PIECE_BOX_START;
+    let color_of = |rng: &mut Rng| {
+        if rng.next() & 1 == 0 {
+            Color::Black
+        } else {
+            Color::White
+        }
+    };
     {
         let mut board = pos.board_mut();
+        let black_king = rng.below(Square::COUNT) as u8;
+        let white_king = (black_king as usize + 1 + rng.below(Square::COUNT - 1)) % Square::COUNT;
+        for (color, index) in [(Color::Black, black_king), (Color::White, white_king as u8)] {
+            board.set(
+                Square::from_index(index).unwrap(),
+                Some(Piece::new(PieceKind::King, color)),
+            );
+        }
+        let density = rng.below(100);
         for index in 0..Square::COUNT as u8 {
-            if rng.below(100) >= density {
+            let sq = Square::from_index(index).unwrap();
+            if board.get(sq).is_some() || rng.below(100) >= density {
                 continue;
             }
-            let kind = KINDS[rng.below(KINDS.len())];
-            let color = if rng.next() & 1 == 0 {
-                Color::Black
-            } else {
-                Color::White
-            };
+            let kind = HAND_ORDER[rng.below(HAND_ORDER.len())];
+            if left[kind.index()] == 0 {
+                continue;
+            }
+            left[kind.index()] -= 1;
+            let color = color_of(rng);
             let piece = if kind.can_promote() && rng.next() & 1 == 0 {
                 Piece::promoted(kind, color).unwrap()
             } else {
                 Piece::new(kind, color)
             };
-            board.set(Square::from_index(index).unwrap(), Some(piece));
+            board.set(sq, Some(piece));
         }
     }
-    for color in [Color::Black, Color::White] {
-        for kind in HAND_ORDER {
-            for _ in 0..rng.below(5) {
-                pos.hand_mut(color).increment(kind);
-            }
+    for kind in HAND_ORDER {
+        for _ in 0..rng.below(left[kind.index()] as usize + 1) {
+            pos.hand_mut(color_of(rng)).increment(kind);
+            left[kind.index()] -= 1;
         }
     }
     if rng.next() & 1 == 0 {
         pos.set_side_to_move(Color::White);
     }
+    pos.refresh_keys();
     pos
 }
 
 #[track_caller]
 fn assert_same(pos: &Position) {
     let (bitwise, bitwise_len) = sfen_pack_bitwise(pos);
-    let (words, len) = pack_words(pos);
-    assert_eq!(words_to_bytes(words), bitwise, "{}", sfen_string(pos));
-    assert_eq!(len, bitwise_len, "{}", sfen_string(pos));
+    assert_eq!(
+        words_to_bytes(pack_words(pos)),
+        bitwise,
+        "{}",
+        sfen_string(pos)
+    );
+    assert_eq!(bitwise_len, PACKED_SFEN_BITS, "{}", sfen_string(pos));
 }
 
 #[test]
@@ -238,11 +251,19 @@ fn matches_the_bitwise_writer_on_random_legal_games() {
     }
 }
 
+/// Boards no game need reach — kings anywhere, pieces left out of the set at
+/// random — still pack as the bit-by-bit writer packs them, and decode back.
 #[test]
-fn matches_the_bitwise_writer_off_the_piece_complement() {
+fn matches_the_bitwise_writer_on_random_boards() {
     let n = if cfg!(miri) { 20 } else { 20_000 };
     let mut rng = Rng::new(2);
     for _ in 0..n {
-        assert_same(&random_board(&mut rng));
+        let pos = random_board(&mut rng);
+        assert_same(&pos);
+        let decoded = position_from_packed_sfen(&sfen_pack(&pos)).unwrap();
+        let mut at_ply_one = pos.clone();
+        at_ply_one.set_ply(1);
+        assert_eq!(sfen_string(&decoded), sfen_string(&at_ply_one));
+        assert_eq!(decoded.key(), pos.key());
     }
 }

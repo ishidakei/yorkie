@@ -389,11 +389,11 @@ mod value_marks {
     const PERPETUAL_CHECK: &str = "4k4/R8/9/9/9/9/9/9/8K b - 1";
     const PERPETUAL_CYCLE: &str = "9b9a 5a5b 9a9b 5b5a 9b9a 5a5b 9a9b 5b5a 9b9a 5a5b 9a9b";
 
-    /// Black's king on 5b with twelve pieces in the enemy field and a rook in
-    /// hand — 32 points, past either point rule's threshold — against a lone
+    /// Black's king on 5b with twelve pieces in the enemy field and two pawns
+    /// in hand — 30 points, past either point rule's threshold — against a lone
     /// White king in the far corner, with Black to move. The reply is the
     /// declaration itself.
-    const BLACK_TO_MOVE_AND_DECLARING: &str = "+R+R+B+B5/3GKG3/2SGGGS2/9/9/9/9/9/8k b R 1";
+    const BLACK_TO_MOVE_AND_DECLARING: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/8k b 2P 1";
 
     /// Two bare kings at a game ply past `configs/test-limits.toml`'s move
     /// limit, where every move the search can make draws by that rule.

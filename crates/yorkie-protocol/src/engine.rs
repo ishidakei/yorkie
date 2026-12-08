@@ -57,8 +57,8 @@ use yorkie_search::causes::ReplyMarks;
 #[cfg(feature = "random")]
 use yorkie_search::new_game_seed;
 use yorkie_state::{
-    ExtMove, Move, PackedSfen, Position, SfenError, TextWriter, parse_sfen_into, parse_usi_move,
-    sfen_pack,
+    ExtMove, Move, PackedSfen, Position, SfenError, TextWriter, parse_game_sfen_into,
+    parse_usi_move, sfen_pack,
 };
 #[cfg(feature = "verbose3")]
 use yorkie_storage::ValueMarks;
@@ -155,7 +155,7 @@ struct RetainedPosition {
     /// [`Self::sfen`] is empty.
     startpos: bool,
     /// The four SFEN fields joined by single spaces — the form
-    /// [`parse_sfen_into`] reads.
+    /// [`parse_game_sfen_into`] reads.
     sfen: Vec<u8>,
     /// The moves in the order they were applied.
     moves: Vec<Move>,
@@ -201,12 +201,19 @@ impl RetainedPosition {
     }
 
     /// Build the starting position into `pos`, reusing the buffers it holds.
+    ///
+    /// This is where a position enters the engine, so an explicit SFEN is held
+    /// to the shape every position of a game has — one king a side, no more of
+    /// a kind than one set — and refused here without it. Every position the
+    /// command's moves lead to keeps that shape, which is what lets the packed
+    /// game path below, and every packed position after it, be written with no
+    /// check at all.
     fn start_into(&self, pos: &mut Position) -> Result<(), SfenError> {
         if self.startpos {
             pos.reset_startpos();
             Ok(())
         } else {
-            parse_sfen_into(pos, &self.sfen)
+            parse_game_sfen_into(pos, &self.sfen)
         }
     }
 }
@@ -4814,6 +4821,82 @@ mod tests {
         let _ = engine.set_position(PositionSfen::Sfen([b"not-a-board", b"b", b"-", b"1"]), b"");
         assert_eq!(engine.pos.ply(), accepted_ply);
         assert_eq!(engine.last_position.moves.len(), 2);
+    }
+
+    /// A position without one king a side, or with more of a kind than one set
+    /// holds, is refused where it enters, before anything is packed: with a
+    /// yorkie book loaded the command's every position would be, and the
+    /// accepted position, its game path and its retained command stay as they
+    /// were.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_position_the_engine_cannot_play_is_refused_where_it_enters() {
+        use yorkie_state::{Color, PieceKind};
+        let _session = serial_session();
+        let mut engine = idle_engine();
+        engine.yorkie_books = Some((
+            vec![PathBuf::from("book.ykb")],
+            Vec::leak(vec![empty_yorkie_book()]),
+        ));
+        engine.reserve_game_path();
+        engine
+            .set_position(PositionSfen::StartPos, b"7g7f 3c3d")
+            .expect("both moves are legal");
+        let accepted = game_path(&engine);
+
+        for (board, hands, refusal) in [
+            (
+                &b"9/9/9/9/9/9/9/9/4K4"[..],
+                &b"-"[..],
+                SfenError::MissingKing(Color::White),
+            ),
+            (
+                b"4k4/9/9/9/9/9/9/9/9",
+                b"-",
+                SfenError::MissingKing(Color::Black),
+            ),
+            (
+                b"9/9/9/9/9/9/9/9/9",
+                b"-",
+                SfenError::MissingKing(Color::Black),
+            ),
+            (
+                b"4k4/9/9/9/9/9/9/9/3KK4",
+                b"-",
+                SfenError::ExtraKing(Color::Black),
+            ),
+            (
+                b"4k4/9/ppppppppp/9/9/9/PPPPPPPPP/9/4K4",
+                b"P",
+                SfenError::TooManyPieces(PieceKind::Pawn),
+            ),
+            (
+                b"4k4/9/9/9/9/9/9/9/4K4",
+                b"2Rr",
+                SfenError::TooManyPieces(PieceKind::Rook),
+            ),
+        ] {
+            assert_eq!(
+                engine
+                    .set_position(PositionSfen::Sfen([board, b"b", hands, b"1"]), b"")
+                    .err(),
+                Some(PositionRefusal::Sfen(refusal)),
+                "{}",
+                String::from_utf8_lossy(board)
+            );
+            assert_eq!(engine.pos.ply(), 3);
+            assert_eq!(engine.last_position.moves.len(), 2);
+            assert_eq!(game_path(&engine), accepted);
+        }
+
+        // One king a side and part of a set is a position like any other.
+        engine
+            .set_position(
+                PositionSfen::Sfen([b"4k4/9/9/9/9/9/9/9/4K4", b"b", b"RBr", b"1"]),
+                b"5i5h",
+            )
+            .expect("one king a side and part of a set");
+        assert_eq!(game_path(&engine).len(), 2);
     }
 
     /// A game's position commands are written into the buffers the engine was

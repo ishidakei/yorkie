@@ -9,8 +9,8 @@ use super::*;
 /// the same length sets a fresh value would have.
 #[track_caller]
 fn assert_follows<B: Backend>(t: &Tracker<B>, pos: &Position) {
-    let fresh = Tracker::<B>::new(pos).expect("a position the value covers");
-    assert_eq!(t.words(), pack_words(pos).0, "{}", sfen_string(pos));
+    let fresh = Tracker::<B>::new(pos);
+    assert_eq!(t.words(), pack_words(pos), "{}", sfen_string(pos));
     assert_eq!(t.packed(), sfen_pack(pos), "{}", sfen_string(pos));
     assert_eq!(*t, fresh, "{}", sfen_string(pos));
 }
@@ -42,7 +42,7 @@ fn perft_trees<B: Backend>() {
     let depth = if cfg!(miri) { 1 } else { 2 };
     for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
         let mut pos = parse_sfen(root).unwrap();
-        let mut t = Tracker::<B>::new(&pos).unwrap();
+        let mut t = Tracker::<B>::new(&pos);
         assert_follows(&t, &pos);
         walk(&mut pos, &mut t, depth);
     }
@@ -52,7 +52,7 @@ fn perft_trees<B: Backend>() {
 /// alone: no value is saved on the way.
 fn line_both_ways<B: Backend>(root: &Position, line: &[Move]) {
     let mut pos = root.clone();
-    let mut t = Tracker::<B>::new(&pos).unwrap();
+    let mut t = Tracker::<B>::new(&pos);
     let mut undos = Vec::new();
     for &m in line {
         t.advance(&pos, m);
@@ -64,7 +64,7 @@ fn line_both_ways<B: Backend>(root: &Position, line: &[Move]) {
         pos.undo_move(m, undo);
         assert_follows(&t, &pos);
     }
-    assert_eq!(t, Tracker::new(root).unwrap());
+    assert_eq!(t, Tracker::new(root));
 }
 
 fn fixture_lines<B: Backend>() {
@@ -121,7 +121,7 @@ fn native_follows_random_games_both_ways() {
 #[test]
 fn public_value_follows_a_null_move() {
     let mut pos = parse_sfen(PERFT_ROOTS[3]).unwrap();
-    let mut t = IncrementalPackedSfen::new(&pos).unwrap();
+    let mut t = IncrementalPackedSfen::new(&pos);
     pos.do_null_move();
     t.pass();
     assert_eq!(t.packed(), sfen_pack(&pos));
@@ -136,7 +136,7 @@ fn public_value_follows_a_game_and_restores() {
     let plies = if cfg!(miri) { 12 } else { 120 };
     let line = random_game(&root, &mut Rng::new(4), plies);
     let mut pos = root.clone();
-    let mut t = IncrementalPackedSfen::new(&pos).unwrap();
+    let mut t = IncrementalPackedSfen::new(&pos);
     let mut stack = Vec::new();
     for &m in &line {
         let saved = t.advance(&pos, m);
@@ -149,39 +149,24 @@ fn public_value_follows_a_game_and_restores() {
         assert_eq!(t.packed(), sfen_pack(&pos));
         assert_eq!(t.packed(), saved);
     }
-    assert_eq!(t, IncrementalPackedSfen::new(&root).unwrap());
+    assert_eq!(t, IncrementalPackedSfen::new(&root));
 }
 
 #[test]
-fn covers_handicaps_and_turns_away_what_it_cannot_follow() {
+fn starts_from_handicaps_and_random_boards() {
     for sfen in HANDICAP_ROOTS {
-        assert!(IncrementalPackedSfen::new(&parse_sfen(sfen).unwrap()).is_some());
+        let pos = parse_sfen(sfen).unwrap();
+        assert_eq!(
+            IncrementalPackedSfen::new(&pos).packed(),
+            sfen_pack_bitwise(&pos).0
+        );
     }
-    let start = Position::startpos();
-    let black_king = start.king_square(Color::Black).unwrap();
-
-    let mut kingless = start.clone();
-    kingless.board_mut().set(black_king, None);
-    assert!(IncrementalPackedSfen::new(&kingless).is_none());
-
-    let mut two_kings = start.clone();
-    two_kings.board_mut().set(
-        Square::from_index(40).unwrap(),
-        Some(Piece::new(PieceKind::King, Color::Black)),
-    );
-    assert!(IncrementalPackedSfen::new(&two_kings).is_none());
-
-    let mut nineteen_pawns = start.clone();
-    nineteen_pawns
-        .hand_mut(Color::Black)
-        .increment(PieceKind::Pawn);
-    assert!(IncrementalPackedSfen::new(&nineteen_pawns).is_none());
-
     let mut rng = Rng::new(5);
     for _ in 0..if cfg!(miri) { 20 } else { 5_000 } {
         let pos = random_board(&mut rng);
-        if let Some(t) = IncrementalPackedSfen::new(&pos) {
-            assert_eq!(t.packed(), sfen_pack_bitwise(&pos).0);
-        }
+        assert_eq!(
+            IncrementalPackedSfen::new(&pos).packed(),
+            sfen_pack_bitwise(&pos).0
+        );
     }
 }

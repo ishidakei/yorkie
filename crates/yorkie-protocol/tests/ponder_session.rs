@@ -45,7 +45,7 @@ const MATED_BLACK: &str = "4K4/3ggg3/4k4/9/9/9/9/9/9 b - 1";
 
 /// A CSA-27-point-declarable position for the side to move, whose reply is the
 /// bare `win` token.
-const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGGGS2/9/9/9/9/9/4k4 b R 1";
+const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P 1";
 
 /// A game clock small enough that the reply arrives promptly: the budget is
 /// clamped to what is left after the network delay, which is the floor.

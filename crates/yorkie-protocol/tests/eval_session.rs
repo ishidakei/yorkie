@@ -282,9 +282,9 @@ fn synthetic_network_reuse_reset_and_mate_resign() {
 }
 
 /// A CSA-27-point-declarable position for the side to move (Black king walled
-/// into the enemy field with 12 own pieces there — the same shape as
-/// yorkie-search's `NYUGYOKU` fixture), reached via `position sfen`.
-const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGGGS2/9/9/9/9/9/4k4 b R 1";
+/// into the enemy field with 12 own pieces there, all from one set of
+/// pieces), reached via `position sfen`.
+const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P 1";
 
 /// The rule this build declares under. The other rules (`NoEnteringKing`,
 /// `TryRule`) are not reachable from a session: `EnteringKingRule` is a

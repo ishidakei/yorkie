@@ -39,8 +39,9 @@ pub use position::{HistoryIndex, Position, RepetitionState, Undo};
 pub use search_movegen::{CheckSquares, ExtMove, MoveSink};
 pub use see::piece_value;
 pub use sfen::{
-    SFEN_CAPACITY, STARTPOS_SFEN, SfenBuf, SfenError, format_sfen, parse_sfen,
-    parse_sfen_fields_into, parse_sfen_into, write_sfen,
+    SFEN_CAPACITY, STARTPOS_SFEN, SfenBuf, SfenError, check_game_position, format_sfen,
+    parse_game_sfen, parse_game_sfen_into, parse_sfen, parse_sfen_fields_into, parse_sfen_into,
+    write_sfen,
 };
 pub use square::Square;
 pub use text::TextWriter;

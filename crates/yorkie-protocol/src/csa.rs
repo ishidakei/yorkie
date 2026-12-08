@@ -973,7 +973,9 @@ impl CsaEngine {
         wire.comment_from(&game.pos);
         if engine.set_position(sfen, game.usi_moves()).is_err() {
             // The moves were each checked as they arrived, so only the length
-            // of the game can be refused; there is nothing left to search.
+            // of the game, or a starting position without one king a side or
+            // with more pieces than one set, can be refused; there is nothing
+            // left to search.
             wire.log
                 .note(&[b"the engine refused the game's position; resigning"]);
             wire.send_reply(Reply::Resign);

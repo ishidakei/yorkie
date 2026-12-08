@@ -34,7 +34,7 @@ use yorkie_state::{Move, write_usi_move};
 #[cfg(feature = "verbose3")]
 use yorkie_search::causes::ReplyMarks;
 #[cfg(feature = "verbose3")]
-use yorkie_state::{SfenBuf, parse_sfen};
+use yorkie_state::{SfenBuf, parse_game_sfen};
 #[cfg(feature = "verbose2")]
 use yorkie_storage::Value;
 // The per-reply allocation tally: raised by the counting global allocator this
@@ -805,7 +805,7 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
         let mut positions: u64 = 0;
         #[cfg_attr(not(feature = "dupstats"), expect(unused_variables))]
         for (index, fen) in config.fens.iter().enumerate() {
-            match parse_sfen(fen) {
+            match parse_game_sfen(fen) {
                 Ok(p) => self.engine.set_search_position(p),
                 Err(e) => {
                     // A malformed position in a `<fenFile>` is skipped loudly, not
@@ -1406,6 +1406,48 @@ mod tests {
             // `position_parse_error_leaves_prior_state_intact` covers that); the
             // default build just does not say so.
             assert_eq!(out, "", "unexpected output: {out:?}");
+        }
+    }
+
+    /// A `position` whose board has a king missing, two kings a side, or more
+    /// pieces than one set is refused, and a build that reports refusals says
+    /// which.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn position_sfen_without_one_king_a_side_or_one_set_is_refused() {
+        let _session = serial_session();
+        for (sfen, reason) in [
+            (
+                "4k4/9/9/9/9/9/9/9/9 b - 1",
+                "sfen: black has no king; positions without both kings are not supported",
+            ),
+            (
+                "9/9/9/9/9/9/9/9/4K4 w - 1",
+                "sfen: white has no king; positions without both kings are not supported",
+            ),
+            (
+                "9/9/9/9/9/9/9/9/9 b - 1",
+                "sfen: black has no king; positions without both kings are not supported",
+            ),
+            (
+                "4k4/9/9/9/9/9/9/9/3KK4 b - 1",
+                "sfen: black has more than one king",
+            ),
+            (
+                "4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L18Pp 1",
+                "sfen: more P than one set of pieces holds",
+            ),
+        ] {
+            let out = run_with(&format!("position sfen {sfen}\nquit\n"));
+            if cfg!(feature = "verbose1") {
+                assert_eq!(
+                    out,
+                    format!("info string position parse error: {reason}\n"),
+                    "{sfen}"
+                );
+            } else {
+                assert_eq!(out, "", "unexpected output: {out:?}");
+            }
         }
     }
 

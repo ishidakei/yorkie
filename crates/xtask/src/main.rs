@@ -6,7 +6,7 @@ use std::process::{Child, Command as ProcessCommand, ExitCode, Stdio};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use yorkie_state::packed_sfen::sfen_pack;
-use yorkie_state::{Position, parse_sfen, parse_usi_move};
+use yorkie_state::{Position, parse_game_sfen, parse_usi_move};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -955,8 +955,8 @@ fn parse_db(text: &str) -> Result<Vec<BookRecordSrc>, String> {
                 records.push(finalize(prev));
             }
             let sfen = sfen.trim().to_string();
-            let pos =
-                parse_sfen(sfen.as_bytes()).map_err(|e| format!("bad sfen {sfen:?}: {e:?}"))?;
+            let pos = parse_game_sfen(sfen.as_bytes())
+                .map_err(|e| format!("bad sfen {sfen:?}: {e:?}"))?;
             current = Some(Pending {
                 sfen,
                 pos,

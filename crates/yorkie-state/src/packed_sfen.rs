@@ -1,27 +1,41 @@
-//! PackedSfen — the 32-byte Huffman position encoding, ported bit-for-bit from
-//! the reference.
+//! PackedSfen — the 32-byte Huffman position encoding, bit-for-bit
+//! YaneuraOu's for every position it covers.
 //!
 //! A `.ybb` opening-book index keys positions by this exact encoding, so any
-//! single-bit divergence from the reference writer makes the index binary
-//! search miss.
+//! single-bit divergence from YaneuraOu's writer makes the index binary search
+//! miss.
 //!
 //! Bits are packed least-significant-first within each byte, bytes ascending.
 //! The serialization order is side to move, both king squares, the board in
 //! square-index order with the kings skipped, both hands in Apery order, then
 //! the "piece box" of every piece on neither the board nor in a hand. The box
-//! pads the leftover pieces, so the width is a fixed 256 bits for any position
-//! within the standard piece complement.
+//! pads the leftover pieces, so the stream is exactly 256 bits.
 //!
-//! The two kings are the only pieces whose squares are written outright, and
-//! the 256 bits budget for exactly two of them: a position missing a king needs
-//! one more board bit than fits, so it has no encoding here, and the decoder
-//! rejects the square value that would claim one.
+//! **A `PackedSfen` here is a position with one king a side and no more of a
+//! kind than one set of pieces holds** — the even game, every handicap, and
+//! every position a legal move leads to from one of them. The 256 bits budget
+//! for exactly that shape: both king squares are written outright, every other
+//! piece is a code in the stream. YaneuraOu also writes positions with one king
+//! or none, marking the missing king with a king-square field of 81 or 82 and
+//! growing the stream past 256 bits to make room; those forms are neither
+//! written nor read here.
 //!
-//! Every field is a whole prefix code of at most 8 bits (a run of hand or
-//! piece-box copies is up to 63), so [`sfen_pack`] appends codes from tables
-//! into 64-bit words rather than writing the stream a bit at a time.
-//! [`IncrementalPackedSfen`] keeps the same 32 bytes up to date move by move,
-//! forwards and backwards, without re-encoding.
+//! The writer, [`sfen_pack`], takes the shape for granted and checks nothing:
+//! a position reaches it only through [`check_game_position`], where a
+//! position from outside the engine is refused when it lacks the shape, or by
+//! legal moves from such a position. The reader,
+//! [`position_from_packed_sfen`], takes 32 bytes from anywhere, so it checks
+//! what it reads: a king-square field of 81 or more is refused as a missing
+//! king, and a stream that runs past its 256 bits or holds more pieces than
+//! one set is refused too.
+//!
+//! Every field is a whole prefix code of at most 8 bits, and a run of hand or
+//! piece-box copies of one kind is at most 54 bits, so [`sfen_pack`] appends
+//! codes from tables into 64-bit words rather than writing the stream a bit at
+//! a time. [`IncrementalPackedSfen`] keeps the same 32 bytes up to date move by
+//! move, forwards and backwards, without re-encoding.
+//!
+//! [`check_game_position`]: crate::sfen::check_game_position
 
 use core::fmt;
 
@@ -46,9 +60,9 @@ mod measure;
 /// Length in bytes of a [`PackedSfen`].
 pub const PACKED_SFEN_LEN: usize = 32;
 
-/// Width in bits of a [`PackedSfen`]: the encoding is exactly this long for
-/// every position it can represent, so it doubles as the end-of-stream mark
-/// that terminates the hand and piece-box run.
+/// Width in bits of a [`PackedSfen`]: the stream is exactly this long, so it
+/// doubles as the end-of-stream mark that terminates the hand and piece-box
+/// run.
 const PACKED_SFEN_BITS: usize = PACKED_SFEN_LEN * 8;
 
 /// Widest board code in the Huffman table.
@@ -57,13 +71,13 @@ const MAX_BOARD_CODE_BITS: u32 = 6;
 /// Widest hand code — a board code with its low bit dropped.
 const MAX_HAND_CODE_BITS: u32 = MAX_BOARD_CODE_BITS - 1;
 
-/// A shogi position packed into 32 bytes.
+/// A shogi position with one king a side packed into 32 bytes.
 ///
 /// The encoding does **not** cover the game ply, so two positions differing
 /// only in ply pack to identical bytes.
 pub type PackedSfen = [u8; PACKED_SFEN_LEN];
 
-/// Piece kinds in the reference's Apery order (`to_apery_pieces[]`), which
+/// Piece kinds in YaneuraOu's Apery order (`to_apery_pieces[]`), which
 /// [`PieceKind`]'s discriminants already follow.
 const HAND_ORDER: [PieceKind; 7] = [
     PieceKind::Pawn,
@@ -77,43 +91,6 @@ const HAND_ORDER: [PieceKind; 7] = [
 
 /// Starting piece-box counts. A king is never boxed.
 const PIECE_BOX_START: [i32; 7] = [18, 4, 4, 4, 4, 2, 2];
-
-/// LSB-first bit reader over the fixed 32-byte buffer.
-struct BitReader<'a> {
-    data: &'a PackedSfen,
-    cursor: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a PackedSfen) -> Self {
-        Self { data, cursor: 0 }
-    }
-
-    #[inline]
-    fn read_one_bit(&mut self) -> Result<bool, PackedSfenError> {
-        if self.cursor >= PACKED_SFEN_BITS {
-            return Err(PackedSfenError::StreamOverrun);
-        }
-        let bit = (self.data[self.cursor / 8] >> (self.cursor & 7)) & 1;
-        self.cursor += 1;
-        Ok(bit != 0)
-    }
-
-    fn read_n_bit(&mut self, n: u32) -> Result<u32, PackedSfenError> {
-        let mut value = 0;
-        for i in 0..n {
-            if self.read_one_bit()? {
-                value |= 1 << i;
-            }
-        }
-        Ok(value)
-    }
-
-    #[inline]
-    fn at_end(&self) -> bool {
-        self.cursor >= PACKED_SFEN_BITS
-    }
-}
 
 /// The on-board and hand Huffman code of a raw piece kind (`huffman_table[]`).
 const fn huffman_board(kind: PieceKind) -> (u32, u32) {
@@ -172,10 +149,32 @@ impl Code {
     }
 }
 
+/// The empty square's code.
+const EMPTY: Code = Code { bits: 0, len: 1 };
+
 /// The table index of a piece: kind, then the promotion flag in bit 3 and the
-/// colour in bit 4.
+/// colour in bit 4. Every value is below 32, which the compiler sees from the
+/// types of the three fields.
+#[inline(always)]
 const fn piece_index(piece: Piece) -> usize {
-    piece.kind as usize | (piece.promoted as usize) << 3 | (piece.color as usize) << 4
+    piece.kind.index() | (piece.promoted as usize) << 3 | piece.color.index() << 4
+}
+
+/// The table index of an empty square: a promoted black king's, which no piece
+/// has.
+const EMPTY_INDEX: usize = piece_index(Piece {
+    kind: PieceKind::King,
+    color: Color::Black,
+    promoted: true,
+});
+
+/// The table index of a square's content.
+#[inline(always)]
+const fn square_index(content: Option<Piece>) -> usize {
+    match content {
+        Some(piece) => piece_index(piece),
+        None => EMPTY_INDEX,
+    }
 }
 
 const HAND_ORDER_KINDS: usize = HAND_ORDER.len();
@@ -214,8 +213,9 @@ const fn piece_box_code(kind: PieceKind) -> Code {
     }
 }
 
-/// The board code of every [`piece_index`]; kings, promoted golds and the
-/// unused indices keep the zero-length entry.
+/// The board code of every [`square_index`]: the empty square's at
+/// [`EMPTY_INDEX`], and a zero-length entry for a king — whose square is
+/// written in the header instead — and for the indices no piece takes.
 const BOARD_CODES: [Code; 32] = {
     let mut t = [Code::NONE; 32];
     let mut k = 0;
@@ -230,6 +230,27 @@ const BOARD_CODES: [Code; 32] = {
                 t[piece_index(promoted)] = board_code(kind, true, color);
             }
             c += 1;
+        }
+        k += 1;
+    }
+    t[EMPTY_INDEX] = EMPTY;
+    t
+};
+
+/// What a square's content adds to the per-kind piece count of
+/// [`pack_words`]: one in the kind's byte for a piece other than a king,
+/// nothing for a king or an empty square.
+const PIECE_COUNT_STEP: [u64; 32] = {
+    let mut t = [0; 32];
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        let kind = HAND_ORDER[k];
+        let mut i = 0;
+        while i < 32 {
+            if i & 7 == kind.index() && !(kind.index() == PieceKind::Gold.index() && i & 8 != 0) {
+                t[i] = 1 << (8 * kind.index());
+            }
+            i += 1;
         }
         k += 1;
     }
@@ -259,6 +280,42 @@ const PIECE_BOX_CODES: [Code; HAND_ORDER_KINDS] = {
     t
 };
 
+/// `c` repeated from bit 0 up, as many whole copies as 64 bits hold. The low
+/// `n · len` bits are a run of `n` copies.
+const fn repeated(c: Code) -> u64 {
+    let len = c.len as u32;
+    let mut v = 0;
+    let mut at = 0;
+    while at + len <= 64 {
+        v |= (c.bits as u64) << at;
+        at += len;
+    }
+    v
+}
+
+/// [`HAND_CODES`], each [`repeated`].
+const HAND_RUNS: [[u64; HAND_ORDER_KINDS]; 2] = {
+    let mut t = [[0; HAND_ORDER_KINDS]; 2];
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        t[0][k] = repeated(HAND_CODES[0][k]);
+        t[1][k] = repeated(HAND_CODES[1][k]);
+        k += 1;
+    }
+    t
+};
+
+/// [`PIECE_BOX_CODES`], each [`repeated`].
+const PIECE_BOX_RUNS: [u64; HAND_ORDER_KINDS] = {
+    let mut t = [0; HAND_ORDER_KINDS];
+    let mut k = 0;
+    while k < HAND_ORDER_KINDS {
+        t[k] = repeated(PIECE_BOX_CODES[k]);
+        k += 1;
+    }
+    t
+};
+
 /// [`PIECE_BOX_START`] as one byte per kind, the layout of [`kind_counts`].
 const PIECE_BOX_START_BYTES: u64 = {
     let mut v = 0;
@@ -277,24 +334,33 @@ fn kind_counts(hand: &Hand) -> u64 {
     u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], 0])
 }
 
-/// LSB-first writer of whole codes into four 64-bit words. A full word is
-/// stored once; every bit past 256 lands in a fifth word that is thrown away,
-/// so an over-populated position truncates exactly as the bit-by-bit writer
-/// does.
+/// A run of `n` copies of the code `len` bits wide whose [`repeated`] form is
+/// `pattern`, and its width. A run is at most 18 pawns of 3 bits, so the width
+/// stays below 64.
+#[inline(always)]
+fn run(pattern: u64, len: u8, n: u8) -> (u64, u32) {
+    let width = u32::from(n) * u32::from(len);
+    debug_assert!(width < 64);
+    (pattern & ((1 << width) - 1), width)
+}
+
+/// LSB-first writer of whole codes into the four 64-bit words of the stream.
+/// A full word is stored once.
 struct CodeWriter {
-    out: [u64; 5],
+    out: [u64; 4],
     acc: u64,
     fill: u32,
     word: usize,
 }
 
 impl CodeWriter {
+    /// The writer with the `len` low bits of `bits` already in it.
     #[inline(always)]
-    fn new() -> Self {
+    fn new(bits: u64, len: u32) -> Self {
         Self {
-            out: [0; 5],
-            acc: 0,
-            fill: 0,
+            out: [0; 4],
+            acc: bits,
+            fill: len,
             word: 0,
         }
     }
@@ -306,7 +372,9 @@ impl CodeWriter {
         self.acc |= bits << self.fill;
         self.fill += len;
         if self.fill >= 64 {
-            self.out[self.word.min(4)] = self.acc;
+            // The stream is 256 bits, so this fills four words and no more:
+            // the mask says so to the compiler, which cannot see it.
+            self.out[self.word & 3] = self.acc;
             self.word += 1;
             self.fill -= 64;
             // The bits of `bits` that did not fit; nothing when `fill` is 0.
@@ -319,31 +387,16 @@ impl CodeWriter {
         self.put(u64::from(c.bits), u32::from(c.len));
     }
 
-    /// `n` copies of `c`, as few appends as fit 63 bits.
+    /// The four words. The last code ended the fourth word exactly, so all
+    /// four are stored.
     #[inline(always)]
-    fn put_repeated(&mut self, c: Code, n: u8) {
-        let len = u32::from(c.len);
-        let per = 63 / len;
-        let mut left = u32::from(n);
-        while left > 0 {
-            let k = left.min(per);
-            let mut bits = 0u64;
-            for i in 0..k {
-                bits |= u64::from(c.bits) << (i * len);
-            }
-            self.put(bits, k * len);
-            left -= k;
-        }
-    }
-
-    fn bits_written(&self) -> usize {
-        self.word * 64 + self.fill as usize
-    }
-
-    #[inline(always)]
-    fn finish(mut self) -> [u64; 4] {
-        self.out[self.word.min(4)] = self.acc;
-        [self.out[0], self.out[1], self.out[2], self.out[3]]
+    fn finish(self) -> [u64; 4] {
+        debug_assert_eq!(
+            (self.word, self.fill),
+            (4, 0),
+            "a position with one king a side and one set of pieces is 256 bits"
+        );
+        self.out
     }
 }
 
@@ -367,75 +420,114 @@ fn bytes_to_words(b: &PackedSfen) -> [u64; 4] {
     w
 }
 
-/// The king-square field: the first king of `color` in square order, or
-/// `SQ_NB` when it has none.
+/// The encoding as four little-endian words.
+///
+/// Each square's code and its share of the piece count are two table lookups by
+/// [`square_index`], a king's being an empty code and no count, and each hand
+/// or piece-box run is one masked append whatever its length, none included.
+/// Each king's square is the lowest bit of the board's set of that side's
+/// kings, a set with exactly one bit in it.
 #[inline(always)]
-fn king_field(pos: &Position, color: Color) -> u64 {
-    pos.king_square(color)
-        .map_or(Square::COUNT as u64, |sq| u64::from(sq.index()))
-}
-
-/// The encoding as four little-endian words, and how many bits it asked for.
-#[inline(always)]
-fn pack_words(pos: &Position) -> ([u64; 4], usize) {
-    let mut w = CodeWriter::new();
-    w.put(
+fn pack_words(pos: &Position) -> [u64; 4] {
+    debug_assert_eq!(crate::sfen::check_game_position(pos), Ok(()));
+    let board = pos.board();
+    let king_field = |color| {
+        u64::from(
+            board
+                .pieces_pattern(color, crate::board::pat::KING)
+                .raw()
+                .trailing_zeros(),
+        )
+    };
+    let mut w = CodeWriter::new(
         u64::from(pos.side_to_move() == Color::White)
-            | king_field(pos, Color::Black) << 1
-            | king_field(pos, Color::White) << 8,
+            | king_field(Color::Black) << 1
+            | king_field(Color::White) << 8,
         15,
     );
 
     // One byte per kind: at most 79 on the board plus 36 in the hands.
     let mut counts = 0u64;
-    for square in pos.board().squares() {
-        match square {
-            None => w.put(0, 1),
-            Some(p) if p.kind == PieceKind::King => {}
-            Some(p) => {
-                w.put_code(BOARD_CODES[piece_index(*p)]);
-                counts += 1 << (8 * p.kind.index());
-            }
-        }
+    for &content in board.squares() {
+        let i = square_index(content);
+        w.put_code(BOARD_CODES[i]);
+        counts += PIECE_COUNT_STEP[i];
     }
 
     for (c, color) in [Color::Black, Color::White].into_iter().enumerate() {
         let hand = pos.hand(color);
         counts += kind_counts(hand);
-        for (k, kind) in HAND_ORDER.into_iter().enumerate() {
-            let n = hand.count(kind);
-            if n > 0 {
-                w.put_repeated(HAND_CODES[c][k], n);
-            }
+        let held = hand.counts();
+        for k in 0..HAND_ORDER_KINDS {
+            let (bits, width) = run(HAND_RUNS[c][k], HAND_CODES[c][k].len, held[k]);
+            w.put(bits, width);
         }
     }
 
-    if counts != PIECE_BOX_START_BYTES {
-        for (k, &start) in PIECE_BOX_START.iter().enumerate() {
-            let leftover = start - i32::from((counts >> (8 * k)) as u8);
-            if leftover > 0 {
-                w.put_repeated(PIECE_BOX_CODES[k], leftover as u8);
-            }
-        }
+    // No kind outnumbers its set, so no byte borrows from the next.
+    let boxed = PIECE_BOX_START_BYTES - counts;
+    for k in 0..HAND_ORDER_KINDS {
+        let (bits, width) = run(
+            PIECE_BOX_RUNS[k],
+            PIECE_BOX_CODES[k].len,
+            (boxed >> (8 * k)) as u8,
+        );
+        w.put(bits, width);
     }
 
-    let len = w.bits_written();
-    (w.finish(), len)
+    w.finish()
 }
 
-/// Pack a [`Position`] into its 32-byte [`PackedSfen`], bit-identical to the
-/// reference `Position::sfen_pack`.
+/// Pack a [`Position`] into its 32-byte [`PackedSfen`], bit-identical to
+/// YaneuraOu's `Position::sfen_pack`.
 ///
-/// Positions outside the piece complement (a missing king, more copies of a
-/// kind than the set holds) are packed the same way and their stream cut at
-/// bit 256, as the reference's writer cuts it.
+/// `pos` has one king a side and no more of a kind than one set of pieces
+/// holds — what [`check_game_position`] admits, and every position legal moves
+/// lead to from one it admitted. Nothing here checks it; a debug build
+/// asserts it.
+///
+/// [`check_game_position`]: crate::sfen::check_game_position
 pub fn sfen_pack(pos: &Position) -> PackedSfen {
-    let (words, len) = pack_words(pos);
-    debug_assert_eq!(
-        len, PACKED_SFEN_BITS,
-        "packed sfen must be exactly 256 bits for a legal position"
-    );
-    words_to_bytes(words)
+    words_to_bytes(pack_words(pos))
+}
+
+/// LSB-first bit reader over the fixed 32-byte buffer. The bytes come from
+/// outside, and a stream holding more pieces than one set can claim more than
+/// its 256 bits, so a read past the last one is refused.
+struct BitReader<'a> {
+    data: &'a PackedSfen,
+    cursor: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a PackedSfen) -> Self {
+        Self { data, cursor: 0 }
+    }
+
+    #[inline]
+    fn read_one_bit(&mut self) -> Result<bool, PackedSfenError> {
+        if self.cursor >= PACKED_SFEN_BITS {
+            return Err(PackedSfenError::StreamOverrun);
+        }
+        let bit = (self.data[self.cursor / 8] >> (self.cursor & 7)) & 1;
+        self.cursor += 1;
+        Ok(bit != 0)
+    }
+
+    fn read_n_bit(&mut self, n: u32) -> Result<u32, PackedSfenError> {
+        let mut value = 0;
+        for i in 0..n {
+            if self.read_one_bit()? {
+                value |= 1 << i;
+            }
+        }
+        Ok(value)
+    }
+
+    #[inline]
+    fn at_end(&self) -> bool {
+        self.cursor >= PACKED_SFEN_BITS
+    }
 }
 
 /// The kind a board code identifies, if `(code, bits)` is one. Every board code
@@ -544,10 +636,10 @@ fn read_color(r: &mut BitReader) -> Result<Color, PackedSfenError> {
 /// Why a [`PackedSfen`] does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackedSfenError {
-    /// A king-square field naming no square. The two kings are budgeted for,
-    /// so the reference's "this side has no king" value 81 is rejected here
-    /// along with everything above it.
-    KingSquareOutOfRange(u32),
+    /// A king-square field naming no square: YaneuraOu marks a side that has
+    /// no king with 81 or 82 there, and this build does not support a position
+    /// without both kings. Every value from 81 up is refused the same way.
+    MissingKing { color: Color, field: u32 },
     /// Both kings on one square.
     KingSquaresCollide(u32),
     /// Bits that begin no code in the Huffman table. Both tables are complete
@@ -568,9 +660,11 @@ pub enum PackedSfenError {
 impl fmt::Display for PackedSfenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PackedSfenError::KingSquareOutOfRange(sq) => {
-                write!(f, "packed sfen: king square {sq} is not a board square")
-            }
+            PackedSfenError::MissingKing { color, field } => write!(
+                f,
+                "packed sfen: {color:?} king field {field} marks a missing king; \
+                 positions without both kings are not supported"
+            ),
             PackedSfenError::KingSquaresCollide(sq) => {
                 write!(f, "packed sfen: both kings on square {sq}")
             }
@@ -603,8 +697,14 @@ fn take_piece(remaining: &mut [i32; 7], kind: PieceKind) -> Result<(), PackedSfe
 }
 
 /// Rebuild the [`Position`] a [`PackedSfen`] encodes, the inverse of
-/// [`sfen_pack`] (the reference `Position::set_from_packed_sfen`, without its
+/// [`sfen_pack`] (YaneuraOu's `Position::set_from_packed_sfen`, without its
 /// file-flipping `mirror` argument).
+///
+/// The bytes may come from anywhere, so they are checked as they are read: a
+/// king-square field of 81 or more — YaneuraOu's mark for a missing king — is
+/// [`PackedSfenError::MissingKing`], refused before anything after it is read,
+/// and a stream that runs past its 256 bits or accounts for a different set of
+/// pieces than one is refused too.
 ///
 /// The ply is not part of the 32 bytes, so the result carries ply 1; a caller
 /// that needs the real one keeps it outside the code. Everything else — the
@@ -622,13 +722,13 @@ pub fn position_from_packed_sfen(packed: &PackedSfen) -> Result<Position, Packed
         let mut board = pos.board_mut();
 
         for color in [Color::Black, Color::White] {
-            let index = r.read_n_bit(7)?;
-            let sq = u8::try_from(index)
+            let field = r.read_n_bit(7)?;
+            let sq = u8::try_from(field)
                 .ok()
                 .and_then(Square::from_index)
-                .ok_or(PackedSfenError::KingSquareOutOfRange(index))?;
+                .ok_or(PackedSfenError::MissingKing { color, field })?;
             if board.get(sq).is_some() {
-                return Err(PackedSfenError::KingSquaresCollide(index));
+                return Err(PackedSfenError::KingSquaresCollide(field));
             }
             board.set(sq, Some(Piece::new(PieceKind::King, color)));
         }
@@ -679,8 +779,8 @@ mod tests {
     use crate::move_::Move;
     use crate::text::test_text::{parse_sfen_str as parse_sfen, sfen_string as format_sfen};
 
-    /// Parse an SFEN that may omit the trailing ply field, as the reference's
-    /// own test vectors do.
+    /// Parse an SFEN that may omit the trailing ply field, as YaneuraOu's own
+    /// test vectors do.
     fn parse(sfen: &str) -> Position {
         let with_ply = if sfen.split(' ').count() == 3 {
             format!("{sfen} 1")
@@ -734,43 +834,43 @@ mod tests {
         "4k4/3+P+P+P3/9/9/9/9/9/4K4/9 b GSNLRBrb 1",
     ];
 
-    /// Vectors transcribed from the reference's own PackedSfen unit test, whose
+    /// Vectors transcribed from YaneuraOu's own PackedSfen unit test, whose
     /// bytes came from a third implementation. They exercise the board, both
     /// hands, and the piece box.
+    const CSHOGI_VECTORS: [(&str, [u8; 32]); 4] = [
+        (
+            "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
+            [
+                89, 164, 81, 34, 12, 171, 68, 252, 44, 167, 68, 56, 94, 137, 240, 72, 132, 87, 34,
+                60, 167, 68, 56, 86, 137, 248, 88, 70, 137, 48, 188, 126,
+            ],
+        ),
+        (
+            "lns1kgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
+            [
+                89, 164, 81, 34, 12, 171, 68, 252, 44, 167, 68, 56, 94, 137, 240, 72, 4, 18, 225,
+                57, 37, 194, 177, 74, 196, 199, 50, 74, 132, 97, 191, 126,
+            ],
+        ),
+        (
+            "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGK4 w -",
+            [
+                89, 164, 81, 34, 88, 37, 226, 199, 41, 17, 188, 18, 129, 68, 120, 37, 194, 115, 74,
+                132, 99, 149, 136, 143, 101, 148, 8, 67, 106, 107, 191, 126,
+            ],
+        ),
+        (
+            "lnsgk4/9/ppppppppp/9/9/9/PPPPPPPPP/9/LNSGK4 w GBRgbr",
+            [
+                89, 36, 18, 1, 137, 128, 68, 64, 34, 144, 8, 175, 68, 120, 78, 137, 112, 172, 18,
+                97, 25, 37, 194, 112, 30, 159, 251, 252, 166, 212, 218, 90,
+            ],
+        ),
+    ];
+
     #[test]
     fn matches_reference_cshogi_vectors() {
-        let cases: [(&str, [u8; 32]); 4] = [
-            (
-                "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
-                [
-                    89, 164, 81, 34, 12, 171, 68, 252, 44, 167, 68, 56, 94, 137, 240, 72, 132, 87,
-                    34, 60, 167, 68, 56, 86, 137, 248, 88, 70, 137, 48, 188, 126,
-                ],
-            ),
-            (
-                "lns1kgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
-                [
-                    89, 164, 81, 34, 12, 171, 68, 252, 44, 167, 68, 56, 94, 137, 240, 72, 4, 18,
-                    225, 57, 37, 194, 177, 74, 196, 199, 50, 74, 132, 97, 191, 126,
-                ],
-            ),
-            (
-                "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGK4 w -",
-                [
-                    89, 164, 81, 34, 88, 37, 226, 199, 41, 17, 188, 18, 129, 68, 120, 37, 194, 115,
-                    74, 132, 99, 149, 136, 143, 101, 148, 8, 67, 106, 107, 191, 126,
-                ],
-            ),
-            (
-                "lnsgk4/9/ppppppppp/9/9/9/PPPPPPPPP/9/LNSGK4 w GBRgbr",
-                [
-                    89, 36, 18, 1, 137, 128, 68, 64, 34, 144, 8, 175, 68, 120, 78, 137, 112, 172,
-                    18, 97, 25, 37, 194, 112, 30, 159, 251, 252, 166, 212, 218, 90,
-                ],
-            ),
-        ];
-
-        for (sfen, expected) in cases {
+        for (sfen, expected) in CSHOGI_VECTORS {
             let pos = parse(sfen);
             let packed = sfen_pack(&pos);
             assert_eq!(packed, expected, "packed sfen mismatch for {sfen}");
@@ -818,38 +918,7 @@ mod tests {
     /// rebuild the positions they were transcribed for.
     #[test]
     fn reference_cshogi_vectors_decode_back() {
-        let cases: [(&str, [u8; 32]); 4] = [
-            (
-                "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
-                [
-                    89, 164, 81, 34, 12, 171, 68, 252, 44, 167, 68, 56, 94, 137, 240, 72, 132, 87,
-                    34, 60, 167, 68, 56, 86, 137, 248, 88, 70, 137, 48, 188, 126,
-                ],
-            ),
-            (
-                "lns1kgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
-                [
-                    89, 164, 81, 34, 12, 171, 68, 252, 44, 167, 68, 56, 94, 137, 240, 72, 4, 18,
-                    225, 57, 37, 194, 177, 74, 196, 199, 50, 74, 132, 97, 191, 126,
-                ],
-            ),
-            (
-                "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGK4 w -",
-                [
-                    89, 164, 81, 34, 88, 37, 226, 199, 41, 17, 188, 18, 129, 68, 120, 37, 194, 115,
-                    74, 132, 99, 149, 136, 143, 101, 148, 8, 67, 106, 107, 191, 126,
-                ],
-            ),
-            (
-                "lnsgk4/9/ppppppppp/9/9/9/PPPPPPPPP/9/LNSGK4 w GBRgbr",
-                [
-                    89, 36, 18, 1, 137, 128, 68, 64, 34, 144, 8, 175, 68, 120, 78, 137, 112, 172,
-                    18, 97, 25, 37, 194, 112, 30, 159, 251, 252, 166, 212, 218, 90,
-                ],
-            ),
-        ];
-
-        for (sfen, packed) in cases {
+        for (sfen, packed) in CSHOGI_VECTORS {
             let decoded = position_from_packed_sfen(&packed).expect("a reference vector decodes");
             // Compared through the parser rather than against the literal: the
             // vectors write a hand in a different order than `format_sfen`.
@@ -942,20 +1011,31 @@ mod tests {
         }
     }
 
-    /// The board and piece-box streams a king-square field of 81 would open —
-    /// the reference's "this side has no king" — need a 257th bit, so the
-    /// decoder turns the value away rather than reading into a stream that
-    /// cannot be there.
+    /// A king-square field of 81 or more — YaneuraOu's mark for a side with no
+    /// king is 81 or 82 — is refused as a missing king, for either side, before
+    /// anything after it is read.
     #[test]
-    fn rejects_a_king_square_off_the_board() {
-        let mut w = BitWriter::new();
-        w.write_one_bit(false);
-        w.write_n_bit(0, 7);
-        w.write_n_bit(Square::COUNT as u32, 7);
-        assert_eq!(
-            position_from_packed_sfen(&w.data),
-            Err(PackedSfenError::KingSquareOutOfRange(81))
-        );
+    fn rejects_a_missing_king() {
+        for field in [81, 82, 127] {
+            for color in [Color::Black, Color::White] {
+                let mut w = BitWriter::new();
+                w.write_one_bit(false);
+                let (black, white) = match color {
+                    Color::Black => (field, 40),
+                    Color::White => (40, field),
+                };
+                w.write_n_bit(black, 7);
+                w.write_n_bit(white, 7);
+                let err = position_from_packed_sfen(&w.data).unwrap_err();
+                assert_eq!(err, PackedSfenError::MissingKing { color, field });
+                let message = err.to_string();
+                assert!(
+                    message.contains("missing king")
+                        && message.contains("positions without both kings are not supported"),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -974,7 +1054,10 @@ mod tests {
     fn rejects_an_all_ones_buffer() {
         assert_eq!(
             position_from_packed_sfen(&[0xff; PACKED_SFEN_LEN]),
-            Err(PackedSfenError::KingSquareOutOfRange(127))
+            Err(PackedSfenError::MissingKing {
+                color: Color::Black,
+                field: 127
+            })
         );
     }
 
@@ -1001,6 +1084,40 @@ mod tests {
         let mut packed = sfen_pack(&Position::startpos());
         packed[PACKED_SFEN_LEN / 2..].fill(0);
         assert!(position_from_packed_sfen(&packed).is_err());
+    }
+
+    /// One set of pieces fills the stream to its last bit, wherever the pieces
+    /// are, so only a piece too many can run past it: here every piece but a
+    /// pawn sits in Black's hand, which ends three bits short, and a third rook
+    /// begins there.
+    #[test]
+    fn rejects_a_code_that_runs_past_the_stream() {
+        let mut w = BitWriter::new();
+        w.write_one_bit(false);
+        w.write_n_bit(0, 7);
+        w.write_n_bit(1, 7);
+        for _ in 0..Square::COUNT - 2 {
+            w.write_one_bit(false);
+        }
+        for (kind, n) in [
+            (PieceKind::Rook, 2),
+            (PieceKind::Bishop, 2),
+            (PieceKind::Gold, 4),
+            (PieceKind::Silver, 4),
+            (PieceKind::Knight, 4),
+            (PieceKind::Lance, 4),
+            (PieceKind::Pawn, 17),
+        ] {
+            for _ in 0..n {
+                write_hand_piece(&mut w, kind, Color::Black);
+            }
+        }
+        assert_eq!(w.cursor, PACKED_SFEN_BITS - 3);
+        write_hand_piece(&mut w, PieceKind::Rook, Color::Black);
+        assert_eq!(
+            position_from_packed_sfen(&w.data),
+            Err(PackedSfenError::StreamOverrun)
+        );
     }
 
     /// Whatever the bits say, the answer is a `Result`. The king squares are
