@@ -18,6 +18,8 @@
 #![cfg(feature = "verbose3")]
 
 mod common;
+#[path = "../../yorkie-search/tests/workers/mod.rs"]
+mod workers;
 
 use common::{drive, stage_configured_eval_dir};
 
@@ -142,13 +144,9 @@ fn bench_session(bench_line: &str) -> String {
 
 /// Whether the build runs `workers` workers. A `bench` of more workers than
 /// the build is configured for is refused, so a test of that many says so and
-/// does nothing there.
+/// does nothing there; the answer is recorded as every such test's is.
 fn build_runs(workers: usize) -> bool {
-    let runs = workers <= yorkie_search::worker_block::WORKER_BLOCKS;
-    if !runs {
-        eprintln!("skipping: {workers} workers need a build configured for {workers}");
-    }
-    runs
+    workers::build_runs(workers)
 }
 
 #[cfg_attr(miri, ignore)]

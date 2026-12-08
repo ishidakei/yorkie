@@ -4443,10 +4443,31 @@ mod tests {
     /// Whether this build runs a pool of `workers`. A test that needs more
     /// workers than the build is configured for says so and does nothing: no
     /// pool is larger than the build's, in a test either.
+    ///
+    /// The answer is also appended to the file `YORKIE_WORKER_NEED_LOG` names,
+    /// when it names one, so that a test skipped here is seen running in a
+    /// build of more workers: one tab-separated line of package, test binary,
+    /// test, workers needed, workers built, and `ran` or `skipped`.
     fn build_runs(workers: usize) -> bool {
+        use std::io::Write;
         let runs = workers <= POOL_CAPACITY;
         if !runs {
             eprintln!("skipping: needs {workers} workers, this build runs {POOL_CAPACITY}");
+        }
+        if let Some(path) = std::env::var_os("YORKIE_WORKER_NEED_LOG") {
+            let line = format!(
+                "{}\t{}\t{}\t{workers}\t{POOL_CAPACITY}\t{}\n",
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_CRATE_NAME"),
+                std::thread::current().name().unwrap_or("?"),
+                if runs { "ran" } else { "skipped" },
+            );
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(line.as_bytes()))
+                .unwrap_or_else(|e| panic!("cannot record a worker need in {path:?}: {e}"));
         }
         runs
     }

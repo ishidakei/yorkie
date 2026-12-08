@@ -16,6 +16,7 @@ use yorkie_search::defer::BusyTable;
 use yorkie_search::{QSearch, SearchControl, TallySlot, WorkerResult, generate_root_moves};
 mod serial;
 mod text_str;
+mod workers;
 
 #[cfg(not(feature = "tt-entry16"))]
 use text_str::format_usi_move;
@@ -124,17 +125,6 @@ fn one_worker_with_defer_on_matches_the_fixtures() {
 
 static SLOTS: [TallySlot; 2] = [TallySlot::new(), TallySlot::new()];
 
-/// Whether the build runs two workers: a worker's tables are in its block of
-/// the build's static storage, and a build has a block per configured worker.
-/// A test of two workers in a build of one says so and does nothing.
-fn build_runs_two_workers() -> bool {
-    let runs = yorkie_search::worker_block::WORKER_BLOCKS >= 2;
-    if !runs {
-        eprintln!("skipping: two workers need a build configured for two");
-    }
-    runs
-}
-
 /// Worker `index`'s histories, in that worker's block.
 fn worker_histories(index: usize) -> yorkie_search::WorkerHistories {
     let worker = yorkie_search::worker_block::WorkerIndex::new(index)
@@ -184,7 +174,7 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
 /// leave no entry in the table; between them they enter moves.
 fn two_workers_finish_the_fixtures(switches: Switches) {
     let _search = serial::serial_search();
-    if !build_runs_two_workers() {
+    if !workers::build_runs(2) {
         return;
     }
     let Some(owned) = network() else { return };
@@ -219,7 +209,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// clock's stop takes the same path — and leaves no entry in the table.
 fn a_stopped_search_leaves_the_table_empty(switches: Switches) {
     let _search = serial::serial_search();
-    if !build_runs_two_workers() {
+    if !workers::build_runs(2) {
         return;
     }
     let Some(owned) = network() else { return };
