@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{bestmove_lines, drive, drive_bytes, stage_configured_eval_dir};
+use common::{bestmove_lines, drive, drive_bytes, serial_session, stage_configured_eval_dir};
 
 /// The two bytes a Windows code page spells `あ` with. Not valid UTF-8, which
 /// is what makes reading the line the interesting part.
@@ -25,6 +25,7 @@ const CP932_A: &[u8] = b"\x82\xa0";
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_setoption_value_that_is_not_utf8_is_read_and_readiness_still_answers() {
+    let _session = serial_session();
     stage_configured_eval_dir();
     let mut session = b"setoption name EvalDir value C:\\".to_vec();
     session.extend_from_slice(CP932_A);
@@ -43,6 +44,7 @@ fn a_setoption_value_that_is_not_utf8_is_read_and_readiness_still_answers() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_non_ascii_position_token_is_refused_like_a_malformed_one_and_the_next_go_answers() {
+    let _session = serial_session();
     stage_configured_eval_dir();
     let mut session = b"usi\nisready\nposition startpos moves ".to_vec();
     session.extend_from_slice(CP932_A);
@@ -72,6 +74,7 @@ fn a_non_ascii_position_token_is_refused_like_a_malformed_one_and_the_next_go_an
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_malformed_ascii_position_token_is_refused_the_same_way() {
+    let _session = serial_session();
     stage_configured_eval_dir();
     let out = drive("usi\nisready\nposition startpos moves zzzz\ngo\n");
     if cfg!(feature = "verbose1") {

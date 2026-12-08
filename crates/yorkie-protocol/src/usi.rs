@@ -1615,12 +1615,15 @@ mod tests {
     #[test]
     fn a_bench_thread_count_emits_the_allocation_line() {
         let _session = serial_session();
-        let out = run_with(
-            "bench 1 1 1 current movetime\n\
-             bench 1 4 1 current movetime\n\
-             bench 1 2 1 current movetime\n\
+        // As many workers as the build runs, then one, then as many again: no
+        // pool is larger than the build's.
+        let capacity = Engine::<UsiSink<Buffer>>::pool_capacity();
+        let out = run_with(&format!(
+            "bench 1 {capacity} 1 current movetime\n\
+             bench 1 1 1 current movetime\n\
+             bench 1 {capacity} 1 current movetime\n\
              quit\n",
-        );
+        ));
         // Prefix matches: the CPU list the line ends with is the host's. A
         // build that pins no worker names no CPU.
         let place = if crate::config::WORKERS_PINNED {
@@ -1628,7 +1631,12 @@ mod tests {
         } else {
             "unpinned"
         };
-        for pool in ["1 thread ", "4 threads ", "2 threads "] {
+        let most = if capacity == 1 {
+            "1 thread ".to_owned()
+        } else {
+            format!("{capacity} threads ")
+        };
+        for pool in ["1 thread ", &most] {
             assert!(
                 out.contains(&format!("info string Using {pool}{place}")),
                 "{out}"

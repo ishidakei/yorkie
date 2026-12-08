@@ -119,6 +119,24 @@ fn one_worker_with_the_spread_on_matches_the_fixtures() {
 
 static SLOTS: [TallySlot; 2] = [TallySlot::new(), TallySlot::new()];
 
+/// Whether the build runs two workers: a worker's tables are in its block of
+/// the build's static storage, and a build has a block per configured worker.
+/// A test of two workers in a build of one says so and does nothing.
+fn build_runs_two_workers() -> bool {
+    let runs = yorkie_search::worker_block::WORKER_BLOCKS >= 2;
+    if !runs {
+        eprintln!("skipping: two workers need a build configured for two");
+    }
+    runs
+}
+
+/// Worker `index`'s histories, in that worker's block.
+fn worker_histories(index: usize) -> yorkie_search::WorkerHistories {
+    let worker = yorkie_search::worker_block::WorkerIndex::new(index)
+        .expect("the build has a block for the worker");
+    yorkie_search::WorkerHistories::for_worker(worker, yorkie_search::SharedHistories::new(1))
+}
+
 /// Run two workers with the spread on over `pos` to `depth` on the shared
 /// table, each on its own thread, the way the pool runs them.
 fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
@@ -130,7 +148,7 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
     std::thread::scope(|scope| {
         let workers = [0, 1].map(|index| {
             scope.spawn(move || {
-                let mut search = QSearch::new(net);
+                let mut search = QSearch::with_histories(net, worker_histories(index));
                 search.set_best_move_tally(&SLOTS, index);
                 search.set_spread(true, 2);
                 search.run_worker(pos, generate_root_moves(pos), depth)
@@ -146,6 +164,9 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
 #[test]
 fn two_workers_with_the_spread_on_finish_the_fixtures() {
     let _search = serial::serial_search();
+    if !build_runs_two_workers() {
+        return;
+    }
     let Some(owned) = network() else { return };
     let net = owned.network();
     #[cfg(feature = "verbose1")]

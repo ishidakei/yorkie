@@ -1,5 +1,5 @@
 //! Each search worker's fixed-size tables, in one block of static storage per
-//! worker.
+//! worker, and the one way to a block.
 //!
 //! The worker count is a build setting, and so is the size of every table a
 //! worker keeps to itself, so the storage for all of them is laid out when the
@@ -7,120 +7,145 @@
 //! in the binary's BSS, stated to the assembler through
 //! [`yorkie_storage::large_page_bss!`] exactly as the transposition table's is.
 //! The region is zero at process start and occupies no bytes of the file.
+//! There is no other storage for these tables: not for a larger pool, not for
+//! a second engine in one process, not for a test. A build runs as many
+//! workers as it has blocks, and whatever needs a worker's tables — a game, a
+//! measurement, a test — takes one of those blocks.
+//!
+//! # What a block holds
+//!
+//! A block starts with the worker's search itself
+//! ([`QSearch`]), built in place there, never as a value. The
+//! search holds its tables inline: its first field is the worker's history
+//! bundle ([`Histories`]: the capture, low-ply, main, continuation-correction
+//! and continuation tables), and the search stack, the accumulator stack and
+//! the finny table are fields of it too. So inside the search every table is
+//! the search's own address — the `self` it already holds in a register — plus
+//! a constant, and no pointer to a table is stored anywhere or loaded on the
+//! way to one. After the search comes the move-picker buffers, which a search
+//! passes down its recursion as an argument, so they cannot be a field of the
+//! search they are passed beside; their address is the region's, which the
+//! linker fixed, plus the search's offset in it.
+//!
+//! The history bundle outlives each search: it stays in the block from one
+//! search to the next for as long as the block is held, and the next search
+//! is built around it. Its alignment is the large-page size, so whatever
+//! network type the search is built for, the bundle is the search's first
+//! field and sits at the start of the block.
 //!
 //! # Placement
 //!
 //! A block is [`LARGE_PAGE_ALIGN`]-aligned and its size is a whole number of
 //! large pages, so the region starts on a large-page boundary and no large page
-//! holds tables of two workers. The region is hinted for huge pages once, when
-//! the first block is claimed. Nothing writes a block until its owner does:
-//! claiming one writes nothing, and every table in it is first written by the
-//! thread that runs the worker, after that thread has been pinned. A page
-//! therefore faults in on the node of the worker that uses it, as a block the
-//! worker allocated for itself would.
+//! holds tables of two workers. Every table starts on its own
+//! [`TABLE_SPACING`](crate::history::TABLE_SPACING) boundary inside the block.
+//! The region is hinted for huge pages once, when the first block is claimed.
+//! Nothing writes a block until its owner does: claiming one writes nothing,
+//! the history bundle is written by [`WorkerHistories::fill_if_pending`], which
+//! the search runs on the worker's own thread after that thread has been
+//! pinned, and the search's own fields are written as the search is built on
+//! the same thread. A page therefore faults in on the node of the worker that
+//! uses it.
 //!
 //! # Ownership
 //!
-//! [`BlockClaim::claim`] is the one way to a block. It hands block `w` to at
-//! most one owner at a time — a second claim while the first is held is
-//! refused — and with the claim, once, the history tables carved out of it,
-//! each an ordinary `Box` over its own disjoint part of the block. The tables
-//! one search works in are lent out of the block by the claim for each search
-//! ([`BlockClaim::lend_search_tables`]), written fresh as a heap allocation
-//! for that search would have been — all but the accumulator stack, whose
-//! old contents no search can see (see [`SearchTables::acc_stack`]). The next
-//! owner of the block treats whatever it finds there as garbage to overwrite.
-//!
-//! A block is held for as long as anything over it is alive: the claim, and
-//! every box over the block. Each block keeps a count of them, set when the
-//! block is claimed, raised by each lending and lowered by dropping the claim
-//! and by freeing each box, and the block is given back only when that count
-//! reaches zero. In which order the claim and the boxes go therefore does not
-//! matter: a box kept after its claim is dropped keeps the block held, so no
-//! second claim can hand out boxes over the same memory while it lives, and a
-//! box that is leaked leaves the block held for good rather than shared.
-//!
-//! The boxes use [`WorkerAlloc`], whose `deallocate` leaves memory inside the
-//! region alone — it only lowers the count of the block the memory is in —
-//! and returns anything else to the large-page allocator. That is
-//! what lets the same table type sit either in a worker's block or on the heap:
-//! a worker whose index has no block (a measurement pool larger than the
-//! configured worker count, or a second engine in a test process) and every
-//! table a test builds on its own get heap boxes, with the code that reads them
-//! unchanged. A box is a pointer either way, so a table access compiles to the
-//! same load through the same field it always did; nothing indexes the region
-//! by worker at an access.
+//! [`WorkerHistories::claim`] is the one way to a block. Each block has one
+//! flag, raised by a claim and lowered when the [`WorkerHistories`] it
+//! returned is dropped, so a block has at most one owner at a time and a
+//! second claim while the first is held is refused. Nothing else hands out
+//! any part of a block: the search built over it is reached through the value
+//! that owns the claim ([`WorkerSearch`](crate::WorkerSearch)), and gives the
+//! claim back when it is taken apart, so a search sees no stack but its own.
 //!
 //! Under miri, which can neither assemble the region nor take its address, the
-//! region is one zeroed heap allocation made on first use and never freed.
+//! region is an ordinary `static` of the same type, zero like BSS.
 
-use std::alloc::{AllocError, Allocator, Layout, handle_alloc_error};
 use std::mem::MaybeUninit;
-use std::num::NonZeroU32;
-use std::ptr::NonNull;
-use std::sync::Once;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use yorkie_eval::FinnyCache;
-use yorkie_storage::{LARGE_PAGE_ALIGN, LargePageAlloc, Zeroable};
+use yorkie_storage::LARGE_PAGE_ALIGN;
 
-use crate::history::{
-    ButterflyTable, CONT_PLANES, CaptureTable, ContCorrTable, LowPlyTable, PieceToHistory,
-};
+use crate::history::{SharedHistories, Spaced};
 use crate::movepick::PickerScratch;
-use crate::qsearch::{
-    ACC_LEN, AccSlot, AccStack, MAX_PLY, PICKER_SCRATCH_LEN, PickerStack, STACK_LEN, SearchStack,
-};
-use crate::update::SearchStackCell;
+use crate::qsearch::{MAX_PLY, PLY_RANGE, PickerStack, QSearch, STACK_LEN, SearchStack};
+use crate::update::{Histories, SearchStackCell};
 
 /// Blocks in the region: one per worker the build is configured for.
 pub const WORKER_BLOCKS: usize = crate::config::THREADS as usize;
 
 const _: () = assert!(WORKER_BLOCKS >= 1);
 
-/// One worker's tables, each at a fixed offset on a 64 KiB boundary
-/// (see `Spaced`).
+/// The number of values a [`WorkerIndex`] can hold: every `u16`. A build is
+/// configured for at most a few thousand workers, past a byte's range.
+const WORKER_INDEX_RANGE: usize = 1 << u16::BITS;
+
+const _: () = assert!(WORKER_BLOCKS <= WORKER_INDEX_RANGE);
+
+/// The index of a worker the build has a block for: below [`WORKER_BLOCKS`].
+///
+/// A value is made by [`WorkerIndex::new`], which refuses an index the build
+/// has no block for, or is [`WorkerIndex::MAIN`], or comes from
+/// [`WorkerIndex::helpers`], which yields only indices below
+/// [`WORKER_BLOCKS`]; nothing else makes one. So a function that takes one
+/// checks no range of its own. The value is a `u16`, and the table indexed by
+/// it is as long as a `u16`'s range, so the compiler sees each access in range
+/// and emits no check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerIndex(u16);
+
+impl WorkerIndex {
+    /// Worker 0, the one every build has.
+    pub const MAIN: WorkerIndex = WorkerIndex(0);
+
+    /// Worker `index`, or `None` when the build has no block for it.
+    pub const fn new(index: usize) -> Option<WorkerIndex> {
+        if index < WORKER_BLOCKS {
+            // `WORKER_BLOCKS <= WORKER_INDEX_RANGE`, so the index fits.
+            Some(WorkerIndex(index as u16))
+        } else {
+            None
+        }
+    }
+
+    /// Workers `1..`, every one the build has a block for, in order.
+    pub fn helpers() -> impl Iterator<Item = WorkerIndex> {
+        // Each value is below `WORKER_BLOCKS`, which fits a `u16`.
+        (1..WORKER_BLOCKS).map(|i| WorkerIndex(i as u16))
+    }
+
+    /// The index as a number.
+    pub const fn get(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Bytes at the start of a block that the worker's search occupies.
+///
+/// The search's size does not depend on the network type it is built for
+/// beyond the network handle itself, a few bytes inside a size that is a whole
+/// number of large pages; [`QSearch`]'s placement checks, per network type,
+/// that it fits.
+pub(crate) const SEARCH_BYTES: usize = size_of::<QSearch<yorkie_eval::PtrNetwork>>();
+
+/// One worker's block: its search, tables inline, then the move-picker
+/// buffers.
 ///
 /// The type's alignment is the large-page size, so its size is rounded up to a
 /// whole number of large pages: that padding is what keeps two workers' tables
 /// off one large page.
-///
-/// The history tables and the accumulator stack are integer arrays, valid
-/// whatever bytes they hold. The search's other tables, behind `MaybeUninit`,
-/// are written fresh each time a search borrows them
-/// ([`BlockClaim::lend_search_tables`]), exactly as they were allocated fresh
-/// for each search on the heap.
 #[repr(C, align(2097152))]
 pub struct WorkerBlock {
-    finny: Spaced<MaybeUninit<FinnyCache>>,
-    stack: Spaced<MaybeUninit<SearchStack>>,
+    search: MaybeUninit<[u8; SEARCH_BYTES]>,
     picker_scratch: Spaced<MaybeUninit<PickerStack>>,
-    acc_stack: Spaced<AccStack>,
-    capture: Spaced<CaptureTable>,
-    low_ply: Spaced<LowPlyTable>,
-    main: Spaced<ButterflyTable>,
-    continuation_correction: Spaced<ContCorrTable>,
-    continuation: Spaced<[PieceToHistory; CONT_PLANES]>,
 }
 
-/// One table of a [`WorkerBlock`], started on a 64 KiB boundary.
-///
-/// The search reads and writes several of these tables at once, node after
-/// node, and the low bits of their addresses decide which cache sets they
-/// share. Packed end to end, the tables' starts fall wherever the sizes before
-/// them leave them, and with the code's alignment held fixed that measured
-/// about 1% slower in a single-thread search than the same tables each in an
-/// allocation of its own, which the global allocator starts on a 64 KiB
-/// boundary. This boundary puts them where those allocations do, and costs the
-/// block nothing: the padding fits in the large pages the block already rounds
-/// up to.
-#[repr(C, align(65536))]
-struct Spaced<T>(T);
+/// Where the move-picker buffers sit in a block.
+const PICKER_OFFSET: usize = core::mem::offset_of!(WorkerBlock, picker_scratch);
 
 const _: () = assert!(align_of::<WorkerBlock>() == 2 * 1024 * 1024);
 const _: () = assert!(align_of::<WorkerBlock>().is_multiple_of(LARGE_PAGE_ALIGN));
 const _: () = assert!(size_of::<WorkerBlock>().is_multiple_of(LARGE_PAGE_ALIGN));
-const _: () = assert!(size_of::<WorkerBlock>() > 0);
+const _: () = assert!(SEARCH_BYTES.is_multiple_of(LARGE_PAGE_ALIGN));
 
 /// The region: [`WORKER_BLOCKS`] blocks, back to back.
 #[repr(C)]
@@ -139,23 +164,20 @@ yorkie_storage::large_page_bss! {
     fn region_storage() -> *mut WorkerRegion = far "yorkie_worker_region";
 }
 
-/// The region's base under miri.
+/// The region under miri: the same type, as an ordinary `static`.
 #[cfg(miri)]
-struct MiriRegion(*mut WorkerBlock);
+struct MiriRegion(core::cell::UnsafeCell<MaybeUninit<WorkerRegion>>);
 
-// SAFETY: the pointer is only an address the claims compute blocks from; who
-// may touch a block is decided by `HOLDERS`, not by holding this.
-#[cfg(miri)]
-unsafe impl Send for MiriRegion {}
-// SAFETY: as for `Send`.
+// SAFETY: who may touch a block is decided by `OWNED`, exactly as for the
+// region in BSS; the static only gives the storage an address.
 #[cfg(miri)]
 unsafe impl Sync for MiriRegion {}
 
-/// The region's stand-in under miri, allocated on first use.
 #[cfg(miri)]
-static MIRI_REGION: std::sync::OnceLock<MiriRegion> = std::sync::OnceLock::new();
+static MIRI_REGION: MiriRegion = MiriRegion(core::cell::UnsafeCell::new(MaybeUninit::zeroed()));
 
 /// The base of the region.
+#[inline]
 fn region() -> *mut WorkerBlock {
     #[cfg(not(miri))]
     {
@@ -163,191 +185,46 @@ fn region() -> *mut WorkerBlock {
     }
     #[cfg(miri)]
     {
-        MIRI_REGION
-            .get_or_init(|| {
-                let layout = Layout::new::<WorkerRegion>();
-                // SAFETY: the layout is non-zero-sized.
-                let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-                if ptr.is_null() {
-                    handle_alloc_error(layout);
-                }
-                MiriRegion(ptr.cast())
-            })
-            .0
+        MIRI_REGION.0.get().cast()
     }
 }
 
-/// The index of the block `ptr` lies in, or `None` when it lies outside the
-/// region. Under miri a region that was never allocated contains nothing, and
-/// asking does not allocate it.
-fn block_of(ptr: NonNull<u8>) -> Option<usize> {
-    #[cfg(not(miri))]
-    let base = region().addr();
-    #[cfg(miri)]
-    let base = MIRI_REGION.get().map(|r| r.0.addr())?;
-    let offset = ptr.addr().get().checked_sub(base)?;
-    (offset < REGION_BYTES).then(|| offset / size_of::<WorkerBlock>())
-}
-
-/// What holds each block: its claim and every box over it, counted. Zero is a
-/// free block.
+/// Whether each block is held. A claim raises its block's flag with
+/// `Acquire`, and the owner lowers it with `Release` when it lets go, so the
+/// next owner sees every write the last one made.
 ///
-/// A claim takes a block by moving its count off zero with `Acquire`, and each
-/// holder lets go with a `Release` decrement. The decrements are
-/// read-modify-writes, so the one that reaches zero carries all of them, and
-/// the next claim, reading that zero, sees every write any holder made.
-static HOLDERS: [AtomicUsize; WORKER_BLOCKS] = [const { AtomicUsize::new(0) }; WORKER_BLOCKS];
+/// One flag per value a [`WorkerIndex`] can hold, so an access by one needs no
+/// check. The flags from [`WORKER_BLOCKS`] on are never touched, since no index
+/// reaches them: they are zero BSS, 64 KiB in all, whose pages past the first
+/// few are never faulted in.
+static OWNED: [AtomicBool; WORKER_INDEX_RANGE] =
+    [const { AtomicBool::new(false) }; WORKER_INDEX_RANGE];
 
-/// Boxes [`BlockClaim::claim`] carves: the fields of [`BlockTables`].
-const CARVED_BOXES: usize = 5;
+/// Whether the huge-page hint over the whole region has been given. A hint
+/// given twice says the same thing again, so a race on it costs nothing.
+static ADVISED: AtomicBool = AtomicBool::new(false);
 
-/// Boxes [`BlockClaim::lend_search_tables`] lends: the fields of
-/// [`SearchTables`].
-const LENT_BOXES: usize = 4;
-
-/// Let go of one hold on block `block`.
-fn release(block: usize) {
-    let before = HOLDERS[block].fetch_sub(1, Ordering::Release);
-    debug_assert!(before > 0, "block {block} released more often than held");
-}
-
-/// The huge-page hint over the whole region, given once.
-static ADVISED: Once = Once::new();
-
-/// The allocator behind every per-worker table's box.
+/// The move-picker buffers of the block whose search starts at `search`.
 ///
-/// It allocates from [`LargePageAlloc`], and frees there everything except
-/// memory inside the worker region, which belongs to a block rather than to an
-/// allocation and is left as it is.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WorkerAlloc;
-
-impl WorkerAlloc {
-    /// A zeroed `T` on the heap, its base on a [`LARGE_PAGE_ALIGN`] boundary.
-    /// Nothing writes the bytes, so no page is touched until the caller first
-    /// writes one.
-    pub fn zeroed<T: Zeroable>() -> Box<T, Self> {
-        let layout = Layout::new::<T>();
-        let ptr = Self
-            .allocate_zeroed(layout)
-            .unwrap_or_else(|_| handle_alloc_error(layout))
-            .cast::<T>();
-        // SAFETY: `ptr` was allocated by `WorkerAlloc` with `Layout::new::<T>()`,
-        // the layout a `Box<T>` frees with, outside the region, so it is owned
-        // by nothing else. Its bytes are zero, which `T: Zeroable` makes a
-        // valid `T`.
-        unsafe { Box::from_non_null_in(ptr, Self) }
-    }
-
-    /// A heap `T` whose value `init` writes in place, so a large value never
-    /// passes through the stack.
-    ///
-    /// # Safety
-    ///
-    /// `init` must leave a valid `T` at the pointer it is given, which is valid
-    /// for writes of one `T` and aligned for it.
-    unsafe fn new_with<T>(init: impl FnOnce(*mut T)) -> Box<T, Self> {
-        let layout = Layout::new::<T>();
-        let ptr = Self
-            .allocate(layout)
-            .unwrap_or_else(|_| handle_alloc_error(layout))
-            .cast::<T>();
-        init(ptr.as_ptr());
-        // SAFETY: `ptr` was allocated by `WorkerAlloc` with `Layout::new::<T>()`
-        // and is owned by nothing else, and the caller guarantees `init` left a
-        // valid `T` there.
-        unsafe { Box::from_non_null_in(ptr, Self) }
-    }
+/// The address is the region's plus the search's offset in it, so the pointer
+/// carries the region's provenance, not the search's: the buffers lie outside
+/// the search, and are lent down its recursion beside it.
+#[inline]
+pub(crate) fn picker_scratch_of(search: usize) -> *mut PickerStack {
+    let base = region();
+    base.cast::<u8>()
+        .wrapping_add(search - base.addr() + PICKER_OFFSET)
+        .cast()
 }
 
-// SAFETY: `allocate` and `allocate_zeroed` forward to `LargePageAlloc`, which
-// never hands out memory inside the region (the region is static storage, not
-// heap), so `deallocate` returns every block they produced to the allocator
-// that produced it, with the caller's layout, exactly as `LargePageAlloc`
-// requires. A pointer inside the region came from `BlockClaim`, which counted
-// the box it made as one of the block's holders; freeing it is not a
-// deallocation but that holder letting go, and the memory stays with the
-// block.
-unsafe impl Allocator for WorkerAlloc {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        LargePageAlloc.allocate(layout)
-    }
-
-    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        LargePageAlloc.allocate_zeroed(layout)
-    }
-
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        if let Some(block) = block_of(ptr) {
-            release(block);
-            return;
-        }
-        // SAFETY: outside the region every pointer this allocator handed out
-        // came from `LargePageAlloc` under the same layout (see the impl's
-        // safety comment), and the caller guarantees it is freed once.
-        unsafe { LargePageAlloc.deallocate(ptr, layout) }
-    }
-}
-
-/// A worker's history tables as [`BlockClaim::claim`] carves them out of its
-/// block, each a box over its own field of it. Each holds what the block was
-/// left holding: zero in a block nobody held before, the last owner's values
-/// otherwise.
-pub struct BlockTables {
-    /// `captureHistory`.
-    pub capture: Box<CaptureTable, WorkerAlloc>,
-    /// `lowPlyHistory`.
-    pub low_ply: Box<LowPlyTable, WorkerAlloc>,
-    /// `mainHistory`.
-    pub main: Box<ButterflyTable, WorkerAlloc>,
-    /// `continuationCorrectionHistory`.
-    pub continuation_correction: Box<ContCorrTable, WorkerAlloc>,
-    /// `continuationHistory`.
-    pub continuation: Box<[PieceToHistory; CONT_PLANES], WorkerAlloc>,
-}
-
-/// The tables one search works in: built fresh for every search, and kept
-/// only as long as it runs.
-pub struct SearchTables {
-    /// The search stack, every cell at its default with its `pv` reserved to
-    /// the longest line, so a PV update never grows it on the hot path.
-    pub stack: Box<SearchStack, WorkerAlloc>,
-    /// The accumulator stack: every slot zero on the heap, and as the last
-    /// search left it in a block. A search reads no slot it has not written
-    /// first — it refreshes slot 0 from the root position before anything
-    /// reads it, and derives each deeper slot whole from the one below before
-    /// the node that owns it reads it — so what a slot held before the search
-    /// is never seen, and the block lends the stack without writing it.
-    pub acc_stack: Box<AccStack, WorkerAlloc>,
-    /// The move-picker buffers, every one empty. The buffers carry their
-    /// storage inline, so this is the only block any of them costs.
-    pub picker_scratch: Box<PickerStack, WorkerAlloc>,
-    /// The finny table, every entry cold. Its feature lists stay heap vectors.
-    pub finny: Box<FinnyCache, WorkerAlloc>,
-}
-
-impl SearchTables {
-    /// Fresh tables on the heap, for a search whose histories have no block.
-    pub fn heap() -> Self {
-        // SAFETY: each writer leaves a valid value at the pointer it is given,
-        // which `new_with` makes valid for writes and aligned.
-        unsafe {
-            Self {
-                stack: WorkerAlloc::new_with(|p| write_search_stack(p)),
-                acc_stack: WorkerAlloc::new_with(|p| write_acc_stack(p)),
-                picker_scratch: WorkerAlloc::new_with(|p| write_picker_stack(p)),
-                finny: WorkerAlloc::new_with(|p| FinnyCache::write_new(p)),
-            }
-        }
-    }
-}
-
-/// Write a fresh cell into every slot of `p`.
+/// Write a fresh cell into every slot of `p`: every cell at its default, with
+/// its `pv` reserved to the longest line, so a PV update never grows it on the
+/// hot path.
 ///
 /// # Safety
 ///
 /// `p` must be valid for writes of one [`SearchStack`] and aligned for it.
-unsafe fn write_search_stack(p: *mut SearchStack) {
+pub(crate) unsafe fn write_search_stack(p: *mut SearchStack) {
     for slot in 0..STACK_LEN {
         let mut cell = SearchStackCell::default();
         cell.pv.reserve_exact(MAX_PLY as usize + 1);
@@ -357,197 +234,241 @@ unsafe fn write_search_stack(p: *mut SearchStack) {
     }
 }
 
-/// Write a zeroed, not computed slot into every slot of `p`.
-///
-/// # Safety
-///
-/// `p` must be valid for writes of one [`AccStack`] and aligned for it.
-unsafe fn write_acc_stack(p: *mut AccStack) {
-    for slot in 0..ACC_LEN {
-        // SAFETY: `slot < ACC_LEN`, so the slot is inside the storage the
-        // caller hands over.
-        unsafe { (&raw mut (*p)[slot]).write(AccSlot::new()) };
-    }
-}
-
 /// Write an empty buffer into every slot of `p`.
 ///
 /// # Safety
 ///
 /// `p` must be valid for writes of one [`PickerStack`] and aligned for it.
-unsafe fn write_picker_stack(p: *mut PickerStack) {
-    for slot in 0..PICKER_SCRATCH_LEN {
-        // SAFETY: `slot < PICKER_SCRATCH_LEN`, so the slot is inside the
-        // storage the caller hands over.
-        unsafe { (&raw mut (*p)[slot]).write(PickerScratch::new()) };
+pub(crate) unsafe fn write_picker_stack(p: *mut PickerStack) {
+    for ply in 0..PLY_RANGE {
+        // SAFETY: `ply < PLY_RANGE`, so the pair is inside the storage the
+        // caller hands over.
+        unsafe { (&raw mut (*p)[ply]).write([PickerScratch::new(), PickerScratch::new()]) };
     }
 }
 
-/// The hold on one worker's block, the one value that can lend the block's
-/// search tables.
+/// The hold on one worker's block, and through it the worker's history
+/// bundle, which persists in the block for as long as the hold does.
 ///
-/// The claim is one of the block's holders, as is every box over the block —
-/// the tables [`Self::claim`] carved and those [`Self::lend_search_tables`]
-/// lent. The block is given back when the last of them is dropped, in
-/// whichever order they go (see the module documentation).
-#[derive(Debug)]
-pub struct BlockClaim {
-    /// The worker's index plus one: a non-zero `u32`, so `Option<BlockClaim>`
-    /// is four bytes and fits in the tail of the bundle that holds it.
-    slot: NonZeroU32,
+/// The bundle is written into the block by [`Self::fill_if_pending`] — which
+/// the search runs on the worker's own thread — and is read through this value
+/// ([`Deref`](core::ops::Deref)) from then on. Until then the node-shared
+/// tables the bundle is to be attached to wait here.
+///
+/// Dropping the value drops the bundle in place and gives the block back.
+pub struct WorkerHistories {
+    /// The worker whose block this is.
+    worker: WorkerIndex,
+    /// The node-shared tables, until the bundle is written; `None` once it is.
+    pending: Option<SharedHistories>,
 }
 
-impl BlockClaim {
-    /// Hold worker `worker`'s block, and carve its tables out of it.
+impl WorkerHistories {
+    /// Hold worker `worker`'s block, its bundle to be attached to `shared`.
     ///
-    /// `None` when the build has no block for `worker`, or when the block is
-    /// still held — by an earlier claim, or by any box over it that outlives
-    /// that claim. Nothing in the block is written.
-    pub fn claim(worker: usize) -> Option<(Self, BlockTables)> {
-        let holders = HOLDERS.get(worker)?;
-        if holders
-            .compare_exchange(0, 1 + CARVED_BOXES, Ordering::Acquire, Ordering::Relaxed)
+    /// `None` when the block is held. A block has one holder at a time, and
+    /// that refusal is what the design relies on, so it is checked in every
+    /// build. Nothing in the block is written.
+    pub fn claim(worker: WorkerIndex, shared: SharedHistories) -> Option<Self> {
+        if OWNED[worker.get()]
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             return None;
         }
-        let base = region();
-        ADVISED.call_once(|| {
-            yorkie_storage::advise_huge_pages(base.addr(), REGION_BYTES);
-        });
-        // SAFETY: `worker < WORKER_BLOCKS`, so the block is inside the region.
-        let block = unsafe { base.add(worker) };
-        // SAFETY: the count just moved off zero makes this the only holder of
-        // the block — no box over it from an earlier owner is left — and the
-        // boxes are carved from distinct fields of it, so none aliases another
-        // or anything else. Each field is an array of integers, valid whatever
-        // bytes it holds — the zeros BSS starts as, or what the last owner
-        // left — and correctly aligned at its offset in an aligned block. The
-        // count already includes these boxes, and freeing one only lowers it.
-        let tables = unsafe {
-            BlockTables {
-                capture: Box::from_raw_in(&raw mut (*block).capture.0, WorkerAlloc),
-                low_ply: Box::from_raw_in(&raw mut (*block).low_ply.0, WorkerAlloc),
-                main: Box::from_raw_in(&raw mut (*block).main.0, WorkerAlloc),
-                continuation_correction: Box::from_raw_in(
-                    &raw mut (*block).continuation_correction.0,
-                    WorkerAlloc,
-                ),
-                continuation: Box::from_raw_in(&raw mut (*block).continuation.0, WorkerAlloc),
-            }
-        };
-        let slot = u32::try_from(worker + 1)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .expect("a block index fits in u32");
-        Some((Self { slot }, tables))
+        if !ADVISED.swap(true, Ordering::Relaxed) {
+            yorkie_storage::advise_huge_pages(region().addr(), REGION_BYTES);
+        }
+        Some(Self {
+            worker,
+            pending: Some(shared),
+        })
     }
 
-    /// The block's search tables, written fresh in place, for one search.
+    /// Worker `worker`'s block, which must be free: the engine asks for each
+    /// of its workers' blocks once.
+    pub fn for_worker(worker: WorkerIndex, shared: SharedHistories) -> Self {
+        Self::claim(worker, shared)
+            .unwrap_or_else(|| panic!("worker {}'s block is held", worker.get()))
+    }
+
+    /// Worker 0's block, its bundle attached to single-thread shared tables of
+    /// its own and filled on the calling thread: the bundle a measurement
+    /// searches with.
     ///
-    /// # Safety
-    ///
-    /// No box an earlier call returned may be left: each call writes the same
-    /// storage over again and hands out new boxes over it.
-    pub unsafe fn lend_search_tables(&mut self) -> SearchTables {
-        // This claim is alive, so the count is above zero and the block stays
-        // held; the new boxes join its holders before they exist.
-        HOLDERS[self.worker()].fetch_add(LENT_BOXES, Ordering::Relaxed);
-        // SAFETY: the block is this claim's alone, and the caller guarantees no
-        // earlier box over these fields is left, so writing them races and
-        // aliases nothing. Each writer leaves a valid value in its field, and
-        // the accumulator stack is integer data valid whatever bytes it holds;
-        // every field is aligned at its offset in an aligned block, and
-        // freeing one of the boxes only lowers the block's count.
-        unsafe {
-            let block = self.block();
-            let stack = (&raw mut (*block).stack.0).cast::<SearchStack>();
-            write_search_stack(stack);
-            let acc_stack = &raw mut (*block).acc_stack.0;
-            let picker_scratch = (&raw mut (*block).picker_scratch.0).cast::<PickerStack>();
-            write_picker_stack(picker_scratch);
-            let finny = (&raw mut (*block).finny.0).cast::<FinnyCache>();
-            FinnyCache::write_new(finny);
-            SearchTables {
-                stack: Box::from_raw_in(stack, WorkerAlloc),
-                acc_stack: Box::from_raw_in(acc_stack, WorkerAlloc),
-                picker_scratch: Box::from_raw_in(picker_scratch, WorkerAlloc),
-                finny: Box::from_raw_in(finny, WorkerAlloc),
-            }
+    /// Panics if the block is held, as [`Self::for_worker`] does.
+    pub fn new() -> Self {
+        let mut histories = Self::for_worker(WorkerIndex::MAIN, SharedHistories::new(1));
+        histories.fill_if_pending();
+        histories
+    }
+
+    /// Write the bundle into the block — every table at the reference
+    /// `clear()` init — unless it is there already. The search runs this on
+    /// the worker's own thread, so that thread is the block's first writer.
+    pub fn fill_if_pending(&mut self) {
+        if let Some(shared) = self.pending.take() {
+            // SAFETY: this value is the block's one owner, and the bundle's
+            // storage is the start of the block, aligned for it; nothing in
+            // the block is borrowed while no bundle has been written.
+            unsafe { Histories::write_new(self.block().cast(), shared) };
         }
     }
 
-    /// The block itself.
-    fn block(&self) -> *mut WorkerBlock {
-        // SAFETY: `worker < WORKER_BLOCKS` for every claim, so the block is
-        // inside the region.
-        unsafe { region().add(self.worker()) }
+    /// Attach the bundle to a different node's shared tables, leaving the
+    /// per-worker tables untouched. The driver calls this on a pool rebuild,
+    /// so the coordinator keeps its game-scoped tables.
+    pub fn set_shared(&mut self, shared: SharedHistories) {
+        match &mut self.pending {
+            Some(pending) => *pending = shared,
+            None => (**self).set_shared(shared),
+        }
     }
 
     /// The worker whose block this is.
-    pub fn worker(&self) -> usize {
-        self.slot.get() as usize - 1
+    pub fn worker(&self) -> WorkerIndex {
+        self.worker
+    }
+
+    /// The block itself.
+    pub(crate) fn block(&self) -> *mut WorkerBlock {
+        // SAFETY: a `WorkerIndex` is below `WORKER_BLOCKS`, so the block is
+        // inside the region.
+        unsafe { region().add(self.worker.get()) }
     }
 
     /// The `(address, byte length)` of the block, for a caller placing it: a
-    /// whole number of large pages, naming no other worker's page.
+    /// whole number of large pages, naming no other worker's page, holding
+    /// every table private to the worker. The node-shared tables are not among
+    /// them: they are placed by whoever builds them.
     pub fn backing_region(&self) -> (usize, usize) {
-        let addr = region().addr() + self.worker() * size_of::<WorkerBlock>();
-        (addr, size_of::<WorkerBlock>())
+        (self.block().addr(), size_of::<WorkerBlock>())
+    }
+
+    /// Whether the bundle has been written into the block.
+    pub(crate) fn is_filled(&self) -> bool {
+        self.pending.is_none()
     }
 }
 
-impl Drop for BlockClaim {
+impl Default for WorkerHistories {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::ops::Deref for WorkerHistories {
+    type Target = Histories;
+    fn deref(&self) -> &Histories {
+        debug_assert!(
+            self.is_filled(),
+            "a worker's histories are read once filled"
+        );
+        // SAFETY: the bundle has been written at the start of the block this
+        // value alone holds, and nothing else borrows it while this value is
+        // borrowed.
+        unsafe { &*self.block().cast::<Histories>() }
+    }
+}
+
+impl core::ops::DerefMut for WorkerHistories {
+    fn deref_mut(&mut self) -> &mut Histories {
+        debug_assert!(
+            self.is_filled(),
+            "a worker's histories are read once filled"
+        );
+        // SAFETY: as for `deref`, and the borrow of this value is exclusive.
+        unsafe { &mut *self.block().cast::<Histories>() }
+    }
+}
+
+impl Drop for WorkerHistories {
     fn drop(&mut self) {
-        release(self.worker());
+        if self.is_filled() {
+            // SAFETY: the bundle at the start of the block is valid and this
+            // value is its one owner; it is dropped once, here, and the block
+            // is free storage again after.
+            unsafe { core::ptr::drop_in_place(self.block().cast::<Histories>()) };
+        }
+        OWNED[self.worker.get()].store(false, Ordering::Release);
     }
 }
 
-/// Serialises the tests that claim blocks: a test binary run as one process
-/// runs its tests on parallel threads, and the region is the process's.
+/// Worker 0's block for the crate's own tests. Under `cargo test` and miri the
+/// tests of one process run as its threads, and the engine's constructors
+/// ([`WorkerHistories::new`], [`QSearch::new`]) claim the block or panic, so a
+/// test that searches takes its turn here: it waits while another test holds
+/// the block.
 #[cfg(test)]
-pub(crate) fn claim_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) mod turns {
+    use super::*;
+    use crate::qsearch::WorkerSearch;
+    use yorkie_eval::NetworkParams;
+
+    /// Worker 0's block, its bundle attached to `shared`, once no other test
+    /// holds it. Nothing in the block is written.
+    ///
+    /// Gives up after a minute: a test that holds the block and asks for it
+    /// again would wait forever.
+    pub(crate) fn take_block_0(shared: &SharedHistories) -> WorkerHistories {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(held) = WorkerHistories::claim(WorkerIndex::MAIN, shared.clone()) {
+                return held;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker 0's block stayed held for a minute"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// What [`WorkerHistories::new`] returns, once no other test holds the
+    /// block.
+    pub(crate) fn histories() -> WorkerHistories {
+        let mut held = take_block_0(&SharedHistories::new(1));
+        held.fill_if_pending();
+        held
+    }
+
+    /// What [`QSearch::new`] returns, once no other test holds the block.
+    pub(crate) fn search<N: NetworkParams>(net: N) -> WorkerSearch<N> {
+        let mut held = histories();
+        held.low_ply.fill(crate::history::LOW_PLY_HISTORY_FILL);
+        QSearch::with_histories(net, held)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::turns::take_block_0;
     use super::*;
 
-    /// Every table starts on a multiple of its own alignment, and the tables
-    /// do not overlap.
+    /// Every table of a search starts on its own 64 KiB boundary, and the
+    /// search and the move-picker buffers fit their block without overlap.
     #[test]
-    fn every_table_sits_at_its_alignment_without_overlap() {
-        macro_rules! span {
-            ($field:ident, $ty:ty) => {
-                (
-                    core::mem::offset_of!(WorkerBlock, $field),
-                    size_of::<$ty>(),
-                    align_of::<$ty>(),
-                )
-            };
+    fn every_table_sits_on_its_spacing_without_overlap() {
+        use crate::history::TABLE_SPACING;
+        let spans = QSearch::<yorkie_eval::PtrNetwork>::table_spans();
+        for &(name, offset, _) in &spans {
+            assert!(
+                offset.is_multiple_of(TABLE_SPACING),
+                "{name} at {offset:#x}"
+            );
         }
-        let mut spans = [
-            span!(stack, SearchStack),
-            span!(acc_stack, AccStack),
-            span!(picker_scratch, PickerStack),
-            span!(finny, FinnyCache),
-            span!(capture, CaptureTable),
-            span!(low_ply, LowPlyTable),
-            span!(main, ButterflyTable),
-            span!(continuation_correction, ContCorrTable),
-            span!(continuation, [PieceToHistory; CONT_PLANES]),
-        ];
-        for &(offset, _, align) in &spans {
-            assert!(offset.is_multiple_of(align));
+        let mut sorted = spans.to_vec();
+        sorted.sort_unstable_by_key(|&(_, offset, _)| offset);
+        for pair in sorted.windows(2) {
+            assert!(pair[0].1 + pair[0].2 <= pair[1].1, "{pair:?} overlap");
         }
-        spans.sort_unstable();
-        for pair in spans.windows(2) {
-            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
+        let (_, last, len) = sorted[sorted.len() - 1];
+        assert!(last + len <= SEARCH_BYTES);
+        const {
+            assert!(SEARCH_BYTES <= PICKER_OFFSET);
+            assert!(PICKER_OFFSET.is_multiple_of(TABLE_SPACING));
+            assert!(PICKER_OFFSET + size_of::<PickerStack>() <= size_of::<WorkerBlock>());
         }
-        let (last, len, _) = spans[spans.len() - 1];
-        assert!(last + len <= size_of::<WorkerBlock>());
     }
 
     /// The blocks tile the region: each a whole number of large pages, back
@@ -575,114 +496,43 @@ mod tests {
     }
 
     /// A held block is refused to a second claimer, a worker the build has no
-    /// block for gets none, and a block given back can be claimed again —
-    /// over the same memory, disjoint from every other worker's block.
+    /// block for gets none, and a block given back can be claimed again — at
+    /// the same address, disjoint from every other worker's block.
+    ///
+    /// `miri, ignore`: a claim carries the node-shared tables, and building
+    /// them fills every entry, which miri walks one at a time.
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn a_block_has_one_holder_at_a_time() {
-        let _lock = claim_lock();
-        let (first, tables) = BlockClaim::claim(0).expect("block 0 is free");
-        assert!(BlockClaim::claim(0).is_none(), "block 0 is already held");
-        assert!(BlockClaim::claim(WORKER_BLOCKS).is_none());
+        let shared = SharedHistories::new(1);
+        let first = take_block_0(&shared);
+        assert!(WorkerHistories::claim(WorkerIndex::MAIN, shared.clone()).is_none());
+        assert!(WorkerIndex::new(WORKER_BLOCKS).is_none());
         let (addr, len) = first.backing_region();
         assert!(addr.is_multiple_of(LARGE_PAGE_ALIGN));
         assert_eq!(len, size_of::<WorkerBlock>());
-        let at = std::ptr::from_ref(&*tables.continuation).addr();
-        assert!(at >= addr && at + size_of_val(&*tables.continuation) <= addr + len);
-        for other in (0..WORKER_BLOCKS).skip(1) {
-            let (other_claim, _other_tables) = BlockClaim::claim(other).expect("free");
-            let (o, olen) = other_claim.backing_region();
+        for other in WorkerIndex::helpers() {
+            let Some(held) = WorkerHistories::claim(other, shared.clone()) else {
+                continue;
+            };
+            let (o, olen) = held.backing_region();
             assert!(
                 o + olen <= addr || addr + len <= o,
-                "blocks 0 and {other} overlap"
+                "blocks 0 and {} overlap",
+                other.get()
             );
         }
-        drop(tables);
         drop(first);
-        let (again, _tables) = BlockClaim::claim(0).expect("block 0 was given back");
+        let again = take_block_0(&shared);
         assert_eq!(again.backing_region(), (addr, len));
     }
 
-    /// A search's tables are lent out of the block itself, those that are not
-    /// plain integer data written fresh each time, and the block can lend them
-    /// again once they are given back.
+    /// The move-picker buffers of a block lie in that block, after its search.
     #[test]
-    fn a_blocks_search_tables_are_lent_fresh_from_the_block() {
-        let _lock = claim_lock();
-        let (mut claim, _tables) = BlockClaim::claim(0).expect("block 0 is free");
-        let (addr, len) = claim.backing_region();
-        for _ in 0..2 {
-            // SAFETY: no earlier lent table is left: each round's are dropped
-            // at its end.
-            let mut lent = unsafe { claim.lend_search_tables() };
-            let inside = |at: usize, bytes: usize| at >= addr && at + bytes <= addr + len;
-            assert!(inside(
-                std::ptr::from_ref(&*lent.acc_stack).addr(),
-                size_of::<AccStack>()
-            ));
-            assert!(inside(
-                std::ptr::from_ref(&*lent.picker_scratch).addr(),
-                size_of::<PickerStack>()
-            ));
-            assert!(lent.picker_scratch.iter().all(|b| b.is_empty()));
-            for buffer in lent.picker_scratch.iter_mut() {
-                buffer.push_for_test();
-            }
-            assert!(inside(
-                std::ptr::from_ref(&*lent.stack).addr(),
-                size_of::<SearchStack>()
-            ));
-            for cell in lent.stack.iter_mut() {
-                assert_eq!(cell.static_eval, yorkie_storage::VALUE_NONE);
-                assert!(cell.pv.is_empty() && cell.pv.capacity() > MAX_PLY as usize);
-                cell.static_eval = 5;
-            }
-            assert!(inside(
-                std::ptr::from_ref(&*lent.finny).addr(),
-                size_of::<FinnyCache>()
-            ));
-        }
-    }
-
-    /// A box over the block frees nothing when dropped, and a heap box from
-    /// the same allocator frees normally.
-    #[test]
-    fn a_block_box_is_not_freed_and_a_heap_box_is() {
-        let heap = WorkerAlloc::zeroed::<[i16; 64]>();
-        assert_eq!(block_of(NonNull::from(&*heap).cast()), None);
-        drop(heap);
-    }
-
-    /// A box over the block that outlives the claim keeps the block held, so
-    /// no second claim hands out boxes over the same memory while it lives;
-    /// once the last box goes, the block can be claimed again.
-    #[test]
-    fn a_box_that_outlives_its_claim_keeps_the_block_held() {
-        let _lock = claim_lock();
-        let (mut claim, tables) = BlockClaim::claim(0).expect("block 0 is free");
-        // SAFETY: no earlier lent table is left: this is the first lending.
-        let lent = unsafe { claim.lend_search_tables() };
-        let BlockTables {
-            capture,
-            low_ply,
-            main,
-            continuation_correction,
-            continuation,
-        } = tables;
-        drop((capture, low_ply, main, continuation_correction));
-        drop(claim);
-        assert!(
-            BlockClaim::claim(0).is_none(),
-            "a carved table and the lent tables still hold block 0"
-        );
-        drop(lent);
-        assert!(
-            BlockClaim::claim(0).is_none(),
-            "the continuation table still holds block 0"
-        );
-        let addr = std::ptr::from_ref(&*continuation).addr();
-        drop(continuation);
-        let (again, _tables) = BlockClaim::claim(0).expect("nothing holds block 0");
-        let (block, len) = again.backing_region();
-        assert!(addr >= block && addr < block + len);
+    fn the_picker_buffers_lie_after_the_search_in_its_block() {
+        let block = region();
+        let at = picker_scratch_of(block.addr()).addr();
+        assert_eq!(at, block.addr() + PICKER_OFFSET);
+        assert!(at + size_of::<PickerStack>() <= block.addr() + size_of::<WorkerBlock>());
     }
 }

@@ -83,7 +83,7 @@ pub use history::{
 pub use movepick::{MovePicker, PickerScratch};
 pub use qsearch::{
     QSearch, QSearchOutcome, RootWidth, SearchControl, TallySlot, TimeControl, VALUE_INFINITE,
-    VALUE_MATE_FLAT, WorkerResult,
+    VALUE_MATE_FLAT, WorkerResult, WorkerSearch,
 };
 // The per-game evaluation noise: only a build that carries it.
 #[cfg(feature = "random")]
@@ -100,7 +100,7 @@ pub use root::{
     declaration_win, generate_root_moves, select_best_worker,
 };
 pub use update::{
-    SearchStackCell, WorkerHistories, update_all_stats, update_continuation_histories,
+    Histories, SearchStackCell, WorkerHistories, update_all_stats, update_continuation_histories,
     update_correction_history, update_quiet_histories,
 };
 

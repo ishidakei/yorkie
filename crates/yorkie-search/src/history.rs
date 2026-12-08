@@ -15,10 +15,15 @@
 //! byte-identical to a per-worker copy, so single-thread node counts are
 //! unaffected by the sharing.
 //!
-//! Entries are `i16` to match the reference's `StatsEntry` width. A table is
-//! either in large-page static storage laid out when the binary is built, or
-//! on the heap through the shared huge-page allocator, mirroring the
-//! reference's `make_unique_large_page`; either affects placement only.
+//! Entries are `i16` to match the reference's `StatsEntry` width. A
+//! per-worker table holds its entries inline and is never built as a value:
+//! it exists only as part of a worker's search, which lives in that worker's
+//! block of large-page static storage (see [`crate::worker_block`]). So an
+//! entry's address is the search's own address plus a constant, and nothing
+//! on the way to it is loaded from memory.
+//!
+//! Each per-worker table type is aligned to [`TABLE_SPACING`], which is what
+//! starts every one of them on its own 64 KiB boundary inside the block.
 //!
 //! Three of the update methods carry `#[inline(always)]`. Their caller is the
 //! main search function, which is large enough that the ordinary `#[inline]`
@@ -31,23 +36,41 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI16, Ordering};
 
 use yorkie_state::{Color, Move, Piece, Square};
-use yorkie_storage::{LARGE_PAGE_ALIGN, LargePageAlloc, Zeroable};
+use yorkie_storage::{LargePageAlloc, Zeroable};
 
-use crate::worker_block::WorkerAlloc;
+/// The boundary every per-worker table starts on: the alignment of each
+/// table type below, of the search stack, the accumulator stack, the finny
+/// table and the move-picker buffers.
+///
+/// The search reads and writes several of these tables at once, node after
+/// node, and the low bits of their addresses decide which cache sets they
+/// share. Packed end to end, the tables' starts fall wherever the sizes before
+/// them leave them, and with the code's alignment held fixed that measured
+/// about 1% slower in a single-thread search than the same tables each started
+/// on a 64 KiB boundary. The padding this costs fits in the large pages a
+/// worker's block already rounds up to.
+pub const TABLE_SPACING: usize = 64 * 1024;
 
-/// The `(address, byte length)` of the large-page block behind a heap table:
-/// the table's bytes rounded up to whole large pages, which is what the
-/// allocator handed out. A table inside a worker's block is placed with the
-/// block instead (`BlockClaim::backing_region`).
-#[expect(
-    clippy::borrowed_box,
-    reason = "only a box from the large-page policy names a rounded block"
-)]
-fn heap_region<T>(table: &Box<T, WorkerAlloc>) -> (usize, usize) {
-    (
-        Box::as_ptr(table).addr(),
-        size_of::<T>().next_multiple_of(LARGE_PAGE_ALIGN),
-    )
+/// A value started on a [`TABLE_SPACING`] boundary, for a table whose own type
+/// is an array and cannot carry the alignment itself.
+#[repr(C, align(65536))]
+pub struct Spaced<T>(pub T);
+
+const _: () = assert!(align_of::<Spaced<u8>>() == TABLE_SPACING);
+
+impl<T> core::ops::Deref for Spaced<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for Spaced<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
 }
 
 /// Ask the CPU to bring the cache line holding `entry` into every cache level.
@@ -228,18 +251,11 @@ pub(crate) type CaptureTable = [[[i16; CAPTURED_NB]; SQ_NB]; PIECE_NB];
 
 /// `captureHistory[pc][to][type_of(captured)]` — the capture-ordering bonus for
 /// "moved piece `pc` captures a `captured`-type piece on square `to`".
+#[repr(C, align(65536))]
 pub struct CapturePieceToHistory {
     /// The dimensions are part of the type, so an entry's address is one
-    /// computation from the block's base and each index carries its own bound.
-    table: Box<CaptureTable, WorkerAlloc>,
-}
-
-impl Default for CapturePieceToHistory {
-    fn default() -> Self {
-        Self {
-            table: WorkerAlloc::zeroed(),
-        }
-    }
+    /// computation from the table's start and each index carries its own bound.
+    table: CaptureTable,
 }
 
 #[cfg(test)]
@@ -249,30 +265,12 @@ impl CapturePieceToHistory {
         // SAFETY: the table is plain `i16` data with no padding, so every one
         // of its bytes is initialised.
         unsafe {
-            std::slice::from_raw_parts(Box::as_ptr(&self.table).cast(), size_of_val(&*self.table))
+            std::slice::from_raw_parts((&raw const self.table).cast(), size_of_val(&self.table))
         }
     }
 }
 
 impl CapturePieceToHistory {
-    /// A fresh, zero-filled table.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The table over `table`, as it stands — a worker's block hands its
-    /// storage over unfilled.
-    pub(crate) fn over(table: Box<CaptureTable, WorkerAlloc>) -> Self {
-        Self { table }
-    }
-
-    /// The `(address, byte length)` of this table's large-page block — see
-    /// [`WorkerHistories::backing_regions`](crate::WorkerHistories::backing_regions).
-    /// The table is not zero-sized, so it always owns a block.
-    pub fn backing_region(&self) -> (usize, usize) {
-        heap_region(&self.table)
-    }
-
     /// Overwrite every entry with `v` — the reference's
     /// `captureHistory.fill(v)` (init `-731` by default).
     pub fn fill(&mut self, v: i16) {
@@ -333,17 +331,10 @@ pub(crate) type ButterflyTable = [[i16; 1 << 16]; Color::COUNT];
 /// side to move. Indexed by the low 16 bits of the packed move, which encode
 /// exactly the `(from-or-dropped-type, to)` pair the reference's `move.raw()`
 /// uses.
+#[repr(C, align(65536))]
 pub struct ButterflyHistory {
     /// Layout `[us][move16]`, both dimensions compile-time.
-    table: Box<ButterflyTable, WorkerAlloc>,
-}
-
-impl Default for ButterflyHistory {
-    fn default() -> Self {
-        Self {
-            table: WorkerAlloc::zeroed(),
-        }
-    }
+    table: ButterflyTable,
 }
 
 #[cfg(test)]
@@ -353,30 +344,12 @@ impl ButterflyHistory {
         // SAFETY: the table is plain `i16` data with no padding, so every one
         // of its bytes is initialised.
         unsafe {
-            std::slice::from_raw_parts(Box::as_ptr(&self.table).cast(), size_of_val(&*self.table))
+            std::slice::from_raw_parts((&raw const self.table).cast(), size_of_val(&self.table))
         }
     }
 }
 
 impl ButterflyHistory {
-    /// A fresh, zero-filled table.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The table over `table`, as it stands — a worker's block hands its
-    /// storage over unfilled.
-    pub(crate) fn over(table: Box<ButterflyTable, WorkerAlloc>) -> Self {
-        Self { table }
-    }
-
-    /// The `(address, byte length)` of this table's large-page block — see
-    /// [`WorkerHistories::backing_regions`](crate::WorkerHistories::backing_regions).
-    /// The table is not zero-sized, so it always owns a block.
-    pub fn backing_region(&self) -> (usize, usize) {
-        heap_region(&self.table)
-    }
-
     /// Overwrite every entry with `v` — the reference's `mainHistory.fill(v)`
     /// (init `0`).
     pub fn fill(&mut self, v: i16) {
@@ -497,17 +470,10 @@ pub const LOW_PLY_HISTORY_FILL: i16 = 105;
 /// `lowPlyHistory[ply][move]` — the near-root quiet bonus. Re-filled per `go`
 /// through [`fill`](LowPlyHistory::fill) at the root, to
 /// [`LOW_PLY_HISTORY_FILL`].
+#[repr(C, align(65536))]
 pub struct LowPlyHistory {
     /// Layout `[ply][move16]`, both dimensions compile-time.
-    table: Box<LowPlyTable, WorkerAlloc>,
-}
-
-impl Default for LowPlyHistory {
-    fn default() -> Self {
-        Self {
-            table: WorkerAlloc::zeroed(),
-        }
-    }
+    table: LowPlyTable,
 }
 
 #[cfg(test)]
@@ -517,30 +483,12 @@ impl LowPlyHistory {
         // SAFETY: the table is plain `i16` data with no padding, so every one
         // of its bytes is initialised.
         unsafe {
-            std::slice::from_raw_parts(Box::as_ptr(&self.table).cast(), size_of_val(&*self.table))
+            std::slice::from_raw_parts((&raw const self.table).cast(), size_of_val(&self.table))
         }
     }
 }
 
 impl LowPlyHistory {
-    /// A fresh, zero-filled table.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The table over `table`, as it stands — a worker's block hands its
-    /// storage over unfilled.
-    pub(crate) fn over(table: Box<LowPlyTable, WorkerAlloc>) -> Self {
-        Self { table }
-    }
-
-    /// The `(address, byte length)` of this table's large-page block — see
-    /// [`WorkerHistories::backing_regions`](crate::WorkerHistories::backing_regions).
-    /// The table is not zero-sized, so it always owns a block.
-    pub fn backing_region(&self) -> (usize, usize) {
-        heap_region(&self.table)
-    }
-
     /// Overwrite every entry with `v` — the reference's `lowPlyHistory.fill(v)`
     /// (init [`LOW_PLY_HISTORY_FILL`] per `go`).
     pub fn fill(&mut self, v: i16) {
@@ -1017,20 +965,11 @@ pub(crate) type ContCorrTable = [[[i16; SQ_NB]; PIECE_NB]; CONT_CORR_PLANES];
 /// The outer `[pc][to]` selects a *plane* — the one a search stack cell's
 /// `continuationCorrectionHistory` points at — and the inner `[pc][to]` indexes
 /// within it. [`CorrPlane::SENTINEL`] is what pre-root cells are seeded with.
+#[repr(C, align(65536))]
 pub struct ContinuationCorrectionHistory {
     /// Layout: `[plane = outer_pc*SQ_NB + outer_to][inner_pc][inner_to]`. Every
     /// dimension is fixed so each access carries a compile-time length.
-    table: Box<ContCorrTable, WorkerAlloc>,
-}
-
-impl Default for ContinuationCorrectionHistory {
-    fn default() -> Self {
-        // Huge-page-backed, zero-initialised; the compile-time dimensions are
-        // preserved by the `Box`.
-        Self {
-            table: WorkerAlloc::zeroed(),
-        }
-    }
+    table: ContCorrTable,
 }
 
 #[cfg(test)]
@@ -1040,31 +979,12 @@ impl ContinuationCorrectionHistory {
         // SAFETY: the table is plain `i16` data with no padding, so every one
         // of its bytes is initialised.
         unsafe {
-            std::slice::from_raw_parts(Box::as_ptr(&self.table).cast(), size_of_val(&*self.table))
+            std::slice::from_raw_parts((&raw const self.table).cast(), size_of_val(&self.table))
         }
     }
 }
 
 impl ContinuationCorrectionHistory {
-    /// A fresh, zero-filled table. Use [`Self::fill`] to apply the reference's
-    /// init value of `5`.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The table over `table`, as it stands — a worker's block hands its
-    /// storage over unfilled.
-    pub(crate) fn over(table: Box<ContCorrTable, WorkerAlloc>) -> Self {
-        Self { table }
-    }
-
-    /// The `(address, byte length)` of this table's large-page block — see
-    /// [`WorkerHistories::backing_regions`](crate::WorkerHistories::backing_regions).
-    /// The table is not zero-sized, so it always owns a block.
-    pub fn backing_region(&self) -> (usize, usize) {
-        heap_region(&self.table)
-    }
-
     /// Overwrite every entry with `v` — the reference fills each continuation
     /// correction plane with `6`.
     pub fn fill(&mut self, v: i16) {
@@ -1105,19 +1025,12 @@ impl ContinuationCorrectionHistory {
 ///
 /// A search stack cell's `continuationHistory` points at one such plane, and
 /// the update primitives write the current move's `[pc][to]` within it.
+#[repr(C, align(65536))]
 pub struct ContinuationHistory {
     /// Layout: `[plane][inner_pc][inner_to]`, `plane` from [`Self::plane_index`].
     /// The planes are inline, so their length is part of the type and an entry's
-    /// address is one computation from the block's base.
-    table: Box<[PieceToHistory; CONT_PLANES], WorkerAlloc>,
-}
-
-impl Default for ContinuationHistory {
-    fn default() -> Self {
-        Self {
-            table: WorkerAlloc::zeroed(),
-        }
-    }
+    /// address is one computation from the table's start.
+    table: [PieceToHistory; CONT_PLANES],
 }
 
 #[cfg(test)]
@@ -1127,33 +1040,12 @@ impl ContinuationHistory {
         // SAFETY: the table is plain `i16` data with no padding, so every one
         // of its bytes is initialised.
         unsafe {
-            std::slice::from_raw_parts(Box::as_ptr(&self.table).cast(), size_of_val(&*self.table))
+            std::slice::from_raw_parts((&raw const self.table).cast(), size_of_val(&self.table))
         }
     }
 }
 
 impl ContinuationHistory {
-    /// A fresh, zero-filled table on the heap. Use [`Self::fill`] for the
-    /// reference init.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The table over `table`, as it stands — a worker's block hands its
-    /// storage over unfilled.
-    pub(crate) fn over(table: Box<[PieceToHistory; CONT_PLANES], WorkerAlloc>) -> Self {
-        Self { table }
-    }
-
-    /// The `(address, byte length)` of this table's large-page block — see
-    /// [`WorkerHistories::backing_regions`](crate::WorkerHistories::backing_regions).
-    /// This is the big one: ~54 MiB, more than three quarters of a worker's
-    /// private footprint. The table is not zero-sized, so it always owns a
-    /// block.
-    pub fn backing_region(&self) -> (usize, usize) {
-        heap_region(&self.table)
-    }
-
     /// Overwrite every entry with `v` — the reference fills each continuation
     /// plane with `-553`.
     pub fn fill(&mut self, v: i16) {
@@ -1239,7 +1131,8 @@ mod plane_tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn the_main_history_decays_every_entry_toward_zero() {
-        let mut main = ButterflyHistory::new();
+        let mut hist = crate::worker_block::turns::histories();
+        let main = &mut hist.main;
         let up = Move::make(Square::new(4, 4).unwrap(), to(), bp());
         let wp = Piece::new(PieceKind::Pawn, Color::White);
         let down = Move::make(Square::new(4, 2).unwrap(), to(), wp);
@@ -1255,13 +1148,15 @@ mod plane_tests {
         assert_eq!(main.get(Color::White, down), 0);
     }
 
-    /// A borrowed plane is part of the table's own block, so a continuation
-    /// lookup is an offset into it and never a pointer load of its own.
+    /// A borrowed plane is part of the table itself, so a continuation lookup
+    /// is an offset into it and never a pointer load of its own.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn every_plane_lies_inside_the_tables_block() {
-        let hist = ContinuationHistory::new();
-        let (base, len) = hist.backing_region();
+    fn every_plane_lies_inside_the_table() {
+        let hist = crate::worker_block::turns::histories();
+        let hist = &hist.continuation;
+        let base = std::ptr::from_ref(hist).addr();
+        let len = size_of::<ContinuationHistory>();
         for n in [0, 1, CONT_PLANES - 1] {
             let plane = ContPlane::new(n);
             let at = hist.plane(plane) as *const PieceToHistory as usize;
@@ -1283,7 +1178,8 @@ mod plane_tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_borrowed_plane_reads_what_the_table_reads() {
-        let mut hist = ContinuationHistory::new();
+        let mut worker = crate::worker_block::turns::histories();
+        let hist = &mut worker.continuation;
         hist.fill(-523);
         let seven = ContPlane::new(7);
         let eight = ContPlane::new(8);

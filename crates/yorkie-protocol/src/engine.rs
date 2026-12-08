@@ -39,6 +39,7 @@ use std::time::Instant;
 
 use yorkie_eval::{NetworkParams, NnueError, network_file};
 use yorkie_numa::{CpuIndex, NumaIndex, NumaLayout, SysfsError, mempolicy};
+use yorkie_search::worker_block::WorkerIndex;
 use yorkie_search::{
     BookConfig, BookHit, EnteringKingConfig, Prng, QSearch, RootMove, RootWidth, SearchControl,
     SharedHistories, TallySlot, TimeControl, TimeInput, TimeManagement, VALUE_INFINITE,
@@ -455,27 +456,16 @@ struct SearchState {
 }
 
 /// The workers a pool can hold: the `threads` setting, which is the size of
-/// every pool a game runs.
+/// every pool a game runs, and the number of workers whose tables the build
+/// lays out in static storage ([`yorkie_search::worker_block::WORKER_BLOCKS`]).
 ///
-/// The measurement command carries a worker count of its own, so a build that
-/// has it (`verbose3`) holds room for `BENCH_POOL_CAPACITY` workers as well,
-/// and refuses a count beyond that. The unit tests build pools of their own
-/// sizes and get the same room.
-#[cfg(not(any(test, feature = "verbose3")))]
+/// No pool is larger, in any build: the measurement command's own worker count
+/// is refused beyond it, and a measurement of more workers is run on a build
+/// configured for that many. A unit test gets pools of at most this size too.
 const POOL_CAPACITY: usize = config::THREADS as usize;
-#[cfg(any(test, feature = "verbose3"))]
-const POOL_CAPACITY: usize = if (config::THREADS as usize) > BENCH_POOL_CAPACITY {
-    config::THREADS as usize
-} else {
-    BENCH_POOL_CAPACITY
-};
-
-/// The most workers a measurement run may ask for in a build whose own
-/// `threads` setting is smaller.
-#[cfg(any(test, feature = "verbose3"))]
-const BENCH_POOL_CAPACITY: usize = 256;
 
 const _: () = assert!(POOL_CAPACITY >= 1);
+const _: () = assert!(POOL_CAPACITY == yorkie_search::worker_block::WORKER_BLOCKS);
 
 // The flags the main loop signals a search on and the per-worker counters the
 // workers tally into. They carry no value from one search to the next, so they
@@ -1070,7 +1060,10 @@ impl<P: EngineSink> Engine<P> {
         // what the buffers are sized by is the pool, not the setting it was
         // asked for.
         let workers = pool.size();
-        let histories = Some(WorkerHistories::for_worker(0, worker_shared[0].clone()));
+        let histories = Some(WorkerHistories::for_worker(
+            WorkerIndex::MAIN,
+            worker_shared[0].clone(),
+        ));
         // The coordinator's bundle is built right here, on the command thread
         // — so place it explicitly; see `place_coordinator_histories`.
         place_coordinator_histories(histories.as_ref(), &worker_plan);
@@ -1938,7 +1931,7 @@ impl<P: EngineSink> Engine<P> {
         // back for the new one to claim.
         self.histories = None;
         self.histories = Some(WorkerHistories::for_worker(
-            0,
+            WorkerIndex::MAIN,
             self.worker_shared[0].clone(),
         ));
         // A new game draws a new evaluation-noise seed, which is what makes the
@@ -2996,7 +2989,7 @@ impl Helpers {
 /// never dispatches a job hands over none.
 fn helper_loop<N: NetworkParams>(
     net: N,
-    worker_id: usize,
+    worker: WorkerIndex,
     slot: &'static HelperSlot,
     mut shared: Option<SharedHistories>,
 ) {
@@ -3027,7 +3020,7 @@ fn helper_loop<N: NetworkParams>(
         // shared stop flag.
         let histories_in = histories.unwrap_or_else(|| {
             WorkerHistories::for_worker(
-                worker_id,
+                worker,
                 shared
                     .take()
                     .expect("the pool hands every helper it dispatches to its node's tables"),
@@ -3147,7 +3140,7 @@ impl ThreadPool {
     fn set_with_binding(&mut self, size: usize, plan: WorkerPlan, shared: &[SharedHistories]) {
         self.shutdown();
         let size = size.max(1);
-        assert!(
+        debug_assert!(
             size <= POOL_CAPACITY,
             "a pool of {size} workers is past this build's {POOL_CAPACITY}"
         );
@@ -3157,7 +3150,8 @@ impl ThreadPool {
         if low.is_some() {
             LOW_PRIORITY_OUTCOME.store(LOWERING_PENDING, Ordering::Relaxed);
         }
-        for (worker_id, slot) in (1..size).zip(&HELPER_SLOTS) {
+        for ((worker_id, worker), slot) in (1..size).zip(WorkerIndex::helpers()).zip(&HELPER_SLOTS)
+        {
             // The slot is left `Exit` by the pool that used it last.
             *slot.lock() = SlotState::Parked;
             let shared = shared.get(worker_id).cloned();
@@ -3177,7 +3171,7 @@ impl ThreadPool {
                 pin_worker(&plan, worker_id);
                 // The one place this helper's node becomes the network type its
                 // search is compiled for. Once per thread, before it parks.
-                with_eval_network!(node, |net| helper_loop(net, worker_id, slot, shared));
+                with_eval_network!(node, |net| helper_loop(net, worker, slot, shared));
             }));
         }
         self.helpers = size - 1;
@@ -3487,14 +3481,13 @@ fn table_placement(plan: &WorkerPlan) -> TablePlacement {
 ///
 /// This is the one per-worker bundle the engine does **not** build inside the
 /// worker that uses it: it is built on the command thread and only then lent to
-/// the per-`go` coordinator. Over worker 0's block of static storage nothing is
-/// written until the coordinator fills it, so binding the block here makes its
-/// pages fault in on worker 0's node. A bundle on the heap (a build with no
-/// block for worker 0, or a block already held) is filled on the command thread,
-/// so its pages are already faulted wherever the process policy put them, and no
-/// per-thread policy can move them retroactively — `mbind(MPOL_BIND |
-/// MPOL_MF_MOVE)` can, so that is what this does either way. The helpers need
-/// none of this, each building its own bundle after it has pinned itself.
+/// the per-`go` coordinator. Nothing in worker 0's block is written until the
+/// coordinator fills it, so binding the block here makes its pages fault in on
+/// worker 0's node. A block a pool rebuild finds already filled was faulted
+/// wherever the coordinator ran, and no per-thread policy can move its pages
+/// retroactively — `mbind(MPOL_BIND | MPOL_MF_MOVE)` can, so that is what this
+/// does either way. The helpers need none of this, each building its own
+/// bundle after it has pinned itself.
 ///
 /// Best-effort throughout, and run at pool-(re)build time only, outside any
 /// clock. A build that pins no worker places nothing here either.
@@ -3506,9 +3499,8 @@ fn place_coordinator_histories(histories: Option<&WorkerHistories>, plan: &Worke
         return;
     }
     let node = plan.system_node(0);
-    for (addr, len) in histories.backing_regions() {
-        mempolicy::migrate_region_to_node(addr, len, node);
-    }
+    let (addr, len) = histories.backing_region();
+    mempolicy::migrate_region_to_node(addr, len, node);
 }
 
 /// Pin the calling thread to worker `worker`'s CPU and make that CPU's node its
@@ -4441,6 +4433,28 @@ mod tests {
         Engine::new(UsiSink::new(Buffer::default()))
     }
 
+    /// Whether this build runs a pool of `workers`. A test that needs more
+    /// workers than the build is configured for says so and does nothing: no
+    /// pool is larger than the build's, in a test either.
+    fn build_runs(workers: usize) -> bool {
+        let runs = workers <= POOL_CAPACITY;
+        if !runs {
+            eprintln!("skipping: needs {workers} workers, this build runs {POOL_CAPACITY}");
+        }
+        runs
+    }
+
+    /// A pool is never larger than the build's worker count. The measurement
+    /// command refuses a larger one where it is read, so inside the engine
+    /// this is a debug build's check.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is past this build's")]
+    fn a_pool_larger_than_the_build_is_refused() {
+        let _session = serial_session();
+        let _pool = ThreadPool::new(POOL_CAPACITY + 1);
+    }
+
     /// An empty yorkie book: a header pointing the path-dependent offset table
     /// at the end of the header, then the trailer.
     fn empty_yorkie_book() -> YorkieBook {
@@ -4978,8 +4992,9 @@ mod tests {
     #[test]
     fn thread_pool_new_sizes_to_main_plus_helpers() {
         let _session = serial_session();
-        let pool = ThreadPool::new(4);
-        assert_eq!(pool.size(), 4, "4 slots = 1 main + 3 helpers");
+        let pool = ThreadPool::new(POOL_CAPACITY);
+        assert_eq!(pool.size(), POOL_CAPACITY, "1 main + the rest helpers");
+        assert_eq!(pool.helper_slots().len(), POOL_CAPACITY - 1);
         drop(pool);
         let single = ThreadPool::new(1);
         assert_eq!(single.size(), 1, "1 slot = main only, no helpers");
@@ -4992,14 +5007,18 @@ mod tests {
         // the resulting slot count here; the no-leak property is what the join
         // in `shutdown` guarantees.
         let _session = serial_session();
-        let mut pool = ThreadPool::new(2);
-        assert_eq!(pool.size(), 2);
+        let mut pool = ThreadPool::new(POOL_CAPACITY);
+        assert_eq!(pool.size(), POOL_CAPACITY);
         pool.set(1);
         assert_eq!(pool.size(), 1);
-        pool.set(4);
-        assert_eq!(pool.size(), 4);
-        pool.set(4);
-        assert_eq!(pool.size(), 4, "a same-size set still rebuilds cleanly");
+        pool.set(POOL_CAPACITY);
+        assert_eq!(pool.size(), POOL_CAPACITY);
+        pool.set(POOL_CAPACITY);
+        assert_eq!(
+            pool.size(),
+            POOL_CAPACITY,
+            "a same-size set still rebuilds cleanly"
+        );
         // Dropping the pool joins the remaining helpers.
     }
 
@@ -5008,12 +5027,12 @@ mod tests {
         // Nothing about dispatching to the helpers builds a list: every `go`
         // gets the session's own slots, as many as the pool has helpers.
         let _session = serial_session();
-        let mut pool = ThreadPool::new(3);
+        let mut pool = ThreadPool::new(POOL_CAPACITY);
         let first = pool.helper_slots();
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.len(), POOL_CAPACITY - 1);
         assert!(std::ptr::eq(first.as_ptr(), HELPER_SLOTS.as_ptr()));
-        pool.set(2);
-        assert_eq!(pool.helper_slots().len(), 1, "a rebuilt pool's helpers");
+        pool.set(1);
+        assert_eq!(pool.helper_slots().len(), 0, "a rebuilt pool's helpers");
         assert!(std::ptr::eq(
             pool.helper_slots().as_ptr(),
             HELPER_SLOTS.as_ptr()
@@ -5028,22 +5047,23 @@ mod tests {
         STOP.store(true, Ordering::Relaxed);
         PONDER_STOP.store(true, Ordering::Relaxed);
         PONDERING.store(true, Ordering::Relaxed);
-        bmc_tally(3)[2].store(9, Ordering::Relaxed);
+        let n = POOL_CAPACITY;
+        bmc_tally(n)[n - 1].store(9, Ordering::Relaxed);
         #[cfg(feature = "verbose2")]
-        node_tally(3)[1].store(9, Ordering::Relaxed);
+        node_tally(n)[n - 1].store(9, Ordering::Relaxed);
 
-        arm_search(3);
+        arm_search(n);
 
         assert!(!STOP.load(Ordering::Relaxed));
         assert!(!PONDER_STOP.load(Ordering::Relaxed));
         assert!(!PONDERING.load(Ordering::Relaxed));
         assert!(
-            bmc_tally(3).iter().all(|s| s.load(Ordering::Relaxed) == 0),
+            bmc_tally(n).iter().all(|s| s.load(Ordering::Relaxed) == 0),
             "every best-move-change counter starts at zero"
         );
         #[cfg(feature = "verbose2")]
         assert!(
-            node_tally(3).iter().all(|s| s.load(Ordering::Relaxed) == 0),
+            node_tally(n).iter().all(|s| s.load(Ordering::Relaxed) == 0),
             "every node counter starts at zero"
         );
     }
@@ -5053,7 +5073,7 @@ mod tests {
         assert_eq!(bmc_tally(1).len(), 1);
         assert_eq!(bmc_tally(POOL_CAPACITY).len(), POOL_CAPACITY);
         #[cfg(feature = "verbose2")]
-        assert_eq!(node_tally(4).len(), 4);
+        assert_eq!(node_tally(POOL_CAPACITY).len(), POOL_CAPACITY);
         assert_eq!(HELPER_SLOTS.len(), POOL_CAPACITY - 1);
     }
 
@@ -5248,7 +5268,7 @@ mod tests {
         );
     }
 
-    /// Every large-page block behind the coordinator's history tables must be
+    /// Worker 0's block, which holds the coordinator's history tables, must be
     /// governed by an `MPOL_BIND` policy naming worker 0's system node.
     ///
     /// Still meaningful on a single-node host: the *placement* answer there is
@@ -5263,21 +5283,13 @@ mod tests {
         engine.rebuild_pool();
 
         let node = engine.worker_plan.system_node(0);
-        let regions = engine
+        let region = engine
             .histories
             .as_ref()
             .expect("the coordinator bundle survives a pool rebuild")
-            .backing_regions();
-        assert!(!regions.is_empty(), "the bundle owns large-page blocks");
-        if let Some(block) = engine.histories.as_ref().and_then(|h| h.block()) {
-            assert_eq!(
-                regions,
-                vec![block.backing_region()],
-                "a bundle over worker 0's block is placed as that one block"
-            );
-        }
+            .backing_region();
 
-        for (addr, len) in regions {
+        for (addr, len) in [region] {
             let Some(policy) = mempolicy::policy_at_address(addr) else {
                 continue; // `get_mempolicy` unavailable — nothing to assert.
             };
@@ -5326,15 +5338,13 @@ mod tests {
         let mut engine = idle_engine();
         let shared = engine.worker_shared[0].clone();
         engine.histories = None;
-        let Some((addr, len)) = WorkerHistories::for_worker(0, shared.clone())
-            .block()
-            .map(|b| b.backing_region())
-        else {
-            return; // This build has no block for worker 0.
-        };
+        let before_claim = WorkerHistories::for_worker(WorkerIndex::MAIN, shared.clone());
+        let (addr, len) = before_claim.backing_region();
+        // The block is written only by a fill; one that was filled before this
+        // test has its pages resident already, and the counts below then say so.
+        drop(before_claim);
         let before = resident_pages(addr, len);
-        let mut histories = WorkerHistories::for_worker(0, shared);
-        assert!(histories.block().is_some(), "block 0 was given back");
+        let mut histories = WorkerHistories::for_worker(WorkerIndex::MAIN, shared);
         place_coordinator_histories(Some(&histories), &engine.worker_plan);
         let built = resident_pages(addr, len);
         histories.fill_if_pending();
@@ -5374,9 +5384,10 @@ mod tests {
         engine.last_game_ply = 7;
 
         // A synthetic short-circuited search that "ran" at ply 20 and hands back
-        // the book / declaration / resign carry.
-        let handle = std::thread::spawn(|| SearchState {
-            histories: WorkerHistories::new(),
+        // the book / declaration / resign carry, and the coordinator's bundle.
+        let histories = engine.histories.take().expect("the engine is idle");
+        let handle = std::thread::spawn(move || SearchState {
+            histories,
             time_state: skip_search_carry(MATE_IN_ONE),
             vote_buffers: VoteBuffers::for_pool(1),
             ponder: None,
@@ -5423,8 +5434,9 @@ mod tests {
         let mut engine = idle_engine();
         engine.previous_time_reduction = 0.42;
 
-        let handle = std::thread::spawn(|| SearchState {
-            histories: WorkerHistories::new(),
+        let histories = engine.histories.take().expect("the engine is idle");
+        let handle = std::thread::spawn(move || SearchState {
+            histories,
             time_state: Some((10, 20, Some(1.25))),
             vote_buffers: VoteBuffers::for_pool(1),
             ponder: None,
@@ -5742,15 +5754,25 @@ mod tests {
         /// two-worker search. No pool is live while a test holds the session.
         fn lone_low_helper() -> Helpers {
             Helpers {
-                slots: &HELPER_SLOTS[..1],
+                slots: std::slice::from_ref(first_helper_slot()),
                 low: Some(0),
             }
+        }
+
+        /// The first helper slot, which a build of two or more workers has.
+        fn first_helper_slot() -> &'static HelperSlot {
+            HELPER_SLOTS
+                .first()
+                .expect("the test checked the build runs a helper")
         }
 
         #[cfg_attr(miri, ignore)]
         #[test]
         fn the_second_of_two_workers_runs_at_the_lowest_priority() {
             let _session = serial_session();
+            if !build_runs(2) {
+                return;
+            }
             let own = own_nice();
             let pool = pool_with_low_priority_last(2);
             assert_eq!(
@@ -5777,6 +5799,9 @@ mod tests {
         #[test]
         fn only_the_last_worker_is_lowered() {
             let _session = serial_session();
+            if !build_runs(3) {
+                return;
+            }
             let own = own_nice();
             let pool = pool_with_low_priority_last(3);
             assert_eq!(yorkie_numa::thread_nice(helper_tid(0)), Some(own));
@@ -5826,7 +5851,10 @@ mod tests {
         #[test]
         fn a_helper_still_searching_does_not_hold_the_reply() {
             let _session = serial_session();
-            let slot = &HELPER_SLOTS[0];
+            if !build_runs(2) {
+                return;
+            }
+            let slot = first_helper_slot();
             // Dispatched, and then kept off its CPU: it never finishes.
             *slot.lock() = SlotState::Running;
             LOW_STOP.store(false, Ordering::Relaxed);
@@ -5849,7 +5877,10 @@ mod tests {
         #[test]
         fn a_helper_holding_its_lock_does_not_hold_the_reply() {
             let _session = serial_session();
-            let slot = &HELPER_SLOTS[0];
+            if !build_runs(2) {
+                return;
+            }
+            let slot = first_helper_slot();
             *slot.lock() = SlotState::Running;
             // A helper descheduled inside its slot's critical section.
             let (held_tx, held_rx) = mpsc::channel();
@@ -5877,7 +5908,10 @@ mod tests {
         #[test]
         fn a_job_the_helper_never_picked_up_is_taken_back() {
             let _session = serial_session();
-            let slot = &HELPER_SLOTS[0];
+            if !build_runs(2) {
+                return;
+            }
+            let slot = first_helper_slot();
             *slot.lock() = SlotState::Parked;
             LOW_STOP.store(true, Ordering::Relaxed);
             // No thread parks on the slot, so nothing picks the job up.
@@ -5907,7 +5941,10 @@ mod tests {
         #[test]
         fn a_new_game_waits_for_a_late_helper() {
             let _session = serial_session();
-            let slot = &HELPER_SLOTS[0];
+            if !build_runs(2) {
+                return;
+            }
+            let slot = first_helper_slot();
             *slot.lock() = SlotState::Running;
             let finisher = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));

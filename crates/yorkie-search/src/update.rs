@@ -3,7 +3,7 @@
 //! `update_continuation_histories` and `update_correction_history`.
 //!
 //! These functions are decoupled from the search body: they operate on a
-//! self-contained [`WorkerHistories`] bundle and a slice of
+//! self-contained [`Histories`] bundle and a slice of
 //! [`SearchStackCell`]s, with the reference's `(ss-N)->continuationHistory`
 //! pointers modelled as flat indices into the continuation tables. `qsearch`
 //! reconciles [`SearchStackCell`] with its live search stack and supplies the
@@ -18,7 +18,7 @@ use crate::history::{
     SharedHistories, TtMoveHistory,
 };
 use crate::params;
-use crate::worker_block::{BlockClaim, SearchTables};
+pub use crate::worker_block::WorkerHistories;
 
 // The reference `clear()` init values. Each parameter's range lies inside
 // `i16`, so the narrowing is exact.
@@ -103,19 +103,29 @@ impl SearchedList {
 /// NUMA node and reached through [`Self::shared`]. At `thread_count == 1` they
 /// are byte-identical to per-worker copies, so single-thread search is
 /// unaffected by the sharing.
-pub struct WorkerHistories {
-    /// `mainHistory[us][move.raw16]` (init `0`).
-    pub main: ButterflyHistory,
-    /// `lowPlyHistory[ply][move.raw16]`. The reference re-fills this per `go`
-    /// (to [`LOW_PLY_HISTORY_FILL`](crate::history::LOW_PLY_HISTORY_FILL)); `clear()` itself leaves it, so this bundle leaves it zero and
-    /// the per-`go` fill happens at the root.
-    pub low_ply: LowPlyHistory,
+///
+/// The tables are inline, and a bundle is never built as a value: it exists
+/// only at the start of a worker's block of static storage, written there in
+/// place by the worker's own thread ([`WorkerHistories::fill_if_pending`]) and
+/// reached through the [`WorkerHistories`] that holds the block, or as the
+/// first field of the search that runs over it. Its alignment is the
+/// large-page size, which is what makes it that first field whatever else
+/// the search holds, so a table's address is the search's own plus a constant.
+#[repr(C, align(2097152))]
+pub struct Histories {
     /// `captureHistory[pc][to][captured type]` (init `-731` by default).
     pub capture: CapturePieceToHistory,
-    /// `continuationHistory[in_check][capture][pc][to]` planes (init `-553` by default).
-    pub continuation: ContinuationHistory,
+    /// `lowPlyHistory[ply][move.raw16]`. The reference re-fills this per `go`
+    /// (to [`LOW_PLY_HISTORY_FILL`](crate::history::LOW_PLY_HISTORY_FILL));
+    /// `clear()` itself leaves it, so a new bundle zeroes it and the per-`go`
+    /// fill happens at the root.
+    pub low_ply: LowPlyHistory,
+    /// `mainHistory[us][move.raw16]` (init `0`).
+    pub main: ButterflyHistory,
     /// `continuationCorrectionHistory[pc][to]` planes (init `5`).
     pub continuation_correction: ContinuationCorrectionHistory,
+    /// `continuationHistory[in_check][capture][pc][to]` planes (init `-553` by default).
+    pub continuation: ContinuationHistory,
     /// `ttMoveHistory` — a single gravity entry (init `0`).
     pub tt_move: TtMoveHistory,
     /// The node-shared `correctionHistory` and `pawnHistory`. Every
@@ -131,199 +141,62 @@ pub struct WorkerHistories {
     /// in every search.
     #[cfg(repetition_index)]
     pub history_index: yorkie_state::HistoryIndex,
-    /// Whether the tables hold their initial fill. A bundle over a worker's
-    /// block is built without it, so that the first write to the block is its
-    /// owner's ([`Self::fill_if_pending`]).
-    ///
-    /// A `u8`, `0` or `1`, rather than a `bool`: the bundle's largest niche
-    /// would be the `bool`'s, and rustc places the field with the largest
-    /// niche first, so the search, which holds the bundle inline, would be
-    /// laid out with the bundle ahead of its stack, accumulator and finny
-    /// pointers instead of after them.
-    filled: u8,
-    /// The worker's block the tables above are carved from, or `None` when
-    /// they are on the heap. The block is given back once neither this claim
-    /// nor any box over the block is left, whichever goes last.
-    block: Option<BlockClaim>,
 }
 
-// Five large-page boxes (one pointer each: the allocator is zero-sized and the
-// layout comes from the type), the shared-table handle, and in the last word
-// the single gravity entry, the fill flag and the four-byte block claim. The
-// bundle sits inline in the search, so a wider one moves every field the
-// search lays out after it. The bundle is per-worker and reached once per
-// update, so its own lines are never contended — what a helper shares with its
-// node is the tables `shared` addresses, whose entries are atomic.
-#[cfg(not(repetition_index))]
-const _: () = assert!(size_of::<WorkerHistories>() == 48 + size_of::<SharedHistories>());
-#[cfg(repetition_index)]
+// Each table starts on its own 64 KiB boundary, in the order declared.
+const _: () = assert!(core::mem::offset_of!(Histories, capture) == 0);
 const _: () = assert!(
-    size_of::<WorkerHistories>()
-        == 48 + size_of::<SharedHistories>() + size_of::<yorkie_state::HistoryIndex>()
+    core::mem::offset_of!(Histories, continuation).is_multiple_of(crate::history::TABLE_SPACING)
 );
+const _: () = assert!(align_of::<Histories>() == yorkie_storage::LARGE_PAGE_ALIGN);
 
-impl Default for WorkerHistories {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WorkerHistories {
-    /// A fresh bundle with its own single-thread [`SharedHistories`]. The
-    /// driver's multi-thread path uses [`Self::with_shared`] instead, to hand
-    /// each worker its node's shared tables.
-    pub fn new() -> Self {
-        Self::with_shared(SharedHistories::new(1))
-    }
-
-    /// A fresh bundle of per-worker tables (reference `clear()` init) attached to
-    /// the given node-shared tables. The driver builds one [`SharedHistories`]
-    /// per NUMA node and hands each worker on that node a clone of it.
+impl Histories {
+    /// Write a fresh bundle — every per-worker table at the reference
+    /// `clear()` init, attached to `shared` — over whatever `at` holds,
+    /// without reading or dropping it.
     ///
-    /// The tables are on the heap and filled here, on the calling thread.
-    pub fn with_shared(shared: SharedHistories) -> Self {
-        let mut bundle = Self::assemble(
-            ButterflyHistory::new(),
-            LowPlyHistory::new(),
-            CapturePieceToHistory::new(),
-            ContinuationHistory::new(),
-            ContinuationCorrectionHistory::new(),
-            shared,
-            None,
-        );
-        bundle.fill_if_pending();
-        bundle
-    }
-
-    /// Worker `worker`'s bundle, over that worker's block of static storage
-    /// when the build has one for it and nobody holds it, and on the heap
-    /// (filled, as [`Self::with_shared`]'s) otherwise.
+    /// The small fields are written first, through the raw pointer, so no
+    /// reference to the bundle exists while one of them is not yet a valid
+    /// value; the tables are integer arrays, valid whatever bytes they hold,
+    /// and are filled after.
     ///
-    /// Over the block nothing is written here: the tables get their initial
-    /// fill from [`Self::fill_if_pending`], which the search runs on the
-    /// worker's own thread before it reads them, so the block's pages are first
-    /// touched there. A new owner of a block that was held before finds the
-    /// last owner's values in it, and the fill overwrites every one of them, so
-    /// the bundle starts exactly as a freshly allocated one does.
-    pub fn for_worker(worker: usize, shared: SharedHistories) -> Self {
-        let Some((claim, tables)) = BlockClaim::claim(worker) else {
-            return Self::with_shared(shared);
-        };
-        Self::assemble(
-            ButterflyHistory::over(tables.main),
-            LowPlyHistory::over(tables.low_ply),
-            CapturePieceToHistory::over(tables.capture),
-            ContinuationHistory::over(tables.continuation),
-            ContinuationCorrectionHistory::over(tables.continuation_correction),
-            shared,
-            Some(claim),
-        )
-    }
-
-    /// The bundle over the given tables, unfilled.
-    fn assemble(
-        main: ButterflyHistory,
-        low_ply: LowPlyHistory,
-        capture: CapturePieceToHistory,
-        continuation: ContinuationHistory,
-        continuation_correction: ContinuationCorrectionHistory,
-        shared: SharedHistories,
-        block: Option<BlockClaim>,
-    ) -> Self {
-        Self {
-            main,
-            low_ply,
-            capture,
-            continuation,
-            continuation_correction,
-            tt_move: TtMoveHistory::new(),
-            shared,
-            // Room for a game of a thousand plies before the root. A window of
-            // sixteen never reads the index, so it gets none.
-            #[cfg(repetition_index)]
-            history_index: if crate::config::REPETITION_LOOK_BACK == 16 {
-                yorkie_state::HistoryIndex::default()
-            } else {
-                yorkie_state::HistoryIndex::with_capacity(1024)
-            },
-            filled: 0,
-            block,
-        }
-    }
-
-    /// Give the tables their initial fill (reference `clear()` init), unless
-    /// they hold it already. Called by the search on the worker's own thread,
-    /// so a bundle over a worker's block is first written there.
-    ///
-    /// `lowPlyHistory` starts at zero, which a heap table is already; a table
-    /// in a block may hold its last owner's values, so it is zeroed there.
-    pub fn fill_if_pending(&mut self) {
-        if self.filled != 0 {
-            return;
-        }
-        self.main.fill(main_history_init());
-        self.capture.fill(capture_history_init());
-        self.continuation.fill(continuation_init());
-        self.continuation_correction
-            .fill(continuation_correction_init());
-        self.tt_move = TtMoveHistory::with_value(params::TT_MOVE_HISTORY_INIT.get() as i16);
-        if self.block.is_some() {
-            self.low_ply.fill(0);
-        }
-        self.filled = 1;
-    }
-
-    /// Fresh tables for one search: carved from the bundle's block when it
-    /// has one, on the heap otherwise.
+    /// `lowPlyHistory` is zeroed: the block may hold its last owner's values.
     ///
     /// # Safety
     ///
-    /// No table an earlier call returned may be left, since a block's search
-    /// tables are written over again for each search.
-    pub(crate) unsafe fn lend_search_tables(&mut self) -> SearchTables {
-        match &mut self.block {
-            // SAFETY: the caller's guarantee is the one the block asks for.
-            Some(block) => unsafe { block.lend_search_tables() },
-            None => SearchTables::heap(),
+    /// `at` must be valid for writes of one `Histories` and aligned for it,
+    /// and nothing else may read or write that memory while this runs.
+    pub(crate) unsafe fn write_new(at: *mut Self, shared: SharedHistories) {
+        // SAFETY: the caller hands over `at` as writable, aligned, unshared
+        // storage; each small field is written once through the raw pointer,
+        // after which every field holds a valid value (the tables are plain
+        // integers), so the reference below is to a valid bundle.
+        unsafe {
+            (&raw mut (*at).tt_move).write(TtMoveHistory::with_value(
+                params::TT_MOVE_HISTORY_INIT.get() as i16,
+            ));
+            (&raw mut (*at).shared).write(shared);
+            // Room for a game of a thousand plies before the root. A window of
+            // sixteen never reads the index, so it gets none.
+            #[cfg(repetition_index)]
+            (&raw mut (*at).history_index).write(if crate::config::REPETITION_LOOK_BACK == 16 {
+                yorkie_state::HistoryIndex::default()
+            } else {
+                yorkie_state::HistoryIndex::with_capacity(1024)
+            });
+            let bundle = &mut *at;
+            bundle.main.fill(main_history_init());
+            bundle.capture.fill(capture_history_init());
+            bundle.continuation.fill(continuation_init());
+            bundle
+                .continuation_correction
+                .fill(continuation_correction_init());
+            bundle.low_ply.fill(0);
         }
-    }
-
-    /// The worker's block this bundle is carved from, if it is.
-    pub fn block(&self) -> Option<&BlockClaim> {
-        self.block.as_ref()
-    }
-
-    /// The `(address, byte length)` of every large-page block backing this
-    /// worker's **private** tables, in declaration order.
-    ///
-    /// Exists for NUMA placement: when a bundle is built by one thread and then
-    /// handed to a worker pinned to a different node, first-touch has already
-    /// happened and only an explicit `mbind` can still move the pages. Every
-    /// block comes from the large-page allocator, so each address is 2
-    /// MiB-aligned and each length is the rounded allocation size.
-    ///
-    /// [`Self::shared`] is deliberately absent: those tables are shared by every
-    /// worker of a node and placed by whoever builds them.
-    ///
-    /// A bundle over a worker's block names the whole block instead, which
-    /// holds every one of those tables and is a whole number of large pages.
-    pub fn backing_regions(&self) -> Vec<(usize, usize)> {
-        if let Some(block) = &self.block {
-            return vec![block.backing_region()];
-        }
-        vec![
-            self.main.backing_region(),
-            self.low_ply.backing_region(),
-            self.capture.backing_region(),
-            self.continuation.backing_region(),
-            self.continuation_correction.backing_region(),
-        ]
     }
 
     /// Swap in a different node's shared tables, leaving the per-worker tables
-    /// untouched. The driver calls this on a pool rebuild so the session
-    /// (coordinator) worker keeps its game-scoped per-worker tables while picking
-    /// up freshly (re)built shared tables for its assigned node.
+    /// untouched.
     pub fn set_shared(&mut self, shared: SharedHistories) {
         self.shared = shared;
     }
@@ -407,6 +280,15 @@ impl Default for SearchStackCell {
     }
 }
 
+/// Cells in a [`StackWindow`].
+pub const WINDOW_LEN: usize = 7;
+
+/// The search-stack cells a node's history updates read: the six below the
+/// node's own cell, then its own, last. The updates take the window rather than
+/// the stack and an index into it, so every offset they read at is checked
+/// against the constant length when the code is compiled.
+pub type StackWindow = [SearchStackCell; WINDOW_LEN];
+
 /// Weights for [`update_continuation_histories`]: each entry pairs a distance
 /// back from the current cell, starting at `ss - 1`, with the weight of the
 /// plane formed there. The plane five plies back takes no update.
@@ -452,23 +334,18 @@ fn is_capture(pos: &Position, m: Move) -> bool {
 /// continuation planes of the previous plies formed with the current
 /// `(pc, to)`.
 ///
-/// `ss` is the index of the *current* cell in `stack`. The caller must ensure
-/// `ss >= 6` so `stack[ss - i]` is in range; the reference guarantees this with
-/// its `stack + 7` sentinel base.
+/// `recent` ends at the *current* cell; every distance a weight names is at
+/// most six, so the six cells below it hold each cell the walk reads.
 pub fn update_continuation_histories(
-    hist: &mut WorkerHistories,
-    stack: &[SearchStackCell],
-    ss: usize,
+    hist: &mut Histories,
+    recent: &StackWindow,
     pc: Piece,
     to: Square,
     bonus: i32,
 ) {
     let weights = conthist_bonuses();
     let multipliers = conthist_multipliers();
-    let in_check = stack[ss].in_check;
-    // Every distance a weight names is at most six, so the six cells below
-    // `ss` hold each cell the walk reads.
-    let recent = &stack[ss - 6..ss];
+    let in_check = recent[6].in_check;
     let mut positive = 0;
     for &(i, weight) in weights {
         // Only update the first 2 continuation histories if we are in check.
@@ -489,19 +366,18 @@ pub fn update_continuation_histories(
 }
 
 /// `update_quiet_histories(pos, ss, w, move, bonus)`: the reference's
-/// quiet-move heuristic bump. `ss` is the current cell index in `stack`.
+/// quiet-move heuristic bump. `recent` ends at the current cell.
 pub fn update_quiet_histories(
-    hist: &mut WorkerHistories,
+    hist: &mut Histories,
     pos: &Position,
-    stack: &[SearchStackCell],
-    ss: usize,
+    recent: &StackWindow,
     m: Move,
     bonus: i32,
 ) {
     let us = pos.side_to_move();
     hist.main.update(us, m, bonus);
 
-    let ply = stack[ss].ply;
+    let ply = recent[6].ply;
     if (ply as usize) < LOW_PLY_HISTORY_SIZE {
         hist.low_ply
             .update(ply as usize, m, bonus * params::LOW_PLY_BONUS.get() / 1024);
@@ -511,8 +387,7 @@ pub fn update_quiet_histories(
     let moved = m.moved_piece_after();
     update_continuation_histories(
         hist,
-        stack,
-        ss,
+        recent,
         moved,
         m.to_sq(),
         bonus * params::CONT_BONUS.get() / 1024,
@@ -534,16 +409,15 @@ pub fn update_quiet_histories(
 /// `update_all_stats(...)`: the post-search history-statistics update run when
 /// a best move is found.
 ///
-/// `ss` must be at least `7`, so the refutation penalty's
-/// `update_continuation_histories(ss - 1, …)` stays in range. `prior_capture`
-/// is a caller argument because this module does not model the Position's
-/// captured-piece stack.
+/// `recent` ends at the current cell and `parent` at the one below it, which
+/// the refutation penalty updates from. `prior_capture` is a caller argument
+/// because this module does not model the Position's captured-piece stack.
 #[expect(clippy::too_many_arguments)]
 pub fn update_all_stats(
-    hist: &mut WorkerHistories,
+    hist: &mut Histories,
     pos: &Position,
-    stack: &[SearchStackCell],
-    ss: usize,
+    recent: &StackWindow,
+    parent: &StackWindow,
     best_move: Move,
     prev_sq: Option<Square>,
     quiets_searched: &[Option<Move>],
@@ -553,7 +427,7 @@ pub fn update_all_stats(
     prior_capture: bool,
 ) {
     let moved_piece = best_move.moved_piece_after();
-    let prev = &stack[ss - 1];
+    let prev = &recent[5];
 
     let mut bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
         .min(params::STAT_BONUS_MAX.get())
@@ -574,8 +448,7 @@ pub fn update_all_stats(
         update_quiet_histories(
             hist,
             pos,
-            stack,
-            ss,
+            recent,
             best_move,
             bonus * params::QUIET_BONUS_SCALE.get() / 1024,
         );
@@ -584,7 +457,7 @@ pub fn update_all_stats(
         let mut actual_malus = malus * params::QUIET_MALUS_SCALE.get() / 1024;
         for mv in quiets_searched.iter().flatten() {
             actual_malus = actual_malus * params::QUIET_MALUS_DECAY.get() / 1024;
-            update_quiet_histories(hist, pos, stack, ss, *mv, -actual_malus);
+            update_quiet_histories(hist, pos, recent, *mv, -actual_malus);
         }
     } else if let Some(captured) = pos.board().get(best_move.to_sq()) {
         // Increase stats for the best move when it was a capture. A capture's
@@ -607,8 +480,7 @@ pub fn update_all_stats(
     {
         update_continuation_histories(
             hist,
-            stack,
-            ss - 1,
+            parent,
             prev_piece,
             prev_sq,
             -malus * params::REFUTATION_PENALTY.get() / 1024,
@@ -630,12 +502,11 @@ pub fn update_all_stats(
 }
 
 /// `update_correction_history(pos, ss, w, bonus)`: fold `bonus` into the
-/// correction channels. `ss` is the current cell index in `stack` (`ss >= 4`).
+/// correction channels. `recent` ends at the current cell.
 pub fn update_correction_history(
-    hist: &mut WorkerHistories,
+    hist: &mut Histories,
     pos: &Position,
-    stack: &[SearchStackCell],
-    ss: usize,
+    recent: &StackWindow,
     bonus: i32,
 ) {
     hist.shared
@@ -656,11 +527,6 @@ pub fn update_correction_history(
         bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
     );
 
-    // `ss - 1`, `ss - 2`, `ss - 4` and `ss - 6` all sit in the six cells below
-    // `ss`, so one window carries the bound for all four: the window's length
-    // is the constant 6, against which the offsets into it are checked at
-    // compile time.
-    let recent = &stack[ss - 6..ss];
     let (prev1, prev2, prev4, prev6) = (&recent[5], &recent[4], &recent[2], &recent[0]);
     if let Some(m) = prev1.current_move
         && m.is_ok()
@@ -702,57 +568,48 @@ mod tests {
 
     // ---- NUMA placement surface -------------------------------------------
 
-    /// `miri, ignore`: the bundle allocates ~68 MiB across five large-page
-    /// blocks and `with_shared` fills every entry, which miri walks one element
-    /// at a time. Nothing here is a UB question — it is pointer arithmetic the
-    /// allocator already proves — so skipping it loses no coverage.
+    /// `miri, ignore`: the bundle fills ~56 MiB of tables, which miri walks
+    /// one element at a time. Nothing here is a UB question — it is address
+    /// arithmetic over one static region — so skipping it loses no coverage.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn backing_regions_cover_every_private_table_exactly_once() {
-        let h = WorkerHistories::new();
-        let regions = h.backing_regions();
-
-        // One per private table: main, low_ply, capture, continuation,
-        // continuation_correction. `tt_move` is inline and `shared` is not this
-        // worker's to place.
-        assert_eq!(regions.len(), 5, "one region per private large-page table");
-
-        for &(addr, len) in &regions {
-            assert_ne!(addr, 0);
-            assert!(len > 0);
-            assert_eq!(
-                addr % yorkie_storage::LARGE_PAGE_ALIGN,
-                0,
-                "mbind needs a page-aligned base: {addr:#x}"
-            );
-            assert_eq!(
-                len % yorkie_storage::LARGE_PAGE_ALIGN,
-                0,
-                "the length must be the rounded allocation size: {len}"
-            );
-        }
-
-        // Distinct allocations, so no two regions overlap — a placement call on
-        // one can never re-place another.
-        let mut sorted = regions.clone();
-        sorted.sort_unstable();
-        for pair in sorted.windows(2) {
-            let (a_addr, a_len) = pair[0];
-            let (b_addr, _) = pair[1];
-            assert!(
-                a_addr + a_len <= b_addr,
-                "regions {a_addr:#x}+{a_len} and {b_addr:#x} overlap"
-            );
-        }
-
-        // The continuation history is the dominant block (~54 MiB), which is
-        // what makes the placement worth doing at all.
-        let biggest = regions
-            .iter()
-            .map(|&(_, len)| len)
-            .max()
-            .expect("non-empty");
-        assert_eq!(biggest, h.continuation.backing_region().1);
+    fn the_backing_region_is_whole_pages_holding_every_private_table() {
+        let h = crate::worker_block::turns::histories();
+        let (addr, len) = h.backing_region();
+        assert_ne!(addr, 0);
+        assert_eq!(
+            addr % yorkie_storage::LARGE_PAGE_ALIGN,
+            0,
+            "mbind needs a page-aligned base: {addr:#x}"
+        );
+        assert_eq!(
+            len % yorkie_storage::LARGE_PAGE_ALIGN,
+            0,
+            "the length must be whole large pages: {len}"
+        );
+        // Every private table, `tt_move` included, lies inside it; `shared` is
+        // not this worker's to place.
+        let inside = |at: usize, bytes: usize| at >= addr && at + bytes <= addr + len;
+        assert!(inside(
+            std::ptr::from_ref(&h.main).addr(),
+            size_of_val(&h.main)
+        ));
+        assert!(inside(
+            std::ptr::from_ref(&h.low_ply).addr(),
+            size_of_val(&h.low_ply)
+        ));
+        assert!(inside(
+            std::ptr::from_ref(&h.capture).addr(),
+            size_of_val(&h.capture)
+        ));
+        assert!(inside(
+            std::ptr::from_ref(&h.continuation).addr(),
+            size_of_val(&h.continuation)
+        ));
+        assert!(inside(
+            std::ptr::from_ref(&h.continuation_correction).addr(),
+            size_of_val(&h.continuation_correction)
+        ));
     }
 
     // ---- gravity primitive ------------------------------------------------
@@ -844,7 +701,7 @@ mod tests {
         // The tables live on the shared huge-page allocator, so this pins that
         // the allocation path does not disturb the init values. Uniform fills
         // make any index representative.
-        let hist = WorkerHistories::new();
+        let hist = crate::worker_block::turns::histories();
 
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let bs = Piece::new(PieceKind::Silver, Color::White);
@@ -907,37 +764,47 @@ mod tests {
         assert_eq!(hist.tt_move.get(), params::TT_MOVE_HISTORY_INIT.get());
     }
 
-    /// Every per-worker table of `hist`, as bytes.
-    fn table_bytes(hist: &WorkerHistories) -> [&[u8]; 5] {
-        [
-            hist.main.as_bytes(),
-            hist.low_ply.as_bytes(),
-            hist.capture.as_bytes(),
-            hist.continuation.as_bytes(),
-            hist.continuation_correction.as_bytes(),
-        ]
+    /// Whether every entry of `bytes`, read as `i16`s, is `value`.
+    fn all_entries_are(bytes: &[u8], value: i16) -> bool {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&e| i16::from_ne_bytes(e) == value)
     }
 
-    /// A bundle over worker 0's block, once filled by its owner, holds what a
-    /// freshly built heap bundle holds — and so does the next one over the
-    /// same block after a game has written every table of it, which is what
-    /// a new game's bundle is.
+    /// A new owner of a block finds every table at its init value, even after
+    /// the last owner wrote every table of it — which is what a new game's
+    /// bundle is.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_bundle_over_a_block_starts_as_a_fresh_heap_bundle_does() {
-        let _lock = crate::worker_block::claim_lock();
-        let shared = SharedHistories::new(1);
-        let fresh = WorkerHistories::with_shared(shared.clone());
-        assert!(fresh.block().is_none());
+    fn a_new_owner_of_a_block_finds_every_table_at_its_init_value() {
         for game in 0..2 {
-            let mut hist = WorkerHistories::for_worker(0, shared.clone());
-            assert!(hist.block().is_some(), "game {game}: block 0 is free");
-            hist.fill_if_pending();
+            let mut hist = crate::worker_block::turns::histories();
             assert!(
-                table_bytes(&hist) == table_bytes(&fresh),
-                "game {game}: a table differs from a fresh bundle's"
+                all_entries_are(hist.main.as_bytes(), main_history_init()),
+                "game {game}: main"
             );
-            assert_eq!(hist.tt_move.get(), fresh.tt_move.get());
+            assert!(
+                all_entries_are(hist.low_ply.as_bytes(), 0),
+                "game {game}: low ply"
+            );
+            assert!(
+                all_entries_are(hist.capture.as_bytes(), capture_history_init()),
+                "game {game}: capture"
+            );
+            assert!(
+                all_entries_are(hist.continuation.as_bytes(), continuation_init()),
+                "game {game}: continuation"
+            );
+            assert!(
+                all_entries_are(
+                    hist.continuation_correction.as_bytes(),
+                    continuation_correction_init()
+                ),
+                "game {game}: continuation correction"
+            );
+            assert_eq!(hist.tt_move.get(), params::TT_MOVE_HISTORY_INIT.get());
             hist.main.fill(7);
             hist.low_ply.fill(9);
             hist.capture.fill(1);
@@ -945,55 +812,6 @@ mod tests {
             hist.continuation_correction.fill(3);
             hist.tt_move.update(500);
         }
-    }
-
-    /// A bundle for a worker the build has no block for, or whose block is
-    /// held, is a filled heap bundle.
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn a_bundle_without_a_free_block_is_on_the_heap_and_filled() {
-        let _lock = crate::worker_block::claim_lock();
-        let shared = SharedHistories::new(1);
-        let fresh = WorkerHistories::with_shared(shared.clone());
-        let past = WorkerHistories::for_worker(crate::worker_block::WORKER_BLOCKS, shared.clone());
-        assert!(past.block().is_none());
-        assert!(table_bytes(&past) == table_bytes(&fresh));
-        let held = WorkerHistories::for_worker(0, shared.clone());
-        let second = WorkerHistories::for_worker(0, shared.clone());
-        assert!(held.block().is_some());
-        assert!(second.block().is_none(), "block 0 is held");
-        assert!(table_bytes(&second) == table_bytes(&fresh));
-    }
-
-    /// A worker over its block takes none of its nine fixed-size tables from
-    /// the allocator — the five history tables and the four a search lends —
-    /// where the same worker on the heap takes one block for each. What both
-    /// still allocate are the vectors inside the tables (the stack cells' PVs,
-    /// the finny table's feature lists), whose lengths are run-time values.
-    ///
-    /// Both bundles are built on this thread alone, so the test counts this
-    /// thread's blocks: the process-wide tally also holds whatever the other
-    /// tests of the binary allocate meanwhile when they run as threads of one
-    /// process.
-    #[cfg(all(feature = "verbose1", not(miri)))]
-    #[test]
-    fn a_worker_over_its_block_allocates_none_of_its_tables() {
-        let _lock = crate::worker_block::claim_lock();
-        let shared = SharedHistories::new(1);
-        yorkie_storage::take_thread_alloc_count();
-        let mut on_heap = WorkerHistories::with_shared(shared.clone());
-        // SAFETY: nothing has been lent out of this bundle.
-        let heap_tables = unsafe { on_heap.lend_search_tables() };
-        let heap_count = yorkie_storage::take_thread_alloc_count();
-        let mut in_block = WorkerHistories::for_worker(0, shared.clone());
-        assert!(in_block.block().is_some(), "block 0 is free");
-        in_block.fill_if_pending();
-        // SAFETY: nothing has been lent out of this bundle.
-        let block_tables = unsafe { in_block.lend_search_tables() };
-        let block_count = yorkie_storage::take_thread_alloc_count();
-        eprintln!("allocations per worker: heap {heap_count}, block {block_count}");
-        assert_eq!(heap_count - block_count, 9);
-        drop((heap_tables, block_tables));
     }
 
     // ---- fixtures for the update-function scenarios -----------------------
@@ -1010,6 +828,11 @@ mod tests {
         vec![SearchStackCell::default(); len]
     }
 
+    /// The window of `stack` ending at cell `ss`.
+    fn window(stack: &[SearchStackCell], ss: usize) -> &StackWindow {
+        stack[ss + 1 - WINDOW_LEN..=ss].try_into().unwrap()
+    }
+
     // ---- update_continuation_histories ------------------------------------
 
     #[cfg_attr(miri, ignore)]
@@ -1020,7 +843,7 @@ mod tests {
         // weighted plane receives its share with the near-ply constant only on
         // i==1, the plane five plies back none. Every entry starts negative, so
         // every update takes the first multiplier.
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
 
@@ -1042,7 +865,7 @@ mod tests {
             .map(|i| hist.continuation.get_at(ContPlane::new(i), pc, to))
             .collect();
 
-        update_continuation_histories(&mut hist, &stack, ss, pc, to, bonus);
+        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, bonus);
 
         assert!(pre.iter().all(|&v| v <= 0));
         for (idx, i) in (1..=6).enumerate() {
@@ -1065,7 +888,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn each_positive_plane_raises_the_multiplier_of_the_planes_from_it_on() {
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
@@ -1084,7 +907,7 @@ mod tests {
             .map(|i| hist.continuation.get_at(ContPlane::new(i), pc, to))
             .collect();
         let bonus = 1000;
-        update_continuation_histories(&mut hist, &stack, ss, pc, to, bonus);
+        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, bonus);
 
         // How many planes held a positive entry, counting up to each one.
         for (i, positive) in [(1, 0), (2, 1), (3, 1), (4, 2), (6, 2)] {
@@ -1107,7 +930,7 @@ mod tests {
     #[test]
     fn continuation_histories_skips_deep_plies_when_in_check() {
         // With the current cell in check, only i <= 2 are updated.
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
@@ -1120,7 +943,7 @@ mod tests {
 
         let pc = Piece::new(PieceKind::Silver, Color::Black);
         let to = Square::new(3, 3).unwrap();
-        update_continuation_histories(&mut hist, &stack, ss, pc, to, 1000);
+        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, 1000);
 
         // Planes 1,2 changed; 3..6 remain at the -553 init.
         assert_ne!(
@@ -1144,7 +967,7 @@ mod tests {
     #[test]
     fn continuation_histories_skips_null_prev_moves() {
         // A ply whose currentMove is not ok is skipped.
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
         // Only (ss-1) has an ok move; the rest keep `None`.
@@ -1158,7 +981,7 @@ mod tests {
 
         let pc = Piece::new(PieceKind::Silver, Color::Black);
         let to = Square::new(3, 3).unwrap();
-        update_continuation_histories(&mut hist, &stack, ss, pc, to, 1000);
+        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, 1000);
 
         assert_ne!(
             hist.continuation.get_at(ContPlane::new(1), pc, to),
@@ -1176,7 +999,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn quiet_histories_hand_computed() {
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let pos = simple_pos();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
@@ -1204,7 +1027,7 @@ mod tests {
         let pawn_pre = hist.shared.pawn_get(pk, moved, to) as i16;
         let cont_pre = hist.continuation.get_at(ContPlane::new(3), moved, to) as i16;
 
-        update_quiet_histories(&mut hist, &pos, &stack, ss, mv, bonus);
+        update_quiet_histories(&mut hist, &pos, window(&stack, ss), mv, bonus);
 
         assert_eq!(
             hist.main.get(us, mv),
@@ -1234,7 +1057,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn quiet_histories_negative_bonus_uses_the_malus_pawn_scale() {
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let pos = simple_pos();
         let ss = 7usize;
         let stack = fresh_stack(ss + 1);
@@ -1245,7 +1068,7 @@ mod tests {
         let moved = mv.moved_piece_after();
         let to = mv.to_sq();
         let pawn_pre = hist.shared.pawn_get(pk, moved, to) as i16;
-        update_quiet_histories(&mut hist, &pos, &stack, ss, mv, bonus);
+        update_quiet_histories(&mut hist, &pos, window(&stack, ss), mv, bonus);
         assert_eq!(
             hist.shared.pawn_get(pk, moved, to),
             apply_gravity(pawn_pre, bonus * 423 / 1024, PAWN_HISTORY_D) as i32,
@@ -1261,7 +1084,7 @@ mod tests {
         // so the capture branch runs: captureHistory[rook][5d][pawn] gets the
         // +bonus*1423/1024 bump; no quiet updates.
         let pos = parse_sfen("4k4/9/9/4p4/4R4/9/9/9/4K4 b - 1").unwrap();
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 8usize;
         let stack = fresh_stack(ss + 1);
 
@@ -1280,8 +1103,8 @@ mod tests {
         update_all_stats(
             &mut hist,
             &pos,
-            &stack,
-            ss,
+            window(&stack, ss),
+            window(&stack, ss - 1),
             best,
             None,
             &[],
@@ -1303,7 +1126,7 @@ mod tests {
         // bestMove is a quiet pawn push; one other quiet was searched. The best
         // gets +bonus*903/1024; the other gets the decayed negated malus.
         let pos = simple_pos();
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 8usize;
         let stack = fresh_stack(ss + 1);
 
@@ -1327,8 +1150,8 @@ mod tests {
         update_all_stats(
             &mut hist,
             &pos,
-            &stack,
-            ss,
+            window(&stack, ss),
+            window(&stack, ss - 1),
             best,
             None,
             &[Some(other)],
@@ -1370,13 +1193,13 @@ mod tests {
             stack[7].stat_score = parent_stat;
             let bonus = (133 * depth - 85).min(1379) + 38 * parent_stat / 1024;
             assert_eq!(bonus, if parent_stat == 0 { 580 } else { -1646 });
-            let mut hist = WorkerHistories::new();
+            let mut hist = crate::worker_block::turns::histories();
             let pre = hist.main.get(us, best) as i16;
             update_all_stats(
                 &mut hist,
                 &pos,
-                &stack,
-                8,
+                window(&stack, 8),
+                window(&stack, 7),
                 best,
                 None,
                 &[Some(other)],
@@ -1399,7 +1222,7 @@ mod tests {
         // A non-best capture in capturesSearched gets captureHistory
         // -malus*1380/1024. Best is a quiet so the quiet branch runs for it.
         let pos = parse_sfen("4k4/9/9/4p4/3RR4/9/9/9/4K4 b - 1").unwrap();
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 8usize;
         let stack = fresh_stack(ss + 1);
 
@@ -1422,8 +1245,8 @@ mod tests {
         update_all_stats(
             &mut hist,
             &pos,
-            &stack,
-            ss,
+            window(&stack, ss),
+            window(&stack, ss - 1),
             best,
             None,
             &[],
@@ -1446,7 +1269,7 @@ mod tests {
         // previous ply's continuation plane is penalised at [piece_on(prevSq)]
         // [prevSq] with -malus*704/1024.
         let pos = simple_pos();
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 8usize;
         let mut stack = fresh_stack(ss + 1);
 
@@ -1483,8 +1306,8 @@ mod tests {
         update_all_stats(
             &mut hist,
             &pos,
-            &stack,
-            ss,
+            window(&stack, ss),
+            window(&stack, ss - 1),
             best,
             Some(prev_sq),
             &[],
@@ -1513,7 +1336,7 @@ mod tests {
         // landing there has `piece_on(to) == Some` (the continuation-correction
         // reads it). Parsed via SFEN so the partial keys are consistent.
         let pos2 = parse_sfen("4k4/9/9/4P4/9/9/9/9/4K4 b - 1").unwrap();
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 7usize;
         let mut stack = fresh_stack(ss + 1);
 
@@ -1553,7 +1376,7 @@ mod tests {
         let plane = ContinuationCorrectionHistory::plane_index(bp, to);
         let cc_pre = hist.continuation_correction.get_at(plane, bp, to) as i16;
 
-        update_correction_history(&mut hist, &pos2, &stack, ss, bonus);
+        update_correction_history(&mut hist, &pos2, window(&stack, ss), bonus);
 
         assert_eq!(
             hist.shared
@@ -1595,7 +1418,7 @@ mod tests {
     fn correction_history_skips_continuation_when_prev_move_not_ok() {
         // With (ss-1).currentMove not ok, only the four channel writes fire.
         let pos = simple_pos();
-        let mut hist = WorkerHistories::new();
+        let mut hist = crate::worker_block::turns::histories();
         let ss = 7usize;
         let stack = fresh_stack(ss + 1);
         let bonus = 128;
@@ -1603,7 +1426,7 @@ mod tests {
             .shared
             .correction_get(pos.pawn_key(), CorrChannel::Pawn) as i16;
 
-        update_correction_history(&mut hist, &pos, &stack, ss, bonus);
+        update_correction_history(&mut hist, &pos, window(&stack, ss), bonus);
 
         assert_eq!(
             hist.shared

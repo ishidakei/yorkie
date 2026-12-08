@@ -140,6 +140,17 @@ fn bench_session(bench_line: &str) -> String {
     drive(&input)
 }
 
+/// Whether the build runs `workers` workers. A `bench` of more workers than
+/// the build is configured for is refused, so a test of that many says so and
+/// does nothing there.
+fn build_runs(workers: usize) -> bool {
+    let runs = workers <= yorkie_search::worker_block::WORKER_BLOCKS;
+    if !runs {
+        eprintln!("skipping: {workers} workers need a build configured for {workers}");
+    }
+    runs
+}
+
 #[cfg_attr(miri, ignore)]
 #[test]
 fn two_runs_in_one_process_report_identical_nodes() {
@@ -231,6 +242,9 @@ fn the_summary_is_followed_by_the_runs_statistics() {
 #[test]
 fn the_runs_statistics_are_followed_by_the_duplication_histograms() {
     let _session = common::serial_session();
+    if !build_runs(2) {
+        return;
+    }
     let out = bench_session("bench 16 2 3 default depth");
     let lines: Vec<&str> = out.lines().collect();
     let at = lines
@@ -303,6 +317,9 @@ fn the_runs_statistics_are_followed_by_the_duplication_histograms() {
 #[test]
 fn threads_two_bench_completes_and_reports() {
     let _session = common::serial_session();
+    if !build_runs(2) {
+        return;
+    }
     let out = bench_session("bench 16 2 3 default depth");
     assert_eq!(
         bench_summary_positions(&out),
@@ -434,6 +451,9 @@ fn one_thread_writes_one_iteration_line_per_completed_depth() {
 #[test]
 fn two_threads_write_every_workers_iterations() {
     let _session = common::serial_session();
+    if !build_runs(2) {
+        return;
+    }
     let out = bench_session("bench 16 2 5 default depth");
     let lines = iter_lines(&out);
     for pos in 0..4 {
@@ -453,6 +473,9 @@ fn two_threads_write_every_workers_iterations() {
 #[test]
 fn stopping_at_the_first_worker_ends_on_a_worker_at_the_depth() {
     let _session = common::serial_session();
+    if !build_runs(2) {
+        return;
+    }
     let out = bench_session("bench 16 2 5 default depth first");
     assert_eq!(bench_summary_positions(&out), 4, "in:\n{out}");
     let lines = iter_lines(&out);
@@ -496,6 +519,9 @@ fn every_position_is_reported_on_its_own_and_one_runs_alone_by_its_index() {
         ("bench 16 1 4 default depth", 1, vec![0, 1, 2, 3]),
         ("bench 16 2 4 default:3 depth", 2, vec![3]),
     ] {
+        if !build_runs(threads as usize) {
+            continue;
+        }
         let out = bench_session(line);
         let summary = out
             .lines()

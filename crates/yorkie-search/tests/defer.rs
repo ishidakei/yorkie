@@ -124,6 +124,24 @@ fn one_worker_with_defer_on_matches_the_fixtures() {
 
 static SLOTS: [TallySlot; 2] = [TallySlot::new(), TallySlot::new()];
 
+/// Whether the build runs two workers: a worker's tables are in its block of
+/// the build's static storage, and a build has a block per configured worker.
+/// A test of two workers in a build of one says so and does nothing.
+fn build_runs_two_workers() -> bool {
+    let runs = yorkie_search::worker_block::WORKER_BLOCKS >= 2;
+    if !runs {
+        eprintln!("skipping: two workers need a build configured for two");
+    }
+    runs
+}
+
+/// Worker `index`'s histories, in that worker's block.
+fn worker_histories(index: usize) -> yorkie_search::WorkerHistories {
+    let worker = yorkie_search::worker_block::WorkerIndex::new(index)
+        .expect("the build has a block for the worker");
+    yorkie_search::WorkerHistories::for_worker(worker, yorkie_search::SharedHistories::new(1))
+}
+
 /// Which of the parallel-search switches the two workers turn on.
 #[derive(Clone, Copy, Debug)]
 enum Switches {
@@ -146,7 +164,7 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
         let workers = [0, 1].map(|index| {
             let control = &control;
             scope.spawn(move || {
-                let mut search = QSearch::new(net);
+                let mut search = QSearch::with_histories(net, worker_histories(index));
                 search.set_best_move_tally(&SLOTS, index);
                 search.set_control(control());
                 search.set_defer(true, 2);
@@ -166,6 +184,9 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
 /// leave no entry in the table; between them they enter moves.
 fn two_workers_finish_the_fixtures(switches: Switches) {
     let _search = serial::serial_search();
+    if !build_runs_two_workers() {
+        return;
+    }
     let Some(owned) = network() else { return };
     let net = owned.network();
     #[cfg(feature = "verbose1")]
@@ -198,6 +219,9 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// clock's stop takes the same path — and leaves no entry in the table.
 fn a_stopped_search_leaves_the_table_empty(switches: Switches) {
     let _search = serial::serial_search();
+    if !build_runs_two_workers() {
+        return;
+    }
     let Some(owned) = network() else { return };
     let net = owned.network();
     TranspositionTable::shared().clear();
