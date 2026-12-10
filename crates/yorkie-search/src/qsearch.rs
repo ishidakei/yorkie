@@ -52,7 +52,7 @@ use crate::history::{
     ContPlane, ContinuationCorrectionHistory, ContinuationHistory, CorrChannel, CorrPlane,
     LOW_PLY_HISTORY_FILL, Spaced,
 };
-use crate::movepick::{MovePicker, PickerScratch};
+use crate::movepick::{MovePicker, PickerScratch, PickerSlot};
 use crate::params;
 #[cfg(feature = "verbose2")]
 use crate::pv_sink::PvSink;
@@ -62,10 +62,9 @@ use crate::root::{
 };
 use crate::timeman::TimeManagement;
 use crate::update::{
-    Histories, SEARCHED_LIST_CAPACITY, SearchStackCell, SearchedList, StackWindow, WINDOW_LEN,
-    WorkerHistories, update_all_stats, update_continuation_histories, update_correction_history,
-    update_quiet_histories,
+    Histories, SEARCHED_LIST_CAPACITY, SearchStackCell, SearchedList, WorkerHistories,
 };
+use crate::worker_block::{WORKER_BLOCKS, WorkerIndex};
 
 // Value / depth constants and helpers.
 
@@ -588,18 +587,18 @@ impl Ply {
         STACK_BASE + self.0 as usize
     }
 
-    /// The seven cells ending at this ply's: the six a node's history updates
-    /// read below its own, then its own.
+    /// The ply as an index into a table with a row for every value a `Ply`
+    /// can hold.
     #[inline(always)]
-    pub(crate) fn window(self, stack: &SearchStack) -> &StackWindow {
-        window_ending_at(stack, self.cell())
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
     }
 
-    /// The seven cells ending at the parent's cell, which for the root is the
-    /// last sentinel.
+    /// The ply whose row `row` is, for a row an [`index`](Self::index) gave.
     #[inline(always)]
-    pub(crate) fn parent_window(self, stack: &SearchStack) -> &StackWindow {
-        window_ending_at(stack, self.cell() - 1)
+    pub(crate) const fn from_row(row: u8) -> Ply {
+        debug_assert!(row as i32 <= MAX_PLY);
+        Ply(row)
     }
 
     /// The picker buffer of a picker built at this ply. A node's own pickers
@@ -609,20 +608,9 @@ impl Ply {
     /// else builds a picker on a ply whose own is live, so no two live
     /// pickers share a buffer.
     #[inline(always)]
-    pub(crate) fn picker(self, buffers: &mut PickerStack, singular: bool) -> &mut PickerScratch {
-        &mut buffers[self.0 as usize][usize::from(singular)]
+    pub(crate) const fn picker(self, singular: bool) -> PickerSlot {
+        PickerSlot::new(self, singular)
     }
-}
-
-/// The seven cells of `stack` ending at `last`. Every caller's `last` is a
-/// ply's cell or the one below it, at least `STACK_BASE - 1` and at most
-/// `STACK_BASE + u8::MAX`, so the window lies inside the stack and the compiler
-/// knows it.
-#[inline(always)]
-fn window_ending_at(stack: &SearchStack, last: usize) -> &StackWindow {
-    stack[last + 1 - WINDOW_LEN..]
-        .first_chunk()
-        .expect("a ply's window lies inside the stack")
 }
 
 /// Length of the fixed-size search stack: [`STACK_BASE`] sentinels, a cell for
@@ -677,7 +665,13 @@ const _: () = assert!(size_of::<AccSlot>() == size_of::<Accumulator>() + 64);
 /// own picker is built. The other same-ply re-entries — the quiescence search a
 /// shallow or razored node hands over to, the null-move verification — run
 /// before the node builds any picker.
-pub(crate) type PickerStack = [[PickerScratch; 2]; PLY_RANGE];
+///
+/// The pair of a ply is the two buffers at twice the ply and the one after.
+pub(crate) type PickerStack = [PickerScratch; PICKER_BUFFERS];
+
+/// The number of [`PickerStack`] buffers: two for each value a [`Ply`] can
+/// hold.
+pub(crate) const PICKER_BUFFERS: usize = 2 * PLY_RANGE;
 
 /// Outcome of a top-level [`QSearch::run`].
 #[derive(Debug, Clone)]
@@ -740,6 +734,60 @@ impl std::ops::Deref for TallySlot {
 
     fn deref(&self) -> &AtomicU64 {
         &self.0
+    }
+}
+
+/// The best-move-change counters, one slot per worker the build has a block
+/// for: each worker of a pool adds to its own slot at the root, and the pool's
+/// main worker folds every slot of the pool into its count each iteration.
+///
+/// A search names this static where it reads or writes it, with its own
+/// [`WorkerIndex`] — so the index is in range by its type — and holds no
+/// reference to it. Whoever starts a search zeroes the pool's slots first.
+pub static BEST_MOVE_TALLY: [TallySlot; WORKER_BLOCKS] =
+    [const { TallySlot::new() }; WORKER_BLOCKS];
+
+/// The node counters, in the same shape as [`BEST_MOVE_TALLY`]: each worker of
+/// a pool publishes its node count to its own slot at every checkpoint, and the
+/// pool's main worker sums them. Their readers are the `go nodes` ceiling and
+/// the `nodes` of a search `info` line, both of a build that prints one.
+#[cfg(feature = "verbose2")]
+pub static NODE_TALLY: [TallySlot; WORKER_BLOCKS] = [const { TallySlot::new() }; WORKER_BLOCKS];
+
+/// Where a worker sits in its pool's tallies: its own slot, and the number of
+/// workers the pool runs, whose slots are the tallies' first. The search holds
+/// this, and names [`BEST_MOVE_TALLY`] and the node tally at the use.
+///
+/// The pool count is a `NonZeroUsize`, so a search's `Option` of a seat is two
+/// words, the width of the slice handle it stands for.
+#[derive(Clone, Copy)]
+struct TallySeat {
+    worker: WorkerIndex,
+    workers: core::num::NonZeroUsize,
+}
+
+const _: () = assert!(size_of::<Option<TallySeat>>() == size_of::<&[TallySlot]>());
+
+impl TallySeat {
+    /// Worker `worker`'s seat in a pool of `workers`, which includes it.
+    fn new(worker: WorkerIndex, workers: usize) -> Self {
+        debug_assert!(worker.get() < workers && workers <= WORKER_BLOCKS);
+        Self {
+            worker,
+            // SAFETY: the pool includes `worker`, so it has at least one worker.
+            workers: unsafe { core::num::NonZeroUsize::new_unchecked(workers) },
+        }
+    }
+
+    /// This worker's slot, as an index of a tally.
+    fn own(self) -> usize {
+        self.worker.get()
+    }
+
+    /// The slots from this worker's to the pool's last, as a range of a
+    /// tally.
+    fn own_onward(self) -> core::ops::Range<usize> {
+        self.worker.get()..self.workers.get()
     }
 }
 
@@ -971,7 +1019,7 @@ pub struct QSearch<N: NetworkParams> {
     /// [`STACK_LEN`]) held inline, mirroring the reference's
     /// `Stack stack[MAX_PLY + 10]`. Its length covers every cell a ply's
     /// accesses can name, so they compile without a bounds check.
-    stack: Spaced<SearchStack>,
+    pub(crate) stack: Spaced<SearchStack>,
 
     /// This worker's private differential-NNUE accumulator stack, whose top is
     /// always the accumulator for the position the current node is searching.
@@ -997,17 +1045,6 @@ pub struct QSearch<N: NetworkParams> {
     /// This worker's private finny table, every entry cold when the search is
     /// built. Never shared, so it needs no synchronisation.
     finny: Spaced<FinnyCache>,
-
-    /// Whether the [`MovePicker`] buffers are lent to a run
-    /// ([`Self::lend_picker_scratch`]). The buffers are not a field: the
-    /// recursion passes them down as an argument beside the `&mut self` of
-    /// every search call, so they sit beside the search in its block.
-    ///
-    /// Only the search lends them, so lending is never nested by
-    /// construction; the flag checks that in a debug build and is absent from
-    /// a release one.
-    #[cfg(debug_assertions)]
-    picker_lent: bool,
     /// Test-only: when set, [`Self::static_eval`] asserts the differential
     /// accumulator equals a from-scratch [`yorkie_eval::evaluate`] at every
     /// evaluation point (the accumulator-equivalence test). Enabled via
@@ -1033,7 +1070,7 @@ pub struct QSearch<N: NetworkParams> {
     /// Inline, and the first field (its large-page alignment puts it there):
     /// the bundle stays in the worker's block from one search to the next, and
     /// each search is built around it, so dropping a search leaves it alone.
-    histories: ManuallyDrop<Histories>,
+    pub(crate) histories: ManuallyDrop<Histories>,
     /// `seekMate`: whether the line being searched scored, in the iteration
     /// before, far enough from the draw for a mate to be near. While it holds,
     /// razoring, the small ProbCut and the singular extension are off, the
@@ -1103,27 +1140,28 @@ pub struct QSearch<N: NetworkParams> {
     /// on the single-worker path; under Lazy-SMP the shared per-worker slot
     /// takes its place, so the main worker can sum every worker's count.
     best_move_changes: f64,
-    /// Lazy-SMP shared node counters, one slot per worker, from this worker's
-    /// own slot (always the first here) to the pool's last — the whole pool for
-    /// the main worker. Each checkpoint publishes to its own slot, and the main
-    /// worker's node ceiling sums them, reproducing `threads.nodes_searched()`.
-    /// `None` on the single-worker path, where `self.nodes` is authoritative.
+    /// This worker's seat in the Lazy-SMP shared node counters
+    /// ([`NODE_TALLY`]): its own slot, and the pool's count. Each checkpoint
+    /// publishes to its own slot, and the main worker's node ceiling sums the
+    /// slots from its own (the first) to the pool's last, reproducing
+    /// `threads.nodes_searched()`. `None` on the single-worker path, where
+    /// `self.nodes` is authoritative.
     ///
     /// The aggregate has two readers, the node ceiling and the `nodes` field of
     /// a search `info` line, and both are `verbose2`; the search itself decides
     /// on this worker's own [`Self::nodes`], never on the sum.
     ///
-    /// A slice and nothing else, so the field is as wide as the handle it
-    /// stands for and every field laid out after it keeps its offset; which
-    /// worker this is lives in [`Self::main_tally`].
+    /// Two words, so the field keeps the width of the slice handle it stands
+    /// for and every field laid out after it keeps its offset.
     #[cfg(feature = "verbose2")]
-    node_tally: Option<&'static [TallySlot]>,
-    /// Lazy-SMP shared best-move-change counters, in the same shape as
-    /// `node_tally`. Every worker adds to its own slot; only the main worker
-    /// folds *every* slot into `totBestMoveChanges` and zeroes them, at each
-    /// iteration end. Relaxed atomics, because the reference's cross-thread
-    /// reads here are benign races.
-    best_move_tally: Option<&'static [TallySlot]>,
+    node_tally: Option<TallySeat>,
+    /// This worker's seat in the Lazy-SMP shared best-move-change counters
+    /// ([`BEST_MOVE_TALLY`]), in the same shape as `node_tally`. Every worker
+    /// adds to its own slot; only the main worker folds *every* slot into
+    /// `totBestMoveChanges` and zeroes them, at each iteration end. Relaxed
+    /// atomics, because the reference's cross-thread reads here are benign
+    /// races.
+    best_move_tally: Option<TallySeat>,
 
     /// `pvIdx` — the current MultiPV line index. Read at the root by the
     /// interior-search hooks; `0` on the first line, so those hooks are no-ops
@@ -1616,14 +1654,10 @@ impl<N: NetworkParams> QSearch<N> {
     /// nothing may read or write the block while this runs.
     unsafe fn write_in_place(p: *mut Self, net: N) {
         // SAFETY: the caller hands over the block; each writer leaves a valid
-        // value in the field it is given. The move-picker buffers are the
-        // block's, after the search.
+        // value in the field it is given.
         unsafe {
             crate::worker_block::write_search_stack(&raw mut (*p).stack.0);
             FinnyCache::write_new(&raw mut (*p).finny.0);
-            crate::worker_block::write_picker_stack(crate::worker_block::picker_scratch_of(
-                p.addr(),
-            ));
         }
         write_fields!(p, [histories, stack, acc_stack, finny], {
             net: net,
@@ -1671,8 +1705,6 @@ impl<N: NetworkParams> QSearch<N> {
             move_limit_rule: MoveLimitRule::COMPILED,
             root_us: Color::Black,
             acc_depth: 0,
-            #[cfg(debug_assertions)]
-            picker_lent: false,
             #[cfg(test)]
             verify_accumulator: false,
             #[cfg(test)]
@@ -1916,37 +1948,39 @@ impl<N: NetworkParams> QSearch<N> {
         self.mate_mode = mate;
     }
 
-    /// Install the Lazy-SMP shared node counters: `slots` holds one
-    /// [`TallySlot`] per worker and `index` is this worker's slot. Each
-    /// `check_time` checkpoint publishes `self.nodes` there so the main worker's
-    /// `go nodes N` ceiling can sum every worker's count (the reference
+    /// Seat this search as worker `worker` of a pool of `workers` in the
+    /// Lazy-SMP shared node counters ([`NODE_TALLY`]), whose first `workers`
+    /// slots are the pool's. Each `check_time` checkpoint publishes
+    /// `self.nodes` to the worker's slot so the main worker's `go nodes N`
+    /// ceiling can sum every worker's count (the reference
     /// `threads.nodes_searched()`). Leave unset for the single-worker path.
     #[cfg(feature = "verbose2")]
-    pub fn set_node_tally(&mut self, slots: &'static [TallySlot], index: usize) {
-        self.node_tally = Some(&slots[index..]);
-        self.main_tally = index == 0;
+    pub fn set_node_tally(&mut self, worker: WorkerIndex, workers: usize) {
+        self.node_tally = Some(TallySeat::new(worker, workers));
+        self.main_tally = worker == WorkerIndex::MAIN;
     }
 
-    /// Install the Lazy-SMP shared best-move-change counters, in the same
-    /// shape as the node counters (`verbose2`). Leave unset for the single-worker
-    /// path, where `best_move_changes` carries the count.
-    pub fn set_best_move_tally(&mut self, slots: &'static [TallySlot], index: usize) {
-        self.best_move_tally = Some(&slots[index..]);
-        self.main_tally = index == 0;
+    /// Seat this search as worker `worker` of a pool of `workers` in the
+    /// Lazy-SMP shared best-move-change counters ([`BEST_MOVE_TALLY`]), in the
+    /// same shape as the node counters (`verbose2`). Leave unset for the
+    /// single-worker path, where `best_move_changes` carries the count.
+    pub fn set_best_move_tally(&mut self, worker: WorkerIndex, workers: usize) {
+        let index = worker.get();
+        self.best_move_tally = Some(TallySeat::new(worker, workers));
+        self.main_tally = worker == WorkerIndex::MAIN;
         self.odd_worker = index & 1 == 1;
         #[cfg(feature = "dupstats")]
         {
             self.dup_worker = index.min(u8::MAX as usize) as u8;
         }
-        // `slots` holds one slot per worker of the pool this search runs, which
-        // can be smaller than the build's `threads`.
+        // The pool this search runs can be smaller than the build's `threads`.
         #[cfg(lazy_smp_spread)]
         {
             self.spread.seed(index);
-            self.spread.set_workers(slots.len());
+            self.spread.set_workers(workers);
         }
         #[cfg(lazy_smp_defer)]
-        self.defer.set_workers(slots.len());
+        self.defer.set_workers(workers);
     }
 
     /// Turn this worker's move-order spread on or off, for a pool of `workers`.
@@ -2090,7 +2124,10 @@ impl<N: NetworkParams> QSearch<N> {
     #[cfg(feature = "verbose2")]
     fn counted_nodes(&self) -> u64 {
         match self.node_tally {
-            Some(slots) => slots.iter().map(|s| s.load(Ordering::Relaxed)).sum(),
+            Some(seat) => NODE_TALLY[seat.own_onward()]
+                .iter()
+                .map(|s| s.load(Ordering::Relaxed))
+                .sum(),
             None => self.nodes,
         }
     }
@@ -2101,8 +2138,8 @@ impl<N: NetworkParams> QSearch<N> {
     /// the main worker to read and clear.
     fn fold_best_move_changes(&mut self, tot: &mut f64) {
         match self.best_move_tally {
-            Some(slots) if self.main_tally => {
-                for s in slots {
+            Some(seat) if self.main_tally => {
+                for s in &BEST_MOVE_TALLY[seat.own_onward()] {
                     *tot += s.swap(0, Ordering::Relaxed) as f64;
                 }
             }
@@ -2135,8 +2172,8 @@ impl<N: NetworkParams> QSearch<N> {
         // rather than per node. Inert (no slot) on the single-worker path, and
         // absent entirely where neither reader of the sum exists.
         #[cfg(feature = "verbose2")]
-        if let Some(slots) = self.node_tally {
-            slots[0].store(self.nodes, Ordering::Relaxed);
+        if let Some(seat) = self.node_tally {
+            NODE_TALLY[seat.own()].store(self.nodes, Ordering::Relaxed);
         }
 
         // The external stop flag (GUI `stop` / `gameover`, the coordinator's
@@ -2249,9 +2286,7 @@ impl<N: NetworkParams> QSearch<N> {
         #[cfg(repetition_index)]
         self.index_root(pos);
 
-        let value = self.lend_picker_scratch(|this, scratch| {
-            this.qsearch(pos, Ply::ROOT, alpha, beta, scratch)
-        });
+        let value = self.qsearch(pos, Ply::ROOT, alpha, beta);
 
         QSearchOutcome {
             value,
@@ -2265,35 +2300,6 @@ impl<N: NetworkParams> QSearch<N> {
     #[cfg(test)]
     fn si(ply: i32) -> usize {
         Ply::new(ply).expect("a ply the search reaches").cell()
-    }
-
-    /// Run `f` with the picker buffers (see `picker_lent`) lent to
-    /// it, and take them back when it returns. Every entry into the recursion
-    /// goes through here.
-    fn lend_picker_scratch<R>(&mut self, f: impl FnOnce(&mut Self, &mut PickerStack) -> R) -> R {
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(
-                !self.picker_lent,
-                "the picker buffers are lent to one run at a time"
-            );
-            self.picker_lent = true;
-        }
-        // SAFETY: every search is built at the start of a block its
-        // `WorkerSearch` holds, so the buffers after it in that block are this
-        // search's alone, written when it was built; no other run has them
-        // (every entry into the recursion lends them here, and none lends them
-        // from inside it), so this is the one borrow of them, and it lies
-        // outside the search, so it aliases nothing `f` reaches through `self`.
-        let scratch = unsafe {
-            &mut *crate::worker_block::picker_scratch_of(std::ptr::from_mut(self).addr())
-        };
-        let value = f(self, scratch);
-        #[cfg(debug_assertions)]
-        {
-            self.picker_lent = false;
-        }
-        value
     }
 
     /// The current node's accumulator (`acc_stack[acc_depth]`), first brought
@@ -2329,28 +2335,28 @@ impl<N: NetworkParams> QSearch<N> {
         // The walk counts in bytes, as the depth does, so every slot it names
         // is one the stack holds and the compiler sees that.
         let d = self.acc_depth;
-        let slots: &mut AccStack = &mut self.acc_stack;
         for color in [Color::Black, Color::White] {
             let i = color.index();
             let mut base = d;
-            while base > 0 && !slots[usize::from(base)].computed[i] {
+            while base > 0 && !self.acc_stack[usize::from(base)].computed[i] {
                 base -= 1;
             }
             // Slot `from + 1` is derived from slot `from`.
             for from in base..d {
                 let from = usize::from(from);
-                let (below, rest) = slots.split_at_mut(from + 1);
-                let slot = &mut rest[0];
-                let pd = slot.delta.encode(color, pos);
+                let pd = self.acc_stack[from + 1].delta.encode(color, pos);
+                // The derivation reads slot `from` while it writes slot
+                // `from + 1`, and only a split of the stack lends both at once.
+                let (below, rest) = self.acc_stack.split_at_mut(from + 1);
                 Accumulator::derive_perspective(
                     &below[from].acc,
-                    &mut slot.acc,
+                    &mut rest[0].acc,
                     net,
                     color,
                     pd.added(),
                     pd.removed(),
                 );
-                slot.computed[i] = true;
+                self.acc_stack[from + 1].computed[i] = true;
             }
         }
     }
@@ -2408,9 +2414,8 @@ impl<N: NetworkParams> QSearch<N> {
     fn seed_accumulator(&mut self, pos: &Position) {
         let net = self.net;
         self.acc_depth = 0;
-        let root = &mut self.acc_stack[0];
-        root.acc.refresh(net, pos);
-        root.computed = [true; Color::COUNT];
+        self.acc_stack[0].acc.refresh(net, pos);
+        self.acc_stack[0].computed = [true; Color::COUNT];
     }
 
     /// Record the move into the child in the next slot and advance the depth,
@@ -2444,15 +2449,14 @@ impl<N: NetworkParams> QSearch<N> {
 
         debug_assert!(i32::from(self.acc_depth) < MAX_PLY);
         let d = self.acc_depth + 1;
-        let child = &mut self.acc_stack[usize::from(d)];
-        child.delta = *delta;
-        child.computed = [false; Color::COUNT];
+        self.acc_stack[usize::from(d)].delta = *delta;
+        self.acc_stack[usize::from(d)].computed = [false; Color::COUNT];
         for color in [Color::Black, Color::White] {
             if delta.refreshes(color) {
-                child
+                self.acc_stack[usize::from(d)]
                     .acc
                     .refresh_perspective_cached(self.net, post_pos, color, &mut self.finny);
-                child.computed[color.index()] = true;
+                self.acc_stack[usize::from(d)].computed[color.index()] = true;
             }
         }
         self.acc_depth = d;
@@ -2468,10 +2472,13 @@ impl<N: NetworkParams> QSearch<N> {
     #[inline]
     fn prefetch_child_corrections(&self, node: Ply, mv: Move) {
         let (pc, to) = (mv.moved_piece_after(), mv.to_sq());
-        let cc = &self.histories.continuation_correction;
         let s = node.cell();
-        cc.prefetch_at(self.stack[s - 1].cont_corr, pc, to);
-        cc.prefetch_at(self.stack[s - 3].cont_corr, pc, to);
+        self.histories
+            .continuation_correction
+            .prefetch_at(self.stack[s - 1].cont_corr, pc, to);
+        self.histories
+            .continuation_correction
+            .prefetch_at(self.stack[s - 3].cont_corr, pc, to);
     }
 
     /// Pop the child accumulator, mirroring an `undo_move`. A push or a
@@ -2850,24 +2857,17 @@ impl<N: NetworkParams> QSearch<N> {
             .find(|&m| m.move16_stored() == Some(move16))
     }
 
-    /// Enter [`Self::qsearch`] at `ply` with the picker buffers lent to it —
-    /// the entry the tests that drive a single node use.
+    /// Enter [`Self::qsearch`] at `ply` — the entry the tests that drive a
+    /// single node use.
     #[cfg(test)]
     fn qsearch_at(&mut self, pos: &mut Position, ply: i32, alpha: Value, beta: Value) -> Value {
         let node = Ply::new(ply).expect("a ply the search reaches");
-        self.lend_picker_scratch(|this, scratch| this.qsearch(pos, node, alpha, beta, scratch))
+        self.qsearch(pos, node, alpha, beta)
     }
 
-    /// The core recursive qsearch at ply `node`. `scratch` is the picker
-    /// buffers; this node's picker takes the one [`Ply::picker`] names.
-    fn qsearch(
-        &mut self,
-        pos: &mut Position,
-        node: Ply,
-        mut alpha: Value,
-        beta: Value,
-        scratch: &mut PickerStack,
-    ) -> Value {
+    /// The core recursive qsearch at ply `node`. This node's picker takes the
+    /// buffer [`Ply::picker`] names.
+    fn qsearch(&mut self, pos: &mut Position, node: Ply, mut alpha: Value, beta: Value) -> Value {
         let ply = node.get();
         let s = node.cell();
         let pv_node = self.pv_node;
@@ -3145,9 +3145,8 @@ impl<N: NetworkParams> QSearch<N> {
 
         // Step 5-8. Move loop.
         //
-        // `(ss-1)` down to `(ss-6)` are read here, all from the node's window.
-        let recent = node.window(&self.stack);
-        let prev_sq = recent[5]
+        // `(ss-1)` down to `(ss-6)` are read here.
+        let prev_sq = self.stack[s - 1]
             .current_move
             .filter(|m| m.is_ok())
             .map(Move::to_sq);
@@ -3156,25 +3155,21 @@ impl<N: NetworkParams> QSearch<N> {
         // score reads plane `[0]`, the previous ply's REAL continuation plane;
         // with untouched tables it holds the uniform -553 fill, so the depth-1
         // evasion ordering is a constant shift.
-        let cont_planes: [ContPlane; 6] = std::array::from_fn(|i| recent[5 - i].cont_hist);
+        let cont_planes: [ContPlane; 6] = std::array::from_fn(|i| self.stack[s - 1 - i].cont_hist);
         // A singular re-entry that razors hands its own ply over to here, with
         // the excluded move still in the cell, while the node it re-entered
         // keeps its picker live.
-        let singular = recent[6].excluded_move.is_some();
+        let singular = self.stack[s].excluded_move.is_some();
         #[cfg(feature = "dupstats")]
         let picker_tt_move = crate::channels::mask_order(tt_move, false);
         #[cfg(not(feature = "dupstats"))]
         let picker_tt_move = tt_move;
-        let mut mp = MovePicker::new_qsearch(
-            pos,
-            picker_tt_move,
-            cont_planes,
-            node.picker(scratch, singular),
-        );
+        let mut mp =
+            MovePicker::new_qsearch(pos, picker_tt_move, cont_planes, node.picker(singular));
 
         let mut best_move: Option<Move> = None;
 
-        while let Some(mv) = mp.next_move(pos, &self.histories, node.picker(scratch, singular)) {
+        while let Some(mv) = self.histories.next_move(&mut mp, pos) {
             let gives_check = pos.gives_check(mv);
             // The reference's `capture_stage` is plain `capture` here.
             let capture = !mv.is_drop() && pos.board().get(mv.to_sq()).is_some();
@@ -3231,7 +3226,7 @@ impl<N: NetworkParams> QSearch<N> {
             self.push_accumulator(pos, mv, &acc_delta);
             #[cfg(feature = "verbose3")]
             let node_marks = self.held();
-            let value = -self.qsearch(pos, node.child(), -beta, -alpha, scratch);
+            let value = -self.qsearch(pos, node.child(), -beta, -alpha);
             #[cfg(feature = "verbose3")]
             let child_marks = self.child_marks(node_marks);
             pos.undo_move(mv, undo);
@@ -3308,16 +3303,16 @@ impl<N: NetworkParams> QSearch<N> {
     /// `ss->pv->update(move, (ss+1)->pv)`: the node's PV becomes `move`
     /// followed by the child's PV.
     fn update_pv(&mut self, node: Ply, mv: Move) {
-        // `split_at_mut` hands out disjoint borrows of this node's cell and
-        // its child's, so the child PV is copied into the parent's
-        // preallocated buffer without allocating.
+        // The child's PV is moved out of its cell for the copy and put back,
+        // so the child PV is copied into the parent's preallocated buffer
+        // without allocating, and neither cell is borrowed while the other is
+        // written.
         let parent = node.cell();
-        let (head, tail) = self.stack.split_at_mut(parent + 1);
-        let cell = &mut head[parent];
-        let child_pv = &tail[0].pv;
-        cell.pv.clear();
-        cell.pv.push(mv);
-        cell.pv.extend_from_slice(child_pv);
+        let child_pv = core::mem::take(&mut self.stack[parent + 1].pv);
+        self.stack[parent].pv.clear();
+        self.stack[parent].pv.push(mv);
+        self.stack[parent].pv.extend_from_slice(&child_pv);
+        self.stack[parent + 1].pv = child_pv;
     }
 }
 
@@ -3839,12 +3834,29 @@ impl<N: NetworkParams> QSearch<N> {
             if time_managed && !self.stopped {
                 let effort = root_moves[0].effort;
                 let single_root_move = root_moves.len() == 1;
-                let tc = self.control.time.as_ref().expect("time control present");
-                let optimum = tc.tm.optimum() as f64;
-                let maximum = tc.tm.maximum() as f64;
+                let optimum = self
+                    .control
+                    .time
+                    .as_ref()
+                    .expect("time control present")
+                    .tm
+                    .optimum() as f64;
+                let maximum = self
+                    .control
+                    .time
+                    .as_ref()
+                    .expect("time control present")
+                    .tm
+                    .maximum() as f64;
                 // Credited: what thinking ahead spent on this position counts
                 // against the budget too.
-                let elapsed = tc.tm.credited_elapsed_from(Instant::now());
+                let elapsed = self
+                    .control
+                    .time
+                    .as_ref()
+                    .expect("time control present")
+                    .tm
+                    .credited_elapsed_from(Instant::now());
 
                 let nodes_effort = nodes_effort(effort, first_line_nodes);
                 let falling_eval = falling_eval(
@@ -3993,16 +4005,15 @@ impl<N: NetworkParams> QSearch<N> {
     /// start of this iteration.
     #[cfg(feature = "verbose2")]
     fn follow_previous_pv(&mut self, root_moves: &[RootMove], pv_idx: usize) {
-        let line = &mut self.last_iteration_pv;
-        line.clear();
+        self.last_iteration_pv.clear();
         if pv_idx == 0 {
-            line.extend_from_slice(&root_moves[0].pv);
+            self.last_iteration_pv.extend_from_slice(&root_moves[0].pv);
         } else if let Some((_, pv)) = self
             .previous_pvs
             .iter()
             .find(|(mv, _)| *mv == root_moves[pv_idx].mv)
         {
-            line.extend_from_slice(pv);
+            self.last_iteration_pv.extend_from_slice(pv);
         }
     }
 
@@ -4089,20 +4100,17 @@ impl<N: NetworkParams> QSearch<N> {
             self.root_depth = root_depth;
             // Slot 0 still holds the root refresh seeded by the caller.
             self.acc_depth = 0;
-            best_value = self.lend_picker_scratch(|this, scratch| {
-                this.search(
-                    work,
-                    Ply::ROOT,
-                    alpha,
-                    beta,
-                    adjusted_depth,
-                    false,
-                    true,
-                    None,
-                    Some(&mut *root_moves),
-                    scratch,
-                )
-            });
+            best_value = self.search(
+                work,
+                Ply::ROOT,
+                alpha,
+                beta,
+                adjusted_depth,
+                false,
+                true,
+                None,
+                Some(&mut *root_moves),
+            );
 
             // Non-PV moves carry `-VALUE_INFINITE`, so this stable sort only
             // raises the PV and leaves the rest in order.
@@ -4194,9 +4202,9 @@ impl<N: NetworkParams> QSearch<N> {
     #[cfg(feature = "verbose2")]
     fn aggregate_nodes(&self) -> u64 {
         match self.node_tally {
-            Some(slots) => {
+            Some(seat) => {
                 let mut total = self.nodes;
-                for s in slots.iter().skip(1) {
+                for s in NODE_TALLY[seat.own_onward()].iter().skip(1) {
                     total += s.load(Ordering::Relaxed);
                 }
                 total
@@ -4525,20 +4533,34 @@ impl<N: NetworkParams> QSearch<N> {
             .shared
             .correction_get(pos.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack);
 
-        // `(ss-1)`, `(ss-2)`, `(ss-4)` and `(ss-6)` all sit in the node's
-        // window.
-        let recent = node.window(&self.stack);
-        let (prev1, prev2, prev4, prev6) = (&recent[5], &recent[4], &recent[2], &recent[0]);
-        let corr = &self.histories.continuation_correction;
-        let continuation = prev1
+        // `(ss-1)`, `(ss-2)`, `(ss-4)` and `(ss-6)` are read here.
+        let s = node.cell();
+        let (plane2, plane4, plane6) = (
+            self.stack[s - 2].cont_corr,
+            self.stack[s - 4].cont_corr,
+            self.stack[s - 6].cont_corr,
+        );
+        let continuation = self.stack[s - 1]
             .current_move
             .filter(|m| m.is_ok())
             .and_then(|prev_move| {
                 let to = prev_move.to_sq();
                 pos.board().get(to).map(|pc| {
-                    params::CORR_CONT_2.get() * corr.get_at(prev2.cont_corr, pc, to)
-                        + params::CORR_CONT_4.get() * corr.get_at(prev4.cont_corr, pc, to)
-                        + params::CORR_CONT_6.get() * corr.get_at(prev6.cont_corr, pc, to)
+                    params::CORR_CONT_2.get()
+                        * self
+                            .histories
+                            .continuation_correction
+                            .get_at(plane2, pc, to)
+                        + params::CORR_CONT_4.get()
+                            * self
+                                .histories
+                                .continuation_correction
+                                .get_at(plane4, pc, to)
+                        + params::CORR_CONT_6.get()
+                            * self
+                                .histories
+                                .continuation_correction
+                                .get_at(plane6, pc, to)
                 })
             })
             .unwrap_or(params::CORR_CONT_NO_MOVE.get());
@@ -4597,20 +4619,15 @@ impl<N: NetworkParams> QSearch<N> {
         self.seed_accumulator(pos);
         #[cfg(repetition_index)]
         self.index_root(pos);
-        self.lend_picker_scratch(|this, scratch| {
-            this.search(
-                pos, ply, alpha, beta, depth, cut_node, pv_node, None, None, scratch,
-            )
-        })
+        self.search(pos, ply, alpha, beta, depth, cut_node, pv_node, None, None)
     }
 
     /// The shared `search<Root/PV/NonPV>` body. `prior_captured` is the piece
     /// the move that reached this node captured.
     ///
     /// `root_moves` is `Some` **only** for the root call; its presence is the
-    /// `rootNode` flag. The node is at ply `node`. `scratch` is the picker
-    /// buffers; each picker this node builds takes the one [`Ply::picker`]
-    /// names, and the buffers go on to everything it searches.
+    /// `rootNode` flag. The node is at ply `node`. Each picker this node builds
+    /// takes the buffer [`Ply::picker`] names.
     #[expect(clippy::too_many_arguments)]
     fn search(
         &mut self,
@@ -4623,7 +4640,6 @@ impl<N: NetworkParams> QSearch<N> {
         pv_node: bool,
         prior_captured: Option<Piece>,
         mut root_moves: Option<&mut Vec<RootMove>>,
-        scratch: &mut PickerStack,
     ) -> Value {
         let ply = node.get();
         // `Root` is a PV node, so `pv_node` is also true at the root.
@@ -4636,7 +4652,7 @@ impl<N: NetworkParams> QSearch<N> {
         if depth <= 0 {
             self.pv_node = pv_node;
             self.set_read_tt(true);
-            return self.qsearch(pos, node, alpha, beta, scratch);
+            return self.qsearch(pos, node, alpha, beta);
         }
 
         // The node starts unmarked; every return below leaves this holding the
@@ -5028,10 +5044,9 @@ impl<N: NetworkParams> QSearch<N> {
                 && cut_value >= beta
             {
                 if !cut_capture {
-                    update_quiet_histories(
-                        &mut self.histories,
+                    self.update_quiet_histories(
                         pos,
-                        node.window(&self.stack),
+                        node,
                         ttm,
                         params::TT_CUT_BONUS_DEPTH.get() * depth,
                     );
@@ -5041,9 +5056,8 @@ impl<N: NetworkParams> QSearch<N> {
                     && !prior_capture
                     && let Some(pc) = pos.board().get(psq)
                 {
-                    update_continuation_histories(
-                        &mut self.histories,
-                        node.parent_window(&self.stack),
+                    self.update_continuation_histories::<1>(
+                        node,
                         pc,
                         psq,
                         params::TT_CUT_CONT_PENALTY.get(),
@@ -5163,7 +5177,7 @@ impl<N: NetworkParams> QSearch<N> {
             {
                 self.pv_node = false;
                 self.set_read_tt(true);
-                return self.qsearch(pos, node, alpha, beta, scratch);
+                return self.qsearch(pos, node, alpha, beta);
             }
 
             // Step 9. Futility pruning.
@@ -5243,7 +5257,6 @@ impl<N: NetworkParams> QSearch<N> {
                     false,
                     None,
                     None,
-                    scratch,
                 );
                 // The null child is the only thing a returned `null_value`
                 // comes from; the verification search below only gates it, so
@@ -5278,7 +5291,6 @@ impl<N: NetworkParams> QSearch<N> {
                         false,
                         prior_captured,
                         None,
-                        scratch,
                     );
                     // A re-entry on this node's own ply: it overwrites the live
                     // marks, which are restored here rather than kept, since
@@ -5334,11 +5346,9 @@ impl<N: NetworkParams> QSearch<N> {
                     pos,
                     picker_tt_move,
                     prob_cut_beta - static_eval,
-                    node.picker(scratch, singular),
+                    node.picker(singular),
                 );
-                while let Some(mv) =
-                    mp.next_move(pos, &self.histories, node.picker(scratch, singular))
-                {
+                while let Some(mv) = self.histories.next_move(&mut mp, pos) {
                     if Some(mv) == excluded_move || !pos.is_legal(mv) {
                         continue;
                     }
@@ -5363,13 +5373,8 @@ impl<N: NetworkParams> QSearch<N> {
                     self.set_read_tt(true);
                     #[cfg(feature = "verbose3")]
                     let node_marks = self.held();
-                    let mut value = -self.qsearch(
-                        pos,
-                        node.child(),
-                        -prob_cut_beta,
-                        -prob_cut_beta + 1,
-                        scratch,
-                    );
+                    let mut value =
+                        -self.qsearch(pos, node.child(), -prob_cut_beta, -prob_cut_beta + 1);
                     if value >= prob_cut_beta && prob_cut_depth > 0 {
                         value = -self.search(
                             pos,
@@ -5381,7 +5386,6 @@ impl<N: NetworkParams> QSearch<N> {
                             false,
                             undo.captured(),
                             None,
-                            scratch,
                         );
                     }
                     #[cfg(feature = "verbose3")]
@@ -5444,9 +5448,8 @@ impl<N: NetworkParams> QSearch<N> {
             pos,
             picker_tt_move,
             depth,
-            ply,
             cont_planes,
-            node.picker(scratch, singular),
+            node.picker(singular),
         );
 
         let mut move_count = 0i32;
@@ -5458,7 +5461,7 @@ impl<N: NetworkParams> QSearch<N> {
         #[cfg(not(lazy_smp_spread))]
         macro_rules! picked_move {
             ($this:expr) => {
-                mp.next_move(pos, &$this.histories, node.picker(scratch, singular))
+                $this.histories.next_move(&mut mp, pos)
             };
         }
         #[cfg(lazy_smp_spread)]
@@ -5467,7 +5470,9 @@ impl<N: NetworkParams> QSearch<N> {
         macro_rules! picked_move {
             ($this:expr) => {
                 $this.spread.pick(s, move_count == 0, || {
-                    mp.next_move(pos, &$this.histories, node.picker(scratch, singular))
+                    $this
+                        .histories
+                        .next_move(&mut mp, pos)
                         .map(|mv| (mv, mp.in_quiet_stage()))
                 })
             };
@@ -5689,7 +5694,6 @@ impl<N: NetworkParams> QSearch<N> {
                     false,
                     prior_captured,
                     None,
-                    scratch,
                 );
                 // A re-entry on this node's own ply, so its marks are held aside
                 // and folded in only where `s_value` becomes this node's value.
@@ -5749,10 +5753,9 @@ impl<N: NetworkParams> QSearch<N> {
                         let bonus = ((s_value - node_eval) * params::MULTICUT_CORRECTION.get()
                             / 1024)
                             .clamp(-256, 256);
-                        update_correction_history(
-                            &mut self.histories,
+                        self.update_correction_history(
                             pos,
-                            node.window(&self.stack),
+                            node,
                             params::MULTICUT_CORRECTION_SCALE.get() * bonus / 1024,
                         );
                     }
@@ -5909,7 +5912,6 @@ impl<N: NetworkParams> QSearch<N> {
                     false,
                     undo.captured(),
                     None,
-                    scratch,
                 );
                 self.stack[s].reduction = 0;
                 if value > alpha {
@@ -5928,12 +5930,10 @@ impl<N: NetworkParams> QSearch<N> {
                             false,
                             undo.captured(),
                             None,
-                            scratch,
                         );
                     }
-                    update_continuation_histories(
-                        &mut self.histories,
-                        node.window(&self.stack),
+                    self.update_continuation_histories::<0>(
+                        node,
                         moved_piece,
                         mv.to_sq(),
                         params::RESEARCH_CONT_BONUS.get(),
@@ -5955,7 +5955,6 @@ impl<N: NetworkParams> QSearch<N> {
                     true,
                     undo.captured(),
                     None,
-                    scratch,
                 );
             } else if !pv_node || move_count > 1 {
                 if tt_move.is_none() {
@@ -5976,7 +5975,6 @@ impl<N: NetworkParams> QSearch<N> {
                     false,
                     undo.captured(),
                     None,
-                    scratch,
                 );
             }
 
@@ -6002,7 +6000,6 @@ impl<N: NetworkParams> QSearch<N> {
                     true,
                     undo.captured(),
                     None,
-                    scratch,
                 );
             }
 
@@ -6134,8 +6131,8 @@ impl<N: NetworkParams> QSearch<N> {
                     let counts = move_count > 1;
                     if counts {
                         match self.best_move_tally {
-                            Some(slots) => {
-                                slots[0].fetch_add(1, Ordering::Relaxed);
+                            Some(seat) => {
+                                BEST_MOVE_TALLY[seat.own()].fetch_add(1, Ordering::Relaxed);
                             }
                             None => self.best_move_changes += 1.0,
                         }
@@ -6244,11 +6241,9 @@ impl<N: NetworkParams> QSearch<N> {
                 self.mated_for(us, ply)
             };
         } else if let Some(best) = best_move.filter(|m| m.is_ok()) {
-            update_all_stats(
-                &mut self.histories,
+            self.update_all_stats(
                 pos,
-                node.window(&self.stack),
-                node.parent_window(&self.stack),
+                node,
                 best,
                 prev_sq,
                 quiets_searched.as_slice(),
@@ -6290,9 +6285,8 @@ impl<N: NetworkParams> QSearch<N> {
             let share =
                 |scale: i32, unit: i64| (i64::from(scaled_bonus) * i64::from(scale) / unit) as i32;
             if let Some(pc) = pos.board().get(psq) {
-                update_continuation_histories(
-                    &mut self.histories,
-                    node.parent_window(&self.stack),
+                self.update_continuation_histories::<1>(
+                    node,
                     pc,
                     psq,
                     share(params::PRIOR_CONT_SCALE.get(), 16384),
@@ -6378,10 +6372,9 @@ impl<N: NetworkParams> QSearch<N> {
                 params::CORR_BONUS_NO_BEST.get()
             };
             let bonus = ((best_value - static_eval) * depth * sign / 128).clamp(-256, 256);
-            update_correction_history(
-                &mut self.histories,
+            self.update_correction_history(
                 pos,
-                node.window(&self.stack),
+                node,
                 params::CORR_BONUS_SCALE.get() * bonus / 1024,
             );
         }
@@ -6591,9 +6584,10 @@ mod tests {
         }
     }
 
-    /// A search's stack and picker buffers are its block's, and are written
-    /// fresh each time a search is built there, whatever the last search over
-    /// the block left in them.
+    /// A search's stack and picker buffers are its block's. The stack is
+    /// written fresh each time a search is built there; the picker buffers
+    /// ride in the history bundle and keep what the last search left, which a
+    /// picker clears when it generates into its buffer.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_search_is_built_with_a_fresh_stack_and_picker_buffers_in_its_block() {
@@ -6617,15 +6611,24 @@ mod tests {
                 assert!(cell.pv.is_empty() && cell.pv.capacity() > MAX_PLY as usize);
                 cell.static_eval = 5;
             }
-            q.lend_picker_scratch(|_, scratch| {
-                assert!(inside(scratch.as_ptr().addr(), size_of_val(scratch)));
-                assert!(scratch.iter().flatten().all(|b| b.is_empty()));
-                for buffer in scratch.iter_mut().flatten() {
-                    buffer.push_for_test();
-                }
-            });
+            let pickers = &mut *q.histories.pickers;
+            assert!(inside(pickers.as_ptr().addr(), size_of_val(pickers)));
+            for buffer in pickers.iter_mut() {
+                buffer.push_for_test();
+            }
             histories = q.into_histories();
         }
+
+        // Every buffer holds a move the last search left; a picker over one
+        // yields exactly its own position's captures, in victim order.
+        let p = pos("9/9/9/9/b3R3g/9/4p4/9/K7k b - 1");
+        let mut mp =
+            MovePicker::new_qsearch(&p, None, [ContPlane::SENTINEL; 6], Ply::ROOT.picker(false));
+        let mut order = Vec::new();
+        while let Some(m) = histories.next_move(&mut mp, &p) {
+            order.push(crate::text_str::format_usi_move(m));
+        }
+        assert_eq!(order, ["5e9e", "5e1e", "5e5g"]);
     }
 
     /// A game over a block another game has used searches exactly as the first
@@ -8780,19 +8783,24 @@ mod tests {
         let net = zero_net();
         let _tt = fresh_tt();
 
-        // Four workers; the main worker (slot 0) folds them all.
-        static SLOTS: [TallySlot; 4] = [const { TallySlot::new() }; 4];
-        let slots: &'static [TallySlot] = &SLOTS;
-        slots[0].store(2, Ordering::Relaxed);
-        slots[1].store(3, Ordering::Relaxed);
-        slots[2].store(0, Ordering::Relaxed);
-        slots[3].store(5, Ordering::Relaxed);
-
+        // Four workers; the main worker (slot 0) folds them all. The slots are
+        // written once the block is held, so no other test's search writes
+        // them in between.
+        let workers = WORKER_BLOCKS.min(4);
+        let slots = &BEST_MOVE_TALLY[..workers];
         let mut main = crate::worker_block::turns::search(net.network());
-        main.set_best_move_tally(slots, 0);
+        for (slot, count) in slots.iter().zip([2, 3, 0, 5]) {
+            slot.store(count, Ordering::Relaxed);
+        }
+        let expected: u32 = [2, 3, 0, 5][..workers].iter().sum();
+        main.set_best_move_tally(WorkerIndex::MAIN, workers);
         let mut tot = 1.0; // a pre-existing aged statistic is added to, not replaced
         main.fold_best_move_changes(&mut tot);
-        assert_eq!(tot, 1.0 + 10.0, "main folds every worker's count (2+3+0+5)");
+        assert_eq!(
+            tot,
+            1.0 + f64::from(expected),
+            "main folds every worker's count"
+        );
         for (i, s) in slots.iter().enumerate() {
             assert_eq!(s.load(Ordering::Relaxed), 0, "slot {i} reset by the fold");
         }
@@ -8801,9 +8809,12 @@ mod tests {
         // that. Its search is built in the same block, once the main one is
         // gone.
         drop(main);
-        slots[1].store(7, Ordering::Relaxed);
         let mut helper = crate::worker_block::turns::search(net.network());
-        helper.set_best_move_tally(slots, 1);
+        let Some(helper_index) = WorkerIndex::new(1) else {
+            return;
+        };
+        slots[1].store(7, Ordering::Relaxed);
+        helper.set_best_move_tally(helper_index, workers);
         let mut htot = 4.0;
         helper.fold_best_move_changes(&mut htot);
         assert_eq!(htot, 4.0, "a helper folds nothing");
@@ -9257,20 +9268,17 @@ mod tests {
             q.root_depth = root_depth;
             let mut root_moves = generate_root_moves(&p);
             let mut work = p.clone();
-            q.lend_picker_scratch(|this, scratch| {
-                this.search(
-                    &mut work,
-                    Ply::ROOT,
-                    -VALUE_INFINITE,
-                    VALUE_INFINITE,
-                    1,
-                    false,
-                    true,
-                    None,
-                    Some(&mut root_moves),
-                    scratch,
-                )
-            });
+            (*q).search(
+                &mut work,
+                Ply::ROOT,
+                -VALUE_INFINITE,
+                VALUE_INFINITE,
+                1,
+                false,
+                true,
+                None,
+                Some(&mut root_moves),
+            );
             let first = &root_moves[0];
             assert_eq!(
                 first.pv.len() > 1,
@@ -9522,20 +9530,17 @@ mod tests {
 
         // A small zero-window above 0 makes every white king move (value 0) fail
         // low without tripping razoring (which needs eval < alpha - 339).
-        let v = q.lend_picker_scratch(|this, scratch| {
-            this.search(
-                &mut p,
-                Ply::new(1).unwrap(),
-                1,
-                2,
-                1,
-                false,
-                false,
-                None,
-                None,
-                scratch,
-            )
-        });
+        let v = (*q).search(
+            &mut p,
+            Ply::new(1).unwrap(),
+            1,
+            2,
+            1,
+            false,
+            false,
+            None,
+            None,
+        );
         assert_eq!(v, 0);
 
         // bonusScale = -235 - (-20000/109) + 59 = 7; scaledBonus = 65*7 = 455.
@@ -9653,7 +9658,7 @@ mod tests {
             "position set must include a hand-heavy case"
         );
 
-        let hist = crate::worker_block::turns::histories();
+        let mut hist = crate::worker_block::turns::histories();
 
         for (p, sfen) in positions.iter().zip(TORN_ENTRY_SFENS) {
             let mut legal = Vec::new();
@@ -9700,32 +9705,23 @@ mod tests {
             // pattern.
             let mut inputs: Vec<Option<Move>> = vec![None];
             inputs.extend(accepted.iter().map(|&m| Some(m)));
-            let mut q_scratch = PickerScratch::new();
-            let mut main_scratch = PickerScratch::new();
             for tt_move in inputs {
-                for (mut mp, buffer) in [
-                    (
-                        MovePicker::new_qsearch(
-                            p,
-                            tt_move,
-                            [ContPlane::SENTINEL; 6],
-                            &mut q_scratch,
-                        ),
-                        &mut q_scratch,
+                for mut mp in [
+                    MovePicker::new_qsearch(
+                        p,
+                        tt_move,
+                        [ContPlane::SENTINEL; 6],
+                        Ply::ROOT.picker(false),
                     ),
-                    (
-                        MovePicker::new_main_search(
-                            p,
-                            tt_move,
-                            6,
-                            0,
-                            [ContPlane::SENTINEL; 6],
-                            &mut main_scratch,
-                        ),
-                        &mut main_scratch,
+                    MovePicker::new_main_search(
+                        p,
+                        tt_move,
+                        6,
+                        [ContPlane::SENTINEL; 6],
+                        Ply::ROOT.picker(true),
                     ),
                 ] {
-                    while let Some(m) = mp.next_move(p, &hist, buffer) {
+                    while let Some(m) = hist.next_move(&mut mp, p) {
                         assert!(
                             legal_set.contains(&m),
                             "{sfen}: MovePicker yielded illegal {m:?} for tt_move={tt_move:?}"
@@ -10218,8 +10214,6 @@ mod tests {
         ];
         const DEPTH: i32 = 11;
 
-        static SLOTS: [TallySlot; 2] = [const { TallySlot::new() }; 2];
-
         #[cfg_attr(miri, ignore)]
         #[test]
         fn no_move_is_searched_twice_after_a_singular_search() {
@@ -10242,7 +10236,9 @@ mod tests {
                         .map(|index| {
                             scope.spawn(move || {
                                 let mut search = crate::worker_block::turns::search(net);
-                                search.set_best_move_tally(&SLOTS, index);
+                                if let Some(worker) = WorkerIndex::new(index) {
+                                    search.set_best_move_tally(worker, WORKER_BLOCKS.min(2));
+                                }
                                 search.set_spread(true, 2);
                                 search.run_worker(p, generate_root_moves(p), DEPTH);
                                 search.singular_audit

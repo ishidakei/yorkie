@@ -80,10 +80,12 @@ pub use history::{
     CorrChannel, LOW_PLY_HISTORY_SIZE, LowPlyHistory, PieceToHistory, SharedHistories,
     TtMoveHistory, apply_gravity,
 };
-pub use movepick::{MovePicker, PickerScratch};
+pub use movepick::PickerScratch;
+#[cfg(feature = "verbose2")]
+pub use qsearch::NODE_TALLY;
 pub use qsearch::{
-    QSearch, QSearchOutcome, RootWidth, SearchControl, TallySlot, TimeControl, VALUE_INFINITE,
-    VALUE_MATE_FLAT, WorkerResult, WorkerSearch,
+    BEST_MOVE_TALLY, QSearch, QSearchOutcome, RootWidth, SearchControl, TallySlot, TimeControl,
+    VALUE_INFINITE, VALUE_MATE_FLAT, WorkerResult, WorkerSearch,
 };
 // The per-game evaluation noise: only a build that carries it.
 #[cfg(feature = "random")]
@@ -99,10 +101,7 @@ pub use root::{
     EnteringKingConfig, EnteringKingRule, RootKind, RootMove, RootOutcome, WorkerVote,
     declaration_win, generate_root_moves, select_best_worker,
 };
-pub use update::{
-    Histories, SearchStackCell, WorkerHistories, update_all_stats, update_continuation_histories,
-    update_correction_history, update_quiet_histories,
-};
+pub use update::{Histories, SearchStackCell, WorkerHistories};
 
 /// Search limits for one `go` invocation.
 ///

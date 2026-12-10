@@ -1,4 +1,4 @@
-//! History-table skeletons the [`MovePicker`](crate::MovePicker) consults for
+//! History-table skeletons the move picker consults for
 //! move ordering.
 //!
 //! Each table is either zero-filled (via `new`) or filled once with the
@@ -100,7 +100,7 @@ fn prefetch_t0<T>(entry: &T) {
 /// computation had.
 ///
 /// The plane number is held in a `u16` rather than a `usize`. Six of these ride
-/// in a [`MovePicker`](crate::MovePicker) and two in every search stack cell, so
+/// in a move picker and two in every search stack cell, so
 /// the six bytes a plane number does not need are six bytes of those two
 /// per-node structures. A table with more planes than a `u16` can address fails
 /// the build rather than truncating a plane number.
@@ -148,6 +148,33 @@ impl<const N: usize> PlaneIndex<N> {
 /// Number of low-ply planes the reference keeps (`LOW_PLY_HISTORY_SIZE`):
 /// `lowPlyHistory` is indexed by `ply` for `ply < 5`.
 pub const LOW_PLY_HISTORY_SIZE: usize = 5;
+
+/// A ply [`LowPlyHistory`] has a row for: below [`LOW_PLY_HISTORY_SIZE`].
+///
+/// [`LowPly::new`] is the one way to make one and refuses a ply the table does
+/// not cover, so a lookup through it needs no check.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LowPly(u8);
+
+impl LowPly {
+    /// `ply`, or `None` when the table has no row for it, a negative ply
+    /// included.
+    #[inline(always)]
+    pub fn new(ply: i32) -> Option<Self> {
+        ((ply as u32 as usize) < LOW_PLY_HISTORY_SIZE).then_some(Self(ply as u8))
+    }
+
+    /// The row number, known to the compiler to be inside the table.
+    #[inline(always)]
+    fn get(self) -> usize {
+        let i = self.0 as usize;
+        debug_assert!(i < LOW_PLY_HISTORY_SIZE);
+        // SAFETY: the field is private and `new` bounds it below
+        // `LOW_PLY_HISTORY_SIZE`.
+        unsafe { core::hint::assert_unchecked(i < LOW_PLY_HISTORY_SIZE) };
+        i
+    }
+}
 
 /// Per-table gravity limits `D` (the `StatsEntry<T, D>` template parameter),
 /// one constant per history table. Every update is clamped and pulled toward
@@ -298,8 +325,11 @@ impl CapturePieceToHistory {
     /// (`D = 10692`).
     #[inline(always)]
     pub fn update(&mut self, moved: Piece, to: Square, captured: Piece, bonus: i32) {
-        let cell = &mut self.table[piece_code(moved)][to.index() as usize][captured_code(captured)];
-        *cell = apply_gravity(*cell, bonus, CAPTURE_HISTORY_D);
+        self.table[piece_code(moved)][to.index() as usize][captured_code(captured)] = apply_gravity(
+            self.table[piece_code(moved)][to.index() as usize][captured_code(captured)],
+            bonus,
+            CAPTURE_HISTORY_D,
+        );
     }
 }
 
@@ -372,33 +402,11 @@ impl ButterflyHistory {
         self.table[us.index()][move16(m)] as i32
     }
 
-    /// The side-to-move `us` row, for a caller that reads many moves of one
-    /// side; its [`MoveRow::get`] equals [`Self::get`] with `us`.
-    pub fn row(&self, us: Color) -> MoveRow<'_> {
-        MoveRow {
-            entries: &self.table[us.index()],
-        }
-    }
-
     /// Gravity-update `mainHistory[us][move.raw16]` (`D = 7183`).
     #[inline(always)]
     pub fn update(&mut self, us: Color, m: Move, bonus: i32) {
-        let cell = &mut self.table[us.index()][move16(m)];
-        *cell = apply_gravity(*cell, bonus, MAIN_HISTORY_D);
-    }
-}
-
-/// One row of a butterfly-shaped table (`mainHistory[us]`, `lowPlyHistory[ply]`),
-/// indexed by the move's low 16 bits.
-#[derive(Clone, Copy)]
-pub struct MoveRow<'a> {
-    entries: &'a [i16; 1 << 16],
-}
-
-impl MoveRow<'_> {
-    /// The entry for `m`.
-    pub fn get(self, m: Move) -> i32 {
-        self.entries[move16(m)] as i32
+        self.table[us.index()][move16(m)] =
+            apply_gravity(self.table[us.index()][move16(m)], bonus, MAIN_HISTORY_D);
     }
 }
 
@@ -455,8 +463,21 @@ impl PieceToHistory {
 
     /// Gravity-update the `[pc][to]` continuation entry (`D = 30000`).
     pub fn update(&mut self, pc: Piece, to: Square, bonus: i32) {
-        let cell = &mut self.table[piece_code(pc)][to.index() as usize];
-        *cell = apply_gravity(*cell, bonus, CONTINUATION_HISTORY_D);
+        self.table[piece_code(pc)][to.index() as usize] = apply_gravity(
+            self.table[piece_code(pc)][to.index() as usize],
+            bonus,
+            CONTINUATION_HISTORY_D,
+        );
+    }
+
+    /// Gravity-update the entry at `ps`; equal to [`Self::update`] of the
+    /// piece and square `ps` was built from.
+    pub fn update_ps(&mut self, ps: PieceSquare, bonus: i32) {
+        self.table.as_flattened_mut()[ps.get()] = apply_gravity(
+            self.table.as_flattened()[ps.get()],
+            bonus,
+            CONTINUATION_HISTORY_D,
+        );
     }
 }
 
@@ -501,16 +522,22 @@ impl LowPlyHistory {
         self.table[ply][move16(m)] as i32
     }
 
-    /// The `ply` row, or `None` for a ply the table does not cover; its
-    /// [`MoveRow::get`] equals [`Self::get`] with `ply`.
-    pub fn row(&self, ply: usize) -> Option<MoveRow<'_>> {
-        self.table.get(ply).map(|entries| MoveRow { entries })
+    /// The near-root bonus for `m` at the row `ply` names; equal to
+    /// [`Self::get`] with that ply.
+    pub fn get_at(&self, ply: LowPly, m: Move) -> i32 {
+        self.table[ply.get()][move16(m)] as i32
     }
     /// Gravity-update `lowPlyHistory[ply][move.raw16]` (`D = 7183`). The caller
     /// guarantees `ply < LOW_PLY_HISTORY_SIZE`.
     pub fn update(&mut self, ply: usize, m: Move, bonus: i32) {
-        let cell = &mut self.table[ply][move16(m)];
-        *cell = apply_gravity(*cell, bonus, LOW_PLY_HISTORY_D);
+        self.table[ply][move16(m)] =
+            apply_gravity(self.table[ply][move16(m)], bonus, LOW_PLY_HISTORY_D);
+    }
+
+    /// Gravity-update the entry for `m` in the row `ply` names (`D = 7183`).
+    pub fn update_at(&mut self, ply: LowPly, m: Move, bonus: i32) {
+        self.table[ply.get()][move16(m)] =
+            apply_gravity(self.table[ply.get()][move16(m)], bonus, LOW_PLY_HISTORY_D);
     }
 }
 
@@ -759,14 +786,18 @@ impl SharedHistories {
 
     /// The correction table's `(address, byte length)`.
     pub fn correction_region(&self) -> (usize, usize) {
-        let entries = self.correction_entries();
-        (entries.as_ptr().addr(), size_of_val(entries))
+        (
+            self.correction.as_ptr().addr(),
+            (self.corr_mask + 1) * CORR_SLOT_LEN * size_of::<AtomicI16>(),
+        )
     }
 
     /// The pawn table's `(address, byte length)`.
     pub fn pawn_region(&self) -> (usize, usize) {
-        let entries = self.pawn_entries();
-        (entries.as_ptr().addr(), size_of_val(entries))
+        (
+            self.pawn.as_ptr().addr(),
+            (self.pawn_mask + 1) * PAWN_SLOT_LEN * size_of::<AtomicI16>(),
+        )
     }
 
     /// Whether `self` and `other` address the same two tables.
@@ -908,30 +939,36 @@ impl SharedHistories {
         prefetch_t0(self.corr_cell(child.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack));
     }
 
-    /// The whole plane keyed by `pawn_key`, for a caller that reads many
-    /// entries of one position's plane: the key is masked, and the table's
-    /// base read, once rather than per entry.
-    pub fn pawn_plane(&self, pawn_key: u64) -> PawnPlane<'_> {
+    /// The plane keyed by `pawn_key`, for a caller that reads many entries of
+    /// one position's plane: the key is masked once rather than per entry.
+    pub fn pawn_plane(&self, pawn_key: u64) -> PawnPlane {
         #[cfg(feature = "dupstats")]
         if !self.pawn_own
             && let Some(node) = &self.delegate
         {
             return node.pawn_plane(pawn_key);
         }
-        let start = pawn_plane_of(pawn_key, self.pawn_mask) * PAWN_SLOT_LEN;
-        debug_assert!(start + PAWN_SLOT_LEN <= (self.pawn_mask + 1) * PAWN_SLOT_LEN);
-        // SAFETY: as in `Self::pawn_cell`, the masked plane number is below
-        // `pawn_mask + 1` and the table holds `(pawn_mask + 1) * PAWN_SLOT_LEN`
-        // entries, so the `PAWN_SLOT_LEN` entries from `start` are in the
-        // table; an array of `AtomicI16` has the layout of that run.
-        let entries = unsafe {
-            &*self
-                .pawn
-                .as_ptr()
-                .add(start)
-                .cast::<[AtomicI16; PAWN_SLOT_LEN]>()
-        };
-        PawnPlane { entries }
+        PawnPlane(pawn_plane_of(pawn_key, self.pawn_mask) * PAWN_SLOT_LEN)
+    }
+
+    /// The entry at `ps` in `plane`; equal to [`Self::pawn_get`] with the key
+    /// `plane` was resolved from and the piece and square `ps` was built from.
+    pub fn pawn_get_at(&self, plane: PawnPlane, ps: PieceSquare) -> i32 {
+        #[cfg(feature = "dupstats")]
+        if !self.pawn_own
+            && let Some(node) = &self.delegate
+        {
+            return node.pawn_get_at(plane, ps);
+        }
+        let i = plane.0 + ps.get();
+        debug_assert!(i < (self.pawn_mask + 1) * PAWN_SLOT_LEN);
+        // SAFETY: `plane` was resolved by `Self::pawn_plane` of this set, which
+        // routes to the same table this lookup does, so it is a masked plane
+        // number, below `pawn_mask + 1`, times `PAWN_SLOT_LEN`, and `ps` is
+        // below `PAWN_SLOT_LEN`; the table holds `(pawn_mask + 1) *
+        // PAWN_SLOT_LEN` entries, which live as long as the handle, and an
+        // entry is only reached by shared reference.
+        unsafe { (*self.pawn.as_ptr().add(i)).load(Ordering::Relaxed) as i32 }
     }
 }
 
@@ -942,19 +979,11 @@ fn pawn_plane_of(pawn_key: u64, pawn_mask: usize) -> usize {
 }
 
 /// One plane of the pawn history, resolved from a pawn key by
-/// [`SharedHistories::pawn_plane`].
-#[derive(Clone, Copy)]
-pub struct PawnPlane<'a> {
-    entries: &'a [AtomicI16; PAWN_SLOT_LEN],
-}
-
-impl PawnPlane<'_> {
-    /// The entry at `ps`; equal to [`SharedHistories::pawn_get`] with this
-    /// plane's key and the piece and square `ps` was built from.
-    pub fn get(self, ps: PieceSquare) -> i32 {
-        self.entries[ps.get()].load(Ordering::Relaxed) as i32
-    }
-}
+/// [`SharedHistories::pawn_plane`]: the index of the plane's first entry. It
+/// holds no reference to the table; a lookup names the table at the use
+/// ([`SharedHistories::pawn_get_at`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PawnPlane(usize);
 
 /// The storage of a [`ContinuationCorrectionHistory`].
 pub(crate) type ContCorrTable = [[[i16; SQ_NB]; PIECE_NB]; CONT_CORR_PLANES];
@@ -1015,8 +1044,11 @@ impl ContinuationCorrectionHistory {
 
     /// Gravity-update the inner `[pc][to]` entry in `plane` (`D = 1024`).
     pub fn update_at(&mut self, plane: CorrPlane, pc: Piece, to: Square, bonus: i32) {
-        let cell = &mut self.table[plane.get()][piece_code(pc)][to.index() as usize];
-        *cell = apply_gravity(*cell, bonus, CORRECTION_HISTORY_D);
+        self.table[plane.get()][piece_code(pc)][to.index() as usize] = apply_gravity(
+            self.table[plane.get()][piece_code(pc)][to.index() as usize],
+            bonus,
+            CORRECTION_HISTORY_D,
+        );
     }
 }
 
@@ -1075,9 +1107,15 @@ impl ContinuationHistory {
     pub fn update_at(&mut self, plane: ContPlane, pc: Piece, to: Square, bonus: i32) {
         self.table[plane.get()].update(pc, to, bonus);
     }
-    /// Borrow `plane` whole, so a search that keeps its continuation table in
-    /// this multi-plane form can hand the picker the six planes its `contHist`
-    /// array names.
+
+    /// Gravity-update the inner entry `ps` in `plane`; equal to
+    /// [`Self::update_at`] of the piece and square `ps` was built from.
+    pub fn update_at_ps(&mut self, plane: ContPlane, ps: PieceSquare, bonus: i32) {
+        self.table[plane.get()].update_ps(ps, bonus);
+    }
+    /// Borrow `plane` whole, for a test that checks where a plane lies and
+    /// what it reads.
+    #[cfg(test)]
     pub fn plane(&self, plane: ContPlane) -> &PieceToHistory {
         &self.table[plane.get()]
     }
@@ -1318,7 +1356,7 @@ mod shared_tests {
                 for &pc in &pieces {
                     for &sq in &squares {
                         assert_eq!(
-                            plane.get(PieceSquare::new(pc, sq)),
+                            sh.pawn_get_at(plane, PieceSquare::new(pc, sq)),
                             sh.pawn_get(key, pc, sq),
                             "tc {tc} key {key:#x}"
                         );

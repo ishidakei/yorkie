@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use yorkie_search::history::LOW_PLY_HISTORY_FILL;
+use yorkie_search::worker_block::WORKER_BLOCKS;
 use yorkie_search::{
-    QSearch, SharedHistories, TallySlot, WorkerHistories, WorkerResult, WorkerSearch,
-    generate_root_moves,
+    QSearch, SharedHistories, WorkerHistories, WorkerResult, WorkerSearch, generate_root_moves,
 };
 mod text_str;
 
@@ -74,8 +74,6 @@ fn is_legal(pos: &Position, mv: Move) -> bool {
     legal.contains(&mv)
 }
 
-static SLOTS: [TallySlot; 2] = [TallySlot::new(), TallySlot::new()];
-
 /// What `QSearch::new` builds, once the other worker's thread has given worker
 /// 0's block back: the engine's constructor claims the block or panics, and
 /// the two workers here take turns at it.
@@ -112,7 +110,12 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
         let workers = [0, 1].map(|index| {
             scope.spawn(move || {
                 let mut search = search_in_turn(net);
-                search.set_best_move_tally(&SLOTS, index);
+                // Seated in the per-worker tallies where the build has a block
+                // for the worker; in a one-block build the second search runs
+                // unseated, as a lone search does.
+                if let Some(worker) = yorkie_search::worker_block::WorkerIndex::new(index) {
+                    search.set_best_move_tally(worker, WORKER_BLOCKS.min(2));
+                }
                 search.run_worker(pos, generate_root_moves(pos), depth)
             })
         });

@@ -5,8 +5,8 @@
 //! stage is *entered*, after the earlier stages' moves have been emitted and
 //! their subtrees searched. Those subtrees write the very history cells a later
 //! stage's scoring reads, so a construction-time snapshot of the scores would
-//! order moves differently. [`MovePicker::next_move`] therefore takes the live
-//! [`Histories`] and scores each stage at stage-entry time, and holds the
+//! order moves differently. `Histories::next_move` therefore reads the live
+//! tables and scores each stage at stage-entry time, and holds the
 //! continuation planes as flat plane indices into the live
 //! [`ContinuationHistory`](crate::ContinuationHistory) rather than as snapshots.
 //!
@@ -33,13 +33,14 @@
 //! reference: repetition is handled by scoring, never by filtering the move out
 //! of the picker.
 
-use yorkie_state::{CheckSquares, ExtMove, Move, MoveSink, Position, piece_value};
+use yorkie_state::{CheckSquares, Color, ExtMove, Move, MoveSink, Position};
 
 use crate::config::GENERATE_ALL_LEGAL_MOVES;
-use crate::history::{ContPlane, MoveRow, PawnPlane, PieceSquare, PieceToHistory};
+use crate::history::{ContPlane, LowPly, PawnPlane, PieceSquare};
 #[cfg(test)]
 use crate::history::{LOW_PLY_HISTORY_FILL, LOW_PLY_HISTORY_SIZE};
 use crate::params;
+use crate::qsearch::{PICKER_BUFFERS, Ply};
 use crate::update::Histories;
 
 /// `goodQuietThreshold`: quiets scoring above this go to `GOOD_QUIET`, the rest
@@ -75,13 +76,13 @@ const EMPTY_SLOT: ExtMove = ExtMove {
     value: 0,
 };
 
-/// The per-node move buffer a [`MovePicker`] works in — the port's analogue of
+/// The per-node move buffer a move picker works in — the port's analogue of
 /// the reference's fixed `ExtMove moves[MAX_MOVES]` member array.
 ///
 /// A picker is constructed at every search node, so the buffer is never built
-/// there: the caller owns one per live picker and lends it out. The storage is
-/// inline, so lending one costs nothing and no node ever reaches the allocator;
-/// the caller allocates the whole set of buffers in one block.
+/// there: the search's history bundle holds one for each picker a node can
+/// have live, and a picker names its own by ply. The storage is inline, so no
+/// node ever reaches the allocator.
 pub struct PickerScratch {
     /// The single stage-machine buffer: captures (or evasions) first, then —
     /// for the main not-in-check picker — the raw quiets. The sort, bad-capture
@@ -115,6 +116,9 @@ impl PickerScratch {
     /// The number of moves held.
     #[inline]
     pub fn len(&self) -> usize {
+        debug_assert!(self.len <= self.buf.len());
+        // SAFETY: see `as_slice`.
+        unsafe { core::hint::assert_unchecked(self.len <= self.buf.len()) };
         self.len
     }
 
@@ -146,26 +150,23 @@ impl PickerScratch {
 
     /// Keep the moves `f` accepts, in order, and drop the rest.
     ///
-    /// `rest` starts at the slot the next kept move is written to, so the move
-    /// being examined sits `skipped` slots along it — one slot per move dropped
-    /// so far, since a kept move both consumes a slot and frees one. The loop
-    /// guard bounds that read and the slice bounds the write, where a pair of
-    /// indices into `buf` carried no bound at all. Every move is either kept or
-    /// skipped, so the moves left are the ones not skipped.
+    /// A kept move is written to slot `kept`, which is never past the slot
+    /// `i` it was read from, so both indices stay below the held count.
     #[inline]
     fn retain(&mut self, mut f: impl FnMut(&ExtMove) -> bool) {
-        let mut rest: &mut [ExtMove] = self.as_mut_slice();
-        let mut skipped = 0;
-        while skipped < rest.len() {
-            let m = rest[skipped];
+        let len = self.len();
+        let mut kept = 0;
+        for i in 0..len {
+            let m = self.buf[i];
             if f(&m) {
-                rest[0] = m;
-                rest = core::mem::take(&mut rest).split_at_mut(1).1;
-            } else {
-                skipped += 1;
+                // SAFETY: `kept` counts the moves kept from slots `0..i`, so
+                // it is at most `i`.
+                unsafe { core::hint::assert_unchecked(kept <= i) };
+                self.buf[kept] = m;
+                kept += 1;
             }
         }
-        self.len -= skipped;
+        self.len = kept;
     }
 }
 
@@ -245,48 +246,98 @@ fn partial_insertion_sort(a: &mut [ExtMove], limit: i32) {
     }
 }
 
-/// `score<CAPTURES>` for a single capture.
+// The 64-byte alignment of the sections of `sort_quiets` and
+// `Histories::next_move`. A function takes the
+// alignment of the section it is placed in, and a section takes the largest
+// alignment stated for it anywhere in its object file. The release build makes
+// a single object file, so this applies there. A build that splits the code
+// over several files only loses the alignment.
+#[cfg(not(miri))]
+core::arch::global_asm!(
+    ".pushsection .text.yorkie_sort_quiets,\"ax\",@progbits",
+    ".p2align 6",
+    ".popsection",
+    ".pushsection .text.yorkie_next_move,\"ax\",@progbits",
+    ".p2align 6",
+    ".popsection",
+);
+
+/// [`partial_insertion_sort`] of a quiet list, kept out of line. Inlined into
+/// the picker, whose buffer address is the bundle's plus the slot's offset,
+/// the sort's inner loop walks a pointer beside its index; here it walks the
+/// index alone.
+///
+/// The function starts on a 64-byte boundary, in a section of its own, because
+/// the build's 32-byte function alignment is not enough for it. Its inner loop
+/// is 27 bytes long and starts 0x50 bytes into the function. If the function
+/// starts 32 bytes into a cache line, the loop runs over into the next line,
+/// and that alone makes it take about 40% longer: about 1% of a single-thread
+/// search. Without the section, which of the two placements the function gets
+/// depends on the size of the code the linker puts before it.
+#[cfg_attr(not(miri), unsafe(link_section = ".text.yorkie_sort_quiets"))]
+#[inline(never)]
+fn sort_quiets(a: &mut [ExtMove], limit: i32) {
+    partial_insertion_sort(a, limit);
+}
+
+// The three scorers are macros over the bundle `$h` rather than methods of it.
+// A stage scores the moves of its buffer in place, and the buffer is a field of
+// the same bundle: a method taking the bundle would borrow all of it, buffer
+// included, while the loop holds the buffer. Expanded, each scorer names the
+// tables it reads as fields of `$h` at the use, which borrows those fields
+// alone.
+
+/// `score<CAPTURES>` for a single capture `$m` of `$pos`, against the tables of
+/// the bundle `$h`.
 ///
 /// The moving-piece index is the **after-promotion** piece: using the pre-move
 /// piece would index `captureHistory` wrongly for promoting captures.
-fn score_capture(pos: &Position, m: Move, hist: &Histories) -> i32 {
-    let to = m.to_sq();
-    let moved = m.moved_piece_after();
-    // A capture's destination always holds the victim, so this is never `None`;
-    // returning `0` on the impossible miss keeps the hot scorer panic-free.
-    let Some(victim) = pos.board().get(to) else {
-        return 0;
-    };
-    hist.capture.get(moved, to, victim)
-        + piece_value(victim) * params::MP_CAPTURE_WEIGHT.get() / 256
+macro_rules! score_capture {
+    ($h:expr, $pos:expr, $m:expr) => {{
+        let (pos, m): (&Position, Move) = ($pos, $m);
+        let to = m.to_sq();
+        // A capture's destination always holds the victim, so this is never
+        // `None`; `0` on the impossible miss keeps the hot scorer panic-free.
+        match pos.board().get(to) {
+            Some(victim) => {
+                $h.capture.get(m.moved_piece_after(), to, victim)
+                    + ::yorkie_state::piece_value(victim) * $crate::params::MP_CAPTURE_WEIGHT.get()
+                        / 256
+            }
+            None => 0,
+        }
+    }};
 }
 
-/// `score<EVASIONS>` for a single evasion. The `1 << 28` term makes capturing
-/// evasions outrank every quiet. `cont_plane0` is the flat index of
-/// `(ss-1)->continuationHistory` into `hist`.
-fn score_evasion(pos: &Position, m: Move, hist: &Histories, cont_plane0: ContPlane) -> i32 {
-    let to = m.to_sq();
-    let victim = if m.is_drop() {
-        None
-    } else {
-        pos.board().get(to)
-    };
-    if let Some(v) = victim {
-        piece_value(v) + (1 << 28)
-    } else {
-        let us = pos.side_to_move();
-        // `continuationHistory` is indexed by `pos.moved_piece(m)` ==
-        // `moved_piece_after()` (the after-promotion piece), which is well
-        // defined for drops too (the dropped piece with the side-to-move's
-        // colour) — the same reasoning applies in `score_capture`.
-        let pc = m.moved_piece_after();
-        hist.main.get(us, m) + hist.continuation.get_at(cont_plane0, pc, to)
-    }
+/// `score<EVASIONS>` for a single evasion `$m` of `$pos`, against the tables of
+/// the bundle `$h`. The `1 << 28` term makes capturing evasions outrank every
+/// quiet. `$plane0` is the plane of `(ss-1)->continuationHistory`.
+macro_rules! score_evasion {
+    ($h:expr, $pos:expr, $m:expr, $plane0:expr) => {{
+        let (pos, m, plane0): (&Position, Move, ContPlane) = ($pos, $m, $plane0);
+        let to = m.to_sq();
+        let victim = if m.is_drop() {
+            None
+        } else {
+            pos.board().get(to)
+        };
+        match victim {
+            Some(v) => ::yorkie_state::piece_value(v) + (1 << 28),
+            // `continuationHistory` is indexed by `pos.moved_piece(m)` ==
+            // `moved_piece_after()` (the after-promotion piece), which is well
+            // defined for drops too (the dropped piece with the side-to-move's
+            // colour) — the same reasoning applies in `score_capture!`.
+            None => {
+                $h.main.get(pos.side_to_move(), m)
+                    + $h.continuation.get_at(plane0, m.moved_piece_after(), to)
+            }
+        }
+    }};
 }
 
 /// `score<QUIETS>` for a single quiet move, every table position computed from
 /// scratch. The twin picker scores with it, so the twin tests pin
-/// [`QuietScorer::score`] to it.
+/// `score_quiet_at!` to it.
 #[cfg(test)]
 fn score_quiet(
     pos: &Position,
@@ -327,54 +378,58 @@ fn score_quiet(
     value
 }
 
-/// `score<QUIETS>`, with every table position that depends only on the node
+/// The table positions `score<QUIETS>` reads that depend only on the node,
 /// resolved once, when the quiets stage is entered, rather than once per move:
-/// the side-to-move row of the main history, the pawn-history plane of the
+/// the side to move (the main history's row), the pawn-history plane of the
 /// position's pawn key, the five continuation planes, and the low-ply row and
 /// its divisor. Per move, one `[pc][to]` index then serves all six `[pc][to]`
 /// planes.
 ///
+/// Every position is an index; the tables are named where a move is scored
+/// (`score_quiet_at!`), so the scorer holds no reference into them.
+///
 /// Reads continuation planes `[0][1][2][3][5]` — index `4` is deliberately
 /// absent. The Stockfish "threat by a lesser piece" term is `#if STOCKFISH`-
 /// only in the reference, so it is omitted.
-struct QuietScorer<'h> {
-    main: MoveRow<'h>,
-    pawn: PawnPlane<'h>,
-    cont: [&'h PieceToHistory; 5],
+#[derive(Clone, Copy)]
+struct QuietScorer {
+    us: Color,
+    pawn: PawnPlane,
+    cont: [ContPlane; 5],
     /// `lowPlyHistory[ply]` and `1 + ply`, near the root only.
-    low_ply: Option<(MoveRow<'h>, i32)>,
+    low_ply: Option<(LowPly, i32)>,
 }
 
-impl<'h> QuietScorer<'h> {
-    fn new(pos: &Position, ply: i32, hist: &'h Histories, planes: [ContPlane; 6]) -> Self {
-        let c = &hist.continuation;
-        // `ply` is never negative; the cast keeps a negative one out of the
-        // table as the `< LOW_PLY_HISTORY_SIZE` test on it does.
-        let low_ply = hist.low_ply.row(ply as usize).map(|row| (row, 1 + ply));
+impl Histories {
+    /// The node's [`QuietScorer`]: `pos` at `ply`, with the continuation
+    /// planes `planes`.
+    #[inline(always)]
+    fn quiet_scorer(&self, pos: &Position, ply: i32, planes: [ContPlane; 6]) -> QuietScorer {
         QuietScorer {
-            main: hist.main.row(pos.side_to_move()),
-            pawn: hist.shared.pawn_plane(pos.pawn_key()),
-            cont: [
-                c.plane(planes[0]),
-                c.plane(planes[1]),
-                c.plane(planes[2]),
-                c.plane(planes[3]),
-                c.plane(planes[5]),
-            ],
-            low_ply,
+            us: pos.side_to_move(),
+            pawn: self.shared.pawn_plane(pos.pawn_key()),
+            cont: [planes[0], planes[1], planes[2], planes[3], planes[5]],
+            low_ply: LowPly::new(ply).map(|row| (row, 1 + ply)),
         }
     }
+}
 
-    fn score(&self, pos: &Position, m: Move, check_squares: &CheckSquares) -> i32 {
+/// `score<QUIETS>` for `$m` of `$pos`, against the tables of the bundle `$h`,
+/// at the node the [`QuietScorer`] `$s` was resolved for; `$cs` is the node's
+/// `checkSquares` snapshot.
+macro_rules! score_quiet_at {
+    ($h:expr, $s:expr, $pos:expr, $m:expr, $cs:expr) => {{
+        let (s, pos, m, check_squares): (QuietScorer, &Position, Move, &CheckSquares) =
+            ($s, $pos, $m, $cs);
         let ps = PieceSquare::new(m.moved_piece_after(), m.to_sq());
 
-        let mut value = self.main.get(m) * params::MP_MAIN_WEIGHT.get() / 256;
-        value += self.pawn.get(ps) * params::MP_PAWN_WEIGHT.get() / 256;
-        value += self.cont[0].get_ps(ps);
-        value += self.cont[1].get_ps(ps);
-        value += self.cont[2].get_ps(ps);
-        value += self.cont[3].get_ps(ps);
-        value += self.cont[4].get_ps(ps);
+        let mut value = $h.main.get(s.us, m) * params::MP_MAIN_WEIGHT.get() / 256;
+        value += $h.shared.pawn_get_at(s.pawn, ps) * params::MP_PAWN_WEIGHT.get() / 256;
+        value += $h.continuation.get_at_ps(s.cont[0], ps);
+        value += $h.continuation.get_at_ps(s.cont[1], ps);
+        value += $h.continuation.get_at_ps(s.cont[2], ps);
+        value += $h.continuation.get_at_ps(s.cont[3], ps);
+        value += $h.continuation.get_at_ps(s.cont[4], ps);
 
         // Bonus for a direct check that is not a losing sacrifice. Reads the
         // `checkSquares` snapshot taken once at `QUIET_INIT` entry, rather than
@@ -384,12 +439,12 @@ impl<'h> QuietScorer<'h> {
         }
 
         // Integer division truncates toward zero exactly as the C++ `/` does.
-        if let Some((row, divisor)) = self.low_ply {
-            value += row.get(m) * params::MP_LOW_PLY_WEIGHT.get() / 256 / divisor;
+        if let Some((row, divisor)) = s.low_ply {
+            value += $h.low_ply.get_at(row, m) * params::MP_LOW_PLY_WEIGHT.get() / 256 / divisor;
         }
 
         value
-    }
+    }};
 }
 
 /// Which family of moves this picker emits, and how its capture-like init stage
@@ -430,38 +485,101 @@ enum Stage {
     Done,
 }
 
+/// Which of the search's move-picker buffers a picker works in: the ply it is
+/// built at, and whether it takes that ply's second buffer.
+///
+/// A node's own pickers take the first buffer of its ply; the singular
+/// extension's re-entry on the same ply, which runs while the node's own
+/// picker is live, takes the second. Nothing else builds a picker on a ply
+/// whose own is live, so no two live pickers share a buffer.
+///
+/// The slot is the buffer's index, twice the ply plus one for the second
+/// buffer, worked out once when the picker is built: a stage that reaches the
+/// buffer multiplies once, and the ply is the index's upper bits. A [`Ply`] is
+/// one of the `PLY_RANGE` values a byte holds, so every index the constructor
+/// makes is below `PICKER_BUFFERS`, and the reader tells the compiler so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PickerSlot(u16);
+
+// The slot rides in every live picker, in place of the four-byte ply it also
+// carries, so it has to stay two bytes.
+const _: () = assert!(size_of::<PickerSlot>() == 2);
+const _: () = assert!(PICKER_BUFFERS <= 1 << u16::BITS);
+
+impl PickerSlot {
+    /// The first (`second == false`) or second buffer of `ply`.
+    #[inline(always)]
+    pub(crate) const fn new(ply: Ply, second: bool) -> Self {
+        Self((ply.index() * 2 + second as usize) as u16)
+    }
+
+    /// The buffer's index in the search's picker buffers.
+    #[inline(always)]
+    fn index(self) -> usize {
+        let i = usize::from(self.0);
+        // SAFETY: `new` is the only constructor, and it makes `i` from a ply
+        // below `PLY_RANGE` as `2 * ply + 1` at most.
+        unsafe { core::hint::assert_unchecked(i < PICKER_BUFFERS) };
+        i
+    }
+
+    /// The ply the picker is built at.
+    #[inline(always)]
+    fn ply(self) -> Ply {
+        Ply::from_row((self.0 >> 1) as u8)
+    }
+}
+
+/// Which moves [`Histories::select`] lets through, besides leaving the TT move
+/// out. Each call site passes a constant, and the select loop is inlined into
+/// it, so the test is resolved when the code is compiled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    /// Every move.
+    All,
+    /// A capture that passes the SEE threshold its score sets; one that does
+    /// not is moved to the bad-capture region at the buffer's front.
+    GoodCapture,
+    /// A legal quiet scoring above the good-quiet threshold.
+    GoodQuiet,
+    /// A legal quiet scoring at or below it.
+    BadQuiet,
+    /// A capture that passes the ProbCut SEE threshold.
+    Probcut,
+}
+
 /// Yields the moves of a search node in the reference `MovePicker` order.
 ///
 /// Construct with [`MovePicker::new_qsearch`], [`MovePicker::new_main_search`]
-/// or [`MovePicker::new_probcut`] — each takes the [`PickerScratch`] it works
-/// in — then pull moves with [`MovePicker::next_move`], **passing the live
-/// [`Histories`] and the same buffer each call**, until it returns `None`.
+/// or [`MovePicker::new_probcut`] — each names the [`PickerSlot`] it works in
+/// — then pull moves with the search's `next_move`, until it returns `None`.
 /// Every yielded move is legal.
 ///
-/// The picker holds no reference to its buffer: the search keeps its buffers
-/// in one array indexed by ply, and a node hands that array on to the nodes
-/// it searches while its own picker is live, which a borrow held by the
-/// picker would forbid. The `*_INIT` stages fill the buffer with the
-/// generated moves and score each `value` in place.
-pub struct MovePicker {
+/// The picker holds its slot, not a reference to its buffer: the buffers are
+/// a field of the search, and the search's methods name the slot's buffer as
+/// the search's field at each use, as they name the history tables. The
+/// `*_INIT` stages fill the buffer with the generated moves and score each
+/// `value` in place.
+pub(crate) struct MovePicker {
     kind: Kind,
     tt: Option<Move>,
     /// Search depth (`> 0` for the main picker) — the `QUIET_INIT` partial-sort
     /// limit is `-3560 * depth` by default. `0` for qsearch / ProbCut.
     depth: i32,
-    /// `ss->ply`, read by `score<QUIETS>`'s `lowPlyHistory` term. Only the main
-    /// picker scores quiets, so it is irrelevant for the other kinds.
-    ply: i32,
     /// ProbCut SEE threshold (unused by the other kinds).
     threshold: i32,
     /// Flat plane indices of `(ss-1-i)->continuationHistory` into
     /// [`Histories::continuation`] (`contHist`).
     cont_planes: [ContPlane; 6],
+    /// The buffer the picker works in. Its ply is `ss->ply`, which
+    /// `score<QUIETS>`'s `lowPlyHistory` term reads; only the main picker
+    /// scores quiets, so for the other kinds the ply names the buffer alone.
+    slot: PickerSlot,
 
     skip_quiets: bool,
     stage: Stage,
 
-    // The reference's pointers, as indices into `scratch`.
+    // The reference's pointers, as indices into the buffer.
     /// The next move to return.
     cur: usize,
     /// The end of the segment `select` currently walks.
@@ -481,15 +599,15 @@ pub struct MovePicker {
 const _: () = assert!(size_of::<MovePicker>() == 72);
 
 impl MovePicker {
-    /// Build a qsearch picker for `pos`, working in `scratch`. `cont_planes`
+    /// Build a qsearch picker for `pos`, working in `slot`. `cont_planes`
     /// holds `(ss-1-i)->continuationHistory`, of which qsearch scores read only
     /// plane `[0]`. There is no good/bad split in qsearch — the whole sorted
     /// list is emitted best-first.
-    pub fn new_qsearch(
+    pub(crate) fn new_qsearch(
         pos: &Position,
         tt_move: Option<Move>,
         cont_planes: [ContPlane; 6],
-        scratch: &mut PickerScratch,
+        slot: PickerSlot,
     ) -> Self {
         let in_check = pos.in_check();
         let tt = tt_move.filter(|&m| {
@@ -506,21 +624,19 @@ impl MovePicker {
             tt,
             0,
             0,
-            0,
             cont_planes,
-            scratch,
+            slot,
         )
     }
 
-    /// Build a main-search picker for `pos` at `depth` (`> 0`) and `ply`,
-    /// working in `scratch`.
-    pub fn new_main_search(
+    /// Build a main-search picker for `pos` at `depth` (`> 0`), working in
+    /// `slot`, whose ply is the node's.
+    pub(crate) fn new_main_search(
         pos: &Position,
         tt_move: Option<Move>,
         depth: i32,
-        ply: i32,
         cont_planes: [ContPlane; 6],
-        scratch: &mut PickerScratch,
+        slot: PickerSlot,
     ) -> Self {
         let in_check = pos.in_check();
         let tt = tt_move.filter(|&m| {
@@ -531,11 +647,11 @@ impl MovePicker {
         // stages — or that had `skip_quiets` set by late-move pruning before
         // `QUIET_INIT` — never pays for the generation it does not reach.
         let kind = if in_check { Kind::Evasion } else { Kind::Main };
-        Self::from_parts(kind, tt, depth, ply, 0, cont_planes, scratch)
+        Self::from_parts(kind, tt, depth, 0, cont_planes, slot)
     }
 
     /// Build a ProbCut picker for `pos` with SEE `threshold`, working in
-    /// `scratch`.
+    /// `slot`.
     ///
     /// The TT move leads iff it is a legal capture, and is exempt from the SEE
     /// filter as in the reference's `PROBCUT_TT` stage. ProbCut is only entered
@@ -545,11 +661,11 @@ impl MovePicker {
     /// its generator would not produce; that holds by construction here, since
     /// `generate_captures` targets enemy squares only and so generates no quiet
     /// pawn push regardless of `ALL`.
-    pub fn new_probcut(
+    pub(crate) fn new_probcut(
         pos: &Position,
         tt_move: Option<Move>,
         threshold: i32,
-        scratch: &mut PickerScratch,
+        slot: PickerSlot,
     ) -> Self {
         let is_capture = |m: Move| !m.is_drop() && pos.board().get(m.to_sq()).is_some();
         let tt = tt_move.filter(|&m| {
@@ -564,80 +680,30 @@ impl MovePicker {
             Kind::ProbCut,
             tt,
             0,
-            0,
             threshold,
             [ContPlane::SENTINEL; 6],
-            scratch,
+            slot,
         )
     }
 
-    /// A `*_INIT` stage bar its cursor setup: generate the capture (or evasion)
-    /// list, score it, sort it.
-    ///
-    /// [`Self::generate_capture_list`] leaves the buffer holding exactly that
-    /// list, so the region `[0, end_captures)` the reference scores and sorts is
-    /// the buffer itself — and a slice carries its own length into both walks
-    /// where the region's two indices carried nothing.
-    fn init_capture_list(&mut self, pos: &Position, hist: &Histories, scratch: &mut PickerScratch) {
-        self.generate_capture_list(pos, scratch);
-
-        // `score<CAPTURES>` / `score<EVASIONS>` against the *live* `hist`.
-        let evasion = self.kind == Kind::Evasion;
-        let plane = self.cont_planes[0];
-        for e in scratch.as_mut_slice().iter_mut() {
-            e.value = if evasion {
-                score_evasion(pos, e.mv, hist, plane)
-            } else {
-                score_capture(pos, e.mv, hist)
-            };
-        }
-
-        // `partial_insertion_sort` with `i32::MIN` promotes every element, so
-        // its promotion swap is a self-assignment — a pure descending
-        // permutation. That is why legality can be pre-filtered at generation
-        // here without perturbing order.
-        partial_insertion_sort(scratch.as_mut_slice(), i32::MIN);
-    }
-
-    /// Generate the legal, TT-deduped capture (or, for the `Evasion` kind,
-    /// evasion) list into `scratch` at `*_INIT` stage entry.
-    ///
-    /// Generation is a pure function of the position, and the search restores
-    /// the board around each `next_move`, so deferring it from construction
-    /// changes only *when* the list is materialized, never its contents or
-    /// order.
-    fn generate_capture_list(&mut self, pos: &Position, scratch: &mut PickerScratch) {
-        let in_check = self.kind == Kind::Evasion;
-        let tt = self.tt;
-        if in_check {
-            pos.generate_evasions::<GENERATE_ALL_LEGAL_MOVES, _>(&mut *scratch);
-        } else {
-            pos.generate_captures::<GENERATE_ALL_LEGAL_MOVES, _>(&mut *scratch);
-        }
-        scratch.retain(|e| pos.is_legal(e.mv) && Some(e.mv) != tt);
-        self.end_captures = scratch.len();
-        self.end_generated = self.end_captures;
-    }
-
+    /// A picker at its first stage. Its buffer is not touched: it still holds
+    /// whatever the last picker in the slot left, and the `*_INIT` stage that
+    /// first writes it empties it first.
     fn from_parts(
         kind: Kind,
         tt: Option<Move>,
         depth: i32,
-        ply: i32,
         threshold: i32,
         cont_planes: [ContPlane; 6],
-        scratch: &mut PickerScratch,
+        slot: PickerSlot,
     ) -> Self {
-        // The buffer arrives holding the previous picker's list, and its
-        // storage is inline, so emptying it is the whole of the setup.
-        scratch.clear();
         MovePicker {
             kind,
             tt,
             depth,
-            ply,
             threshold,
             cont_planes,
+            slot,
             skip_quiets: false,
             stage: Stage::Tt,
             cur: 0,
@@ -650,111 +716,206 @@ impl MovePicker {
         }
     }
 
-    /// The reference `select`: advance `cur` over `[cur, end_cur)`, returning
-    /// the first move that is not the TT move and passes `filter`. `filter`
-    /// takes `&mut self` and the buffer so `GOOD_CAPTURE` can compact
-    /// SEE-losers to the front, and inspects the current move via `self.cur`.
-    fn select<F>(
-        &mut self,
-        pos: &Position,
-        scratch: &mut PickerScratch,
-        mut filter: F,
-    ) -> Option<Move>
-    where
-        F: FnMut(&mut Self, &mut PickerScratch, &Position) -> bool,
-    {
-        while self.cur < self.end_cur {
-            let m = scratch[self.cur].mv;
-            if Some(m) != self.tt && filter(self, scratch, pos) {
-                // `return *cur++`: the true-path filters never mutate `buf[cur]`,
-                // so this equals `m` (the `GOOD_CAPTURE` swap only fires on the
-                // false path).
-                let r = scratch[self.cur].mv;
-                self.cur += 1;
-                return Some(r);
-            }
-            self.cur += 1;
+    /// Skip the remaining quiet stages (`GOOD_QUIET` / `BAD_QUIET`), matching
+    /// the reference `skip_quiet_moves()`. Deferred bad captures are still
+    /// replayed. Once set the flag stays set.
+    pub(crate) fn skip_quiet_moves(&mut self) {
+        self.skip_quiets = true;
+    }
+
+    /// Whether the move the search's `next_move` last handed out of this
+    /// picker came from a quiet stage, the stages [`Self::skip_quiet_moves`]
+    /// skips.
+    #[cfg(lazy_smp_spread)]
+    pub(crate) fn in_quiet_stage(&self) -> bool {
+        matches!(self.stage, Stage::GoodQuiet | Stage::BadQuiet)
+    }
+}
+
+/// The picker's stages run as methods of the worker's table bundle, which
+/// holds both the history tables the stages score against and the buffers
+/// they fill, and names each as its own field at the use: one address, the
+/// bundle's — which is the search's, the bundle being its first field —
+/// reaches both, and nothing else is handed in.
+impl Histories {
+    /// The buffer `slot` names: the bundle's own address plus the slot's
+    /// offset, in range by the slot's type.
+    #[inline(always)]
+    fn picker_buffer(&mut self, slot: PickerSlot) -> &mut PickerScratch {
+        &mut self.pickers[slot.index()]
+    }
+
+    /// A `*_INIT` stage bar its cursor setup: generate the capture (or evasion)
+    /// list, score it, sort it.
+    ///
+    /// [`Self::generate_capture_list`] leaves the buffer holding exactly that
+    /// list, so the region `[0, end_captures)` the reference scores and sorts is
+    /// the buffer itself — and a slice carries its own length into both walks
+    /// where the region's two indices carried nothing.
+    fn init_capture_list(&mut self, mp: &mut MovePicker, pos: &Position) {
+        self.generate_capture_list(mp, pos);
+
+        // `score<CAPTURES>` / `score<EVASIONS>` against the *live* tables.
+        let evasion = mp.kind == Kind::Evasion;
+        let plane = mp.cont_planes[0];
+        let slot = mp.slot.index();
+        for i in 0..self.pickers[slot].len() {
+            let mv = self.pickers[slot][i].mv;
+            self.pickers[slot][i].value = if evasion {
+                score_evasion!(self, pos, mv, plane)
+            } else {
+                score_capture!(self, pos, mv)
+            };
         }
+
+        // `partial_insertion_sort` with `i32::MIN` promotes every element, so
+        // its promotion swap is a self-assignment — a pure descending
+        // permutation. That is why legality can be pre-filtered at generation
+        // here without perturbing order.
+        partial_insertion_sort(self.pickers[slot].as_mut_slice(), i32::MIN);
+    }
+
+    /// Generate the legal, TT-deduped capture (or, for the `Evasion` kind,
+    /// evasion) list into the picker's buffer at `*_INIT` stage entry. The
+    /// buffer holds the last list built in the slot until then, and is emptied
+    /// here.
+    ///
+    /// Generation is a pure function of the position, and the search restores
+    /// the board around each `next_move`, so deferring it from construction
+    /// changes only *when* the list is materialized, never its contents or
+    /// order.
+    fn generate_capture_list(&mut self, mp: &mut MovePicker, pos: &Position) {
+        let (slot, tt) = (mp.slot, mp.tt);
+        self.picker_buffer(slot).clear();
+        if mp.kind == Kind::Evasion {
+            pos.generate_evasions::<GENERATE_ALL_LEGAL_MOVES, _>(self.picker_buffer(slot));
+        } else {
+            pos.generate_captures::<GENERATE_ALL_LEGAL_MOVES, _>(self.picker_buffer(slot));
+        }
+        self.picker_buffer(slot)
+            .retain(|e| pos.is_legal(e.mv) && Some(e.mv) != tt);
+        mp.end_captures = self.picker_buffer(slot).len();
+        mp.end_generated = mp.end_captures;
+    }
+
+    /// The reference `select`: advance `cur` over `[cur, end_cur)`, returning
+    /// the first move that is not the TT move and passes `filter`. The
+    /// `GOOD_CAPTURE` filter compacts SEE-losers to the buffer's front.
+    fn select(&mut self, mp: &mut MovePicker, pos: &Position, filter: Filter) -> Option<Move> {
+        // The cursor is walked in a local and written back once, on the way
+        // out, rather than stored at every step.
+        let mut cur = mp.cur;
+        while cur < mp.end_cur {
+            let e = self.picker_buffer(mp.slot)[cur];
+            let not_tt = Some(e.mv) != mp.tt;
+            // The quiet filters test the score before the TT move: both tests
+            // are pure, so the order changes no result, and most quiets fail
+            // the score test, which then needs no read of the move.
+            let pass = match filter {
+                Filter::All => not_tt,
+                Filter::GoodCapture => {
+                    not_tt
+                        && if pos.see_ge(e.mv, good_capture_see(e.value)) {
+                            true
+                        } else {
+                            let bad = mp.end_bad_captures;
+                            self.picker_buffer(mp.slot).as_mut_slice().swap(bad, cur);
+                            mp.end_bad_captures += 1;
+                            false
+                        }
+                }
+                Filter::GoodQuiet => {
+                    e.value > good_quiet_threshold() && not_tt && pos.is_legal(e.mv)
+                }
+                Filter::BadQuiet => {
+                    e.value <= good_quiet_threshold() && not_tt && pos.is_legal(e.mv)
+                }
+                Filter::Probcut => not_tt && pos.see_ge(e.mv, mp.threshold),
+            };
+            cur += 1;
+            // `return *cur++`: a filter that passes a move never moves it, so
+            // the move returned is the one read (the `GOOD_CAPTURE` swap fires
+            // only on the failing path).
+            if pass {
+                mp.cur = cur;
+                return Some(e.mv);
+            }
+        }
+        mp.cur = cur;
         None
     }
 
     /// Score the quiets region `[end_captures, end_generated)` in place against
-    /// the *live* `hist` (`score<QUIETS>`), then sort it.
+    /// the *live* tables (`score<QUIETS>`), then sort it.
     ///
     /// The quiet generator appends to the capture list, so that region is the
     /// tail `split_at_mut` cuts off at `end_captures`: one bound check for the
     /// cut, and both walks then run over a slice that carries it.
-    fn score_and_sort_quiets(&self, pos: &Position, hist: &Histories, scratch: &mut PickerScratch) {
+    fn score_and_sort_quiets(&mut self, mp: &MovePicker, pos: &Position) {
         // Snapshot the `checkSquares` table once for the whole quiet region — one
         // `check_info()` borrow instead of one per scored move. The
         // board is fixed for the picker's lifetime, so the snapshot is valid for
         // every quiet scored here.
         let check_squares = pos.check_squares();
-        let scorer = QuietScorer::new(pos, self.ply, hist, self.cont_planes);
-        let (depth, end_captures) = (self.depth, self.end_captures);
-        let (_, quiets) = scratch.as_mut_slice().split_at_mut(end_captures);
-        for e in quiets.iter_mut() {
-            e.value = scorer.score(pos, e.mv, &check_squares);
+        let scorer = self.quiet_scorer(pos, mp.slot.ply().get(), mp.cont_planes);
+        let slot = mp.slot.index();
+        for i in mp.end_captures..self.pickers[slot].len() {
+            let mv = self.pickers[slot][i].mv;
+            self.pickers[slot][i].value = score_quiet_at!(self, scorer, pos, mv, &check_squares);
         }
-        partial_insertion_sort(quiets, quiet_sort_limit(depth));
+        sort_quiets(
+            &mut self.pickers[slot].as_mut_slice()[mp.end_captures..],
+            quiet_sort_limit(mp.depth),
+        );
     }
 
-    /// The next move in picker order, or `None` when exhausted. `hist` are the
-    /// live worker history tables, read at each stage's entry to score that
-    /// stage (see the module docs on staged-lazy scoring). `scratch` is the
-    /// buffer the picker was built in.
-    pub fn next_move(
-        &mut self,
-        pos: &Position,
-        hist: &Histories,
-        scratch: &mut PickerScratch,
-    ) -> Option<Move> {
+    /// The next move `mp` yields, or `None` when it is exhausted. The live
+    /// history tables are read at each stage's entry to score that stage (see
+    /// the module docs on staged-lazy scoring).
+    ///
+    /// Like [`sort_quiets`], the function starts on a 64-byte boundary, in a
+    /// section of its own. If it starts 32 bytes into a cache line, its
+    /// quiet-scoring loop is split over lines differently, and the function
+    /// takes about 10% longer: about 0.5% of a single-thread search.
+    #[cfg_attr(not(miri), unsafe(link_section = ".text.yorkie_next_move"))]
+    pub(crate) fn next_move(&mut self, mp: &mut MovePicker, pos: &Position) -> Option<Move> {
         loop {
-            match self.stage {
+            match mp.stage {
                 // MAIN_TT / EVASION_TT / QSEARCH_TT / PROBCUT_TT: yield the TT
                 // move, then advance to the kind's init stage.
                 Stage::Tt => {
-                    self.stage = match self.kind {
+                    mp.stage = match mp.kind {
                         Kind::Main => Stage::CaptureInit,
                         Kind::QSearch => Stage::QcaptureInit,
                         Kind::Evasion => Stage::EvasionInit,
                         Kind::ProbCut => Stage::ProbcutInit,
                     };
-                    if let Some(m) = self.tt {
+                    if let Some(m) = mp.tt {
                         return Some(m);
                     }
                 }
 
                 Stage::CaptureInit => {
-                    self.init_capture_list(pos, hist, scratch);
-                    self.cur = 0;
-                    self.end_bad_captures = 0;
-                    self.end_cur = self.end_captures;
-                    self.stage = Stage::GoodCapture;
+                    self.init_capture_list(mp, pos);
+                    mp.cur = 0;
+                    mp.end_bad_captures = 0;
+                    mp.end_cur = mp.end_captures;
+                    mp.stage = Stage::GoodCapture;
                 }
 
                 // SEE is evaluated here, at yield, so an early cutoff never
                 // pays the remaining captures' SEE.
                 Stage::GoodCapture => {
-                    if let Some(m) = self.select(pos, scratch, |s, b, p| {
-                        let e = b[s.cur];
-                        if p.see_ge(e.mv, good_capture_see(e.value)) {
-                            true
-                        } else {
-                            b.as_mut_slice().swap(s.end_bad_captures, s.cur);
-                            s.end_bad_captures += 1;
-                            false
-                        }
-                    }) {
+                    if let Some(m) = self.select(mp, pos, Filter::GoodCapture) {
                         return Some(m);
                     }
-                    self.stage = Stage::QuietInit;
+                    mp.stage = Stage::QuietInit;
                 }
 
                 // The `GOOD_QUIET` pointer setup below runs even when quiets
                 // are skipped; the region it points at is then empty.
                 Stage::QuietInit => {
-                    if !self.skip_quiets {
+                    if !mp.skip_quiets {
                         // The TT move and pseudo-legal-but-illegal quiets are
                         // deliberately left in the buffer, to be dropped at
                         // yield time instead. Their presence is load-bearing:
@@ -763,112 +924,91 @@ impl MovePicker {
                         // in the buffer changes the unsorted tail's final
                         // order. Dropping either here would silently reorder
                         // the surviving quiets.
-                        pos.generate_quiets::<GENERATE_ALL_LEGAL_MOVES, _>(&mut *scratch);
-                        self.end_generated = scratch.len();
+                        pos.generate_quiets::<GENERATE_ALL_LEGAL_MOVES, _>(
+                            self.picker_buffer(mp.slot),
+                        );
+                        mp.end_generated = self.picker_buffer(mp.slot).len();
 
-                        self.score_and_sort_quiets(pos, hist, scratch);
+                        self.score_and_sort_quiets(mp, pos);
                     }
-                    self.cur = self.end_captures;
-                    self.end_cur = self.end_generated;
-                    self.stage = Stage::GoodQuiet;
+                    mp.cur = mp.end_captures;
+                    mp.end_cur = mp.end_generated;
+                    mp.stage = Stage::GoodQuiet;
                 }
 
                 // The port's yield-time legality gate: skip the TT move and
                 // pseudo-legal-but-illegal quiets here.
                 Stage::GoodQuiet => {
-                    if !self.skip_quiets
-                        && let Some(m) = self.select(pos, scratch, |s, b, p| {
-                            let e = b[s.cur];
-                            e.value > good_quiet_threshold() && p.is_legal(e.mv)
-                        })
+                    if !mp.skip_quiets
+                        && let Some(m) = self.select(mp, pos, Filter::GoodQuiet)
                     {
                         return Some(m);
                     }
-                    self.cur = 0;
-                    self.end_cur = self.end_bad_captures;
-                    self.stage = Stage::BadCapture;
+                    mp.cur = 0;
+                    mp.end_cur = mp.end_bad_captures;
+                    mp.stage = Stage::BadCapture;
                 }
 
                 // BAD_CAPTURE: replay the compacted SEE-losing captures
                 // (already TT-deduped at generation), then reset `cur` /
                 // `end_cur` to the full quiets region for `BAD_QUIET`.
                 Stage::BadCapture => {
-                    if let Some(m) = self.select(pos, scratch, |_, _, _| true) {
+                    if let Some(m) = self.select(mp, pos, Filter::All) {
                         return Some(m);
                     }
-                    self.cur = self.end_captures;
-                    self.end_cur = self.end_generated;
-                    self.stage = Stage::BadQuiet;
+                    mp.cur = mp.end_captures;
+                    mp.end_cur = mp.end_generated;
+                    mp.stage = Stage::BadQuiet;
                 }
 
                 // BAD_QUIET: yield quiets at or below the threshold (legal,
                 // non-TT). With `skip_quiets` set the reference returns
                 // `MOVE_NONE` here.
                 Stage::BadQuiet => {
-                    if self.skip_quiets {
-                        self.stage = Stage::Done;
+                    if mp.skip_quiets {
+                        mp.stage = Stage::Done;
                         continue;
                     }
-                    return self.select(pos, scratch, |s, b, p| {
-                        let e = b[s.cur];
-                        e.value <= good_quiet_threshold() && p.is_legal(e.mv)
-                    });
+                    return self.select(mp, pos, Filter::BadQuiet);
                 }
 
                 // QCAPTURE_INIT / EVASION_INIT / PROBCUT_INIT: generate the
                 // single list (deferred here from construction), score it, full
                 // sort, then a lone `select` loop with no good/bad split.
                 Stage::QcaptureInit => {
-                    self.init_capture_list(pos, hist, scratch);
-                    self.cur = 0;
-                    self.end_cur = self.end_captures;
-                    self.stage = Stage::Qcapture;
+                    self.init_capture_list(mp, pos);
+                    mp.cur = 0;
+                    mp.end_cur = mp.end_captures;
+                    mp.stage = Stage::Qcapture;
                 }
                 Stage::EvasionInit => {
-                    self.init_capture_list(pos, hist, scratch);
-                    self.cur = 0;
-                    self.end_cur = self.end_captures;
-                    self.stage = Stage::Evasion;
+                    self.init_capture_list(mp, pos);
+                    mp.cur = 0;
+                    mp.end_cur = mp.end_captures;
+                    mp.stage = Stage::Evasion;
                 }
                 Stage::ProbcutInit => {
-                    self.init_capture_list(pos, hist, scratch);
-                    self.cur = 0;
-                    self.end_cur = self.end_captures;
-                    self.stage = Stage::Probcut;
+                    self.init_capture_list(mp, pos);
+                    mp.cur = 0;
+                    mp.end_cur = mp.end_captures;
+                    mp.stage = Stage::Probcut;
                 }
 
                 // QCAPTURE / EVASION: best-first, no filter (both lists are
                 // pre-filtered legal and TT-deduped).
                 Stage::Qcapture | Stage::Evasion => {
-                    return self.select(pos, scratch, |_, _, _| true);
+                    return self.select(mp, pos, Filter::All);
                 }
 
                 // PROBCUT: yield captures with `see_ge(m, threshold)`, SEE
                 // evaluated lazily per move.
                 Stage::Probcut => {
-                    return self.select(pos, scratch, |s, b, p| {
-                        let e = b[s.cur];
-                        p.see_ge(e.mv, s.threshold)
-                    });
+                    return self.select(mp, pos, Filter::Probcut);
                 }
 
                 Stage::Done => return None,
             }
         }
-    }
-
-    /// Skip the remaining quiet stages (`GOOD_QUIET` / `BAD_QUIET`), matching
-    /// the reference `skip_quiet_moves()`. Deferred bad captures are still
-    /// replayed. Once set the flag stays set.
-    pub fn skip_quiet_moves(&mut self) {
-        self.skip_quiets = true;
-    }
-
-    /// Whether the move [`Self::next_move`] last handed out came from a quiet
-    /// stage, the stages [`Self::skip_quiet_moves`] skips.
-    #[cfg(lazy_smp_spread)]
-    pub fn in_quiet_stage(&self) -> bool {
-        matches!(self.stage, Stage::GoodQuiet | Stage::BadQuiet)
     }
 }
 
@@ -883,7 +1023,7 @@ mod twin {
 
     use super::{
         ContPlane, ExtMove, GENERATE_ALL_LEGAL_MOVES, Kind, good_capture_see, good_quiet_threshold,
-        partial_insertion_sort, quiet_sort_limit, score_capture, score_evasion, score_quiet,
+        partial_insertion_sort, quiet_sort_limit, score_quiet,
     };
     use crate::update::Histories;
 
@@ -1070,9 +1210,9 @@ mod twin {
             for i in 0..self.scratch.raw_captures.len() {
                 let m = self.scratch.raw_captures[i];
                 let value = if self.kind == Kind::Evasion {
-                    score_evasion(pos, m, hist, self.cont_planes[0])
+                    score_evasion!(hist, pos, m, self.cont_planes[0])
                 } else {
-                    score_capture(pos, m, hist)
+                    score_capture!(hist, pos, m)
                 };
                 self.scratch.scored.push(ExtMove { mv: m, value });
             }
@@ -1226,34 +1366,24 @@ mod tests {
         h
     }
 
-    /// A buffer for one picker; each test lends one to every picker it builds.
-    fn scratch() -> PickerScratch {
-        PickerScratch::new()
+    /// The buffer slot a test picker at `ply` uses.
+    fn slot(ply: i32) -> PickerSlot {
+        PickerSlot::new(Ply::new(ply).expect("a ply the stack holds"), false)
     }
 
     /// Drive a picker to exhaustion against `hist`, collecting USI strings.
-    fn collect_usi(
-        mut mp: MovePicker,
-        p: &Position,
-        hist: &Histories,
-        sc: &mut PickerScratch,
-    ) -> Vec<String> {
+    fn collect_usi(mut mp: MovePicker, p: &Position, hist: &mut Histories) -> Vec<String> {
         let mut out = Vec::new();
-        while let Some(m) = mp.next_move(p, hist, sc) {
+        while let Some(m) = hist.next_move(&mut mp, p) {
             out.push(format_usi_move(m));
         }
         out
     }
 
     /// Drive a picker to exhaustion, collecting moves.
-    fn collect_moves(
-        mut mp: MovePicker,
-        p: &Position,
-        hist: &Histories,
-        sc: &mut PickerScratch,
-    ) -> Vec<Move> {
+    fn collect_moves(mut mp: MovePicker, p: &Position, hist: &mut Histories) -> Vec<Move> {
         let mut out = Vec::new();
-        while let Some(m) = mp.next_move(p, hist, sc) {
+        while let Some(m) = hist.next_move(&mut mp, p) {
             out.push(m);
         }
         out
@@ -1271,19 +1401,18 @@ mod tests {
 
     //   qsearch picker (init histories): MVV / capture-first behaviour
 
-    fn qpicker(p: &Position, tt: Option<Move>, sc: &mut PickerScratch) -> MovePicker {
-        MovePicker::new_qsearch(p, tt, SENTINEL_PLANES, sc)
+    fn qpicker(p: &Position, tt: Option<Move>) -> MovePicker {
+        MovePicker::new_qsearch(p, tt, SENTINEL_PLANES, slot(0))
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn qsearch_captures_are_ordered_by_victim_value_descending() {
         let p = pos("9/9/9/9/b3R3g/9/4p4/9/K7k b - 1");
-        let h = init_histories();
-        let mut sc = scratch();
+        let mut h = init_histories();
         assert!(!p.in_check());
         assert_eq!(
-            collect_usi(qpicker(&p, None, &mut sc), &p, &h, &mut sc),
+            collect_usi(qpicker(&p, None), &p, &mut h),
             vec!["5e9e".to_string(), "5e1e".to_string(), "5e5g".to_string()],
         );
     }
@@ -1292,10 +1421,9 @@ mod tests {
     #[test]
     fn qsearch_equal_value_victims_keep_reference_generation_order() {
         let p = pos("9/9/9/2p1p4/2S1G4/9/9/9/K7k b - 1");
-        let h = init_histories();
-        let mut sc = scratch();
+        let mut h = init_histories();
         assert_eq!(
-            collect_usi(qpicker(&p, None, &mut sc), &p, &h, &mut sc),
+            collect_usi(qpicker(&p, None), &p, &mut h),
             vec!["7e7d".to_string(), "5e5d".to_string()],
         );
     }
@@ -1304,13 +1432,12 @@ mod tests {
     #[test]
     fn qsearch_tt_move_is_yielded_first_and_not_duplicated() {
         let p = pos("9/9/9/9/b3R3g/9/4p4/9/K7k b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         let rook = Piece::new(PieceKind::Rook, Color::Black);
         let tt = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 6).unwrap(), rook);
         assert_eq!(format_usi_move(tt), "5e5g");
 
-        let mut sc = scratch();
-        let order = collect_usi(qpicker(&p, Some(tt), &mut sc), &p, &h, &mut sc);
+        let order = collect_usi(qpicker(&p, Some(tt)), &p, &mut h);
         assert_eq!(
             order,
             vec!["5e5g".to_string(), "5e9e".to_string(), "5e1e".to_string()],
@@ -1322,10 +1449,9 @@ mod tests {
     #[test]
     fn qsearch_not_in_check_yields_only_captures_no_quiet_checks() {
         let p = pos("k8/9/9/9/4R4/9/4p4/9/8K b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         assert!(!p.in_check());
-        let mut sc = scratch();
-        let order = collect_usi(qpicker(&p, None, &mut sc), &p, &h, &mut sc);
+        let order = collect_usi(qpicker(&p, None), &p, &mut h);
         assert_eq!(order, vec!["5e5g".to_string()]);
     }
 
@@ -1336,15 +1462,13 @@ mod tests {
         // rank, where the non-promotion is suppressed unless the compiled
         // `GenerateAllLegalMoves` widens the generator.
         let p = pos("k8/4p4/9/4L4/9/9/9/9/8K b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         assert!(!p.in_check());
 
-        let mut sc = scratch();
         let moves = collect_usi(
-            MovePicker::new_qsearch(&p, None, SENTINEL_PLANES, &mut sc),
+            MovePicker::new_qsearch(&p, None, SENTINEL_PLANES, slot(0)),
             &p,
-            &h,
-            &mut sc,
+            &mut h,
         );
         if GENERATE_ALL_LEGAL_MOVES {
             assert!(
@@ -1364,11 +1488,10 @@ mod tests {
     #[test]
     fn qsearch_evasions_are_exactly_the_legal_set_with_captures_first() {
         let p = pos("4r4/5G3/9/9/9/9/9/9/4K3k b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         assert!(p.in_check());
 
-        let mut sc = scratch();
-        let picker_moves = collect_moves(qpicker(&p, None, &mut sc), &p, &h, &mut sc);
+        let picker_moves = collect_moves(qpicker(&p, None), &p, &mut h);
         let picker_set: std::collections::HashSet<Move> = picker_moves.iter().copied().collect();
         let legal_set: std::collections::HashSet<Move> = legal_moves(&p).into_iter().collect();
         assert_eq!(picker_set, legal_set);
@@ -1392,14 +1515,8 @@ mod tests {
 
     //   main-search picker with reference clear() histories
 
-    fn main_picker(
-        p: &Position,
-        tt: Option<Move>,
-        depth: i32,
-        ply: i32,
-        sc: &mut PickerScratch,
-    ) -> MovePicker {
-        MovePicker::new_main_search(p, tt, depth, ply, SENTINEL_PLANES, sc)
+    fn main_picker(p: &Position, tt: Option<Move>, depth: i32, ply: i32) -> MovePicker {
+        MovePicker::new_main_search(p, tt, depth, SENTINEL_PLANES, slot(ply))
     }
 
     /// The union of legal captures and legal quiets — the moves the not-in-check
@@ -1420,9 +1537,8 @@ mod tests {
     #[test]
     fn main_capture_order_is_mvv_with_initial_histories() {
         let p = pos("9/9/9/9/b3R3g/9/4p4/9/K7k b - 1");
-        let h = init_histories();
-        let mut sc = scratch();
-        let order = collect_usi(main_picker(&p, None, 8, 0, &mut sc), &p, &h, &mut sc);
+        let mut h = init_histories();
+        let order = collect_usi(main_picker(&p, None, 8, 0), &p, &mut h);
         assert_eq!(
             &order[..3],
             &["5e9e".to_string(), "5e1e".to_string(), "5e5g".to_string()],
@@ -1439,13 +1555,12 @@ mod tests {
     #[test]
     fn main_tt_move_leads_and_is_never_duplicated() {
         let p = pos("9/9/9/9/b3R3g/9/4p4/9/K7k b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         let rook = Piece::new(PieceKind::Rook, Color::Black);
         let tt = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 6).unwrap(), rook);
         assert_eq!(format_usi_move(tt), "5e5g");
 
-        let mut sc = scratch();
-        let order = collect_usi(main_picker(&p, Some(tt), 8, 0, &mut sc), &p, &h, &mut sc);
+        let order = collect_usi(main_picker(&p, Some(tt), 8, 0), &p, &mut h);
         assert_eq!(order[0], "5e5g");
         assert_eq!(order.iter().filter(|s| *s == "5e5g").count(), 1);
     }
@@ -1455,10 +1570,9 @@ mod tests {
     fn main_emits_every_legal_move_exactly_once_not_in_check() {
         let p =
             pos("l7l/1r1sg2k1/2nppgsp1/p1p3p1p/1p2N4/2P1P1P2/PPSP1PB1P/3GG1SR1/LN2K3L b BNPp 1");
-        let h = init_histories();
+        let mut h = init_histories();
         assert!(!p.in_check());
-        let mut sc = scratch();
-        let emitted = collect_moves(main_picker(&p, None, 6, 3, &mut sc), &p, &h, &mut sc);
+        let emitted = collect_moves(main_picker(&p, None, 6, 3), &p, &mut h);
 
         let emitted_set: std::collections::HashSet<Move> = emitted.iter().copied().collect();
         assert_eq!(emitted_set.len(), emitted.len(), "a move was emitted twice");
@@ -1472,7 +1586,7 @@ mod tests {
     fn main_emits_every_legal_move_exactly_once_with_tt() {
         let p =
             pos("l7l/1r1sg2k1/2nppgsp1/p1p3p1p/1p2N4/2P1P1P2/PPSP1PB1P/3GG1SR1/LN2K3L b BNPp 1");
-        let h = init_histories();
+        let mut h = init_histories();
 
         // Pick an arbitrary legal quiet move as the TT move.
         let mut caps: Vec<ExtMove> = Vec::new();
@@ -1483,8 +1597,7 @@ mod tests {
             .find(|m| !cap_set.contains(m) && !m.is_drop())
             .expect("a legal quiet move exists");
 
-        let mut sc = scratch();
-        let emitted = collect_moves(main_picker(&p, Some(tt), 6, 3, &mut sc), &p, &h, &mut sc);
+        let emitted = collect_moves(main_picker(&p, Some(tt), 6, 3), &p, &mut h);
         assert_eq!(emitted[0], tt, "TT move must lead");
         let emitted_set: std::collections::HashSet<Move> = emitted.iter().copied().collect();
         assert_eq!(emitted_set.len(), emitted.len(), "a move was emitted twice");
@@ -1495,9 +1608,8 @@ mod tests {
     #[test]
     fn main_good_bad_capture_split_respects_see_boundary() {
         let p = pos("6rkg/8G/9/9/9/9/9/9/K8 b - 1");
-        let h = init_histories();
-        let mut sc = scratch();
-        let emitted = collect_moves(main_picker(&p, None, 6, 0, &mut sc), &p, &h, &mut sc);
+        let mut h = init_histories();
+        let emitted = collect_moves(main_picker(&p, None, 6, 0), &p, &mut h);
         let boundary = split_and_check(&p, &h, &emitted);
         assert!(
             boundary,
@@ -1511,7 +1623,7 @@ mod tests {
     fn split_and_check(p: &Position, hist: &Histories, emitted: &[Move]) -> bool {
         let is_cap = |m: Move| !m.is_drop() && p.board().get(m.to_sq()).is_some();
         let first_quiet = emitted.iter().position(|&m| !is_cap(m));
-        let cap_score = |m: Move| score_capture(p, m, hist);
+        let cap_score = |m: Move| score_capture!(hist, p, m);
         match first_quiet {
             None => emitted
                 .iter()
@@ -1534,18 +1646,17 @@ mod tests {
     fn main_skip_quiet_moves_drops_quiets_but_keeps_bad_captures() {
         let p =
             pos("l7l/1r1sg2k1/2nppgsp1/p1p3p1p/1p2N4/2P1P1P2/PPSP1PB1P/3GG1SR1/LN2K3L b BNPp 1");
-        let h = init_histories();
+        let mut h = init_histories();
 
         // Full run to know the bad-capture set.
-        let mut sc = scratch();
-        let full = collect_moves(main_picker(&p, None, 6, 3, &mut sc), &p, &h, &mut sc);
+        let full = collect_moves(main_picker(&p, None, 6, 3), &p, &mut h);
         let is_cap = |m: Move| !m.is_drop() && p.board().get(m.to_sq()).is_some();
 
         // Skip quiets from the very start: only captures (good + bad) remain.
-        let mut mp = main_picker(&p, None, 6, 3, &mut sc);
+        let mut mp = main_picker(&p, None, 6, 3);
         mp.skip_quiet_moves();
         let mut kept = Vec::new();
-        while let Some(m) = mp.next_move(&p, &h, &mut sc) {
+        while let Some(m) = h.next_move(&mut mp, &p) {
             kept.push(m);
         }
 
@@ -1564,26 +1675,25 @@ mod tests {
     fn main_skip_mid_iteration_still_replays_bad_captures() {
         let p =
             pos("l7l/1r1sg2k1/2nppgsp1/p1p3p1p/1p2N4/2P1P1P2/PPSP1PB1P/3GG1SR1/LN2K3L b BNPp 1");
-        let h = init_histories();
+        let mut h = init_histories();
         let is_cap = |m: Move| !m.is_drop() && p.board().get(m.to_sq()).is_some();
 
-        let mut sc = scratch();
-        let mut mp = main_picker(&p, None, 6, 3, &mut sc);
+        let mut mp = main_picker(&p, None, 6, 3);
         // Pull a few moves, then skip quiets.
         let mut seen = Vec::new();
         for _ in 0..2 {
-            if let Some(m) = mp.next_move(&p, &h, &mut sc) {
+            if let Some(m) = h.next_move(&mut mp, &p) {
                 seen.push(m);
             }
         }
         mp.skip_quiet_moves();
-        while let Some(m) = mp.next_move(&p, &h, &mut sc) {
+        while let Some(m) = h.next_move(&mut mp, &p) {
             seen.push(m);
         }
         // No quiet appears after the skip point; and the set of captures equals
         // the captures of a never-skipped run.
         let full_caps: std::collections::HashSet<Move> =
-            collect_moves(main_picker(&p, None, 6, 3, &mut sc), &p, &h, &mut sc)
+            collect_moves(main_picker(&p, None, 6, 3), &p, &mut h)
                 .into_iter()
                 .filter(|&m| is_cap(m))
                 .collect();
@@ -1596,10 +1706,9 @@ mod tests {
     #[test]
     fn main_in_check_emits_exactly_the_legal_evasions() {
         let p = pos("4r4/5G3/9/9/9/9/9/9/4K3k b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         assert!(p.in_check());
-        let mut sc = scratch();
-        let emitted = collect_moves(main_picker(&p, None, 6, 0, &mut sc), &p, &h, &mut sc);
+        let emitted = collect_moves(main_picker(&p, None, 6, 0), &p, &mut h);
 
         let emitted_set: std::collections::HashSet<Move> = emitted.iter().copied().collect();
         let legal_set: std::collections::HashSet<Move> = legal_moves(&p).into_iter().collect();
@@ -1614,10 +1723,9 @@ mod tests {
     #[test]
     fn main_quiet_direct_check_bonus_orders_a_checking_move_first() {
         let p = pos("4k4/9/R8/9/9/9/9/9/8K b - 1");
-        let h = init_histories();
+        let mut h = init_histories();
         assert!(!p.in_check());
-        let mut sc = scratch();
-        let emitted = collect_moves(main_picker(&p, None, 6, 0, &mut sc), &p, &h, &mut sc);
+        let emitted = collect_moves(main_picker(&p, None, 6, 0), &p, &mut h);
 
         let is_quiet = |m: Move| m.is_drop() || p.board().get(m.to_sq()).is_none();
         let quiets: Vec<Move> = emitted.into_iter().filter(|&m| is_quiet(m)).collect();
@@ -1661,12 +1769,11 @@ mod tests {
 
         // Baseline quiet order on untouched tables; the genuinely-last quiet can
         // only be moved forward by a score bump, so it is the discriminator.
-        let h0 = init_histories();
+        let mut h0 = init_histories();
         let mut base_quiets = Vec::new();
-        let mut sc = scratch();
         {
-            let mut mp0 = main_picker(&p, None, 6, 5, &mut sc);
-            while let Some(m) = mp0.next_move(&p, &h0, &mut sc) {
+            let mut mp0 = main_picker(&p, None, 6, 5);
+            while let Some(m) = h0.next_move(&mut mp0, &p) {
                 if !is_capture(&p, m) {
                     base_quiets.push(m);
                 }
@@ -1692,14 +1799,14 @@ mod tests {
         // is worker 0's, so the untouched one goes first.
         drop(h0);
         let mut h = init_histories();
-        let mut mp = main_picker(&p, None, 6, 5, &mut sc);
-        let first = mp.next_move(&p, &h, &mut sc).unwrap();
+        let mut mp = main_picker(&p, None, 6, 5);
+        let first = h.next_move(&mut mp, &p).unwrap();
         assert!(is_capture(&p, first), "the good capture must lead");
 
         h.main.update(us, b, 20_000);
 
         let mut quiets = Vec::new();
-        while let Some(m) = mp.next_move(&p, &h, &mut sc) {
+        while let Some(m) = h.next_move(&mut mp, &p) {
             if !is_capture(&p, m) {
                 quiets.push(m);
             }
@@ -1746,8 +1853,7 @@ mod tests {
 
         // Fresh picker, no TT, both captures scored at CAPTURE_INIT against the
         // updated table: cap_b (bumped) must now precede cap_a.
-        let mut sc = scratch();
-        let order = collect_moves(main_picker(&p, None, 6, 0, &mut sc), &p, &h, &mut sc);
+        let order = collect_moves(main_picker(&p, None, 6, 0), &p, &mut h);
         let ia = order.iter().position(|&m| m == cap_a).unwrap();
         let ib = order.iter().position(|&m| m == cap_b).unwrap();
         assert!(ib < ia, "the capture with the bumped history must lead");
@@ -1758,14 +1864,14 @@ mod tests {
         // construction. Each bundle is worker 0's, so the first goes first.
         drop(h);
         let mut h2 = init_histories();
-        let mut mp = MovePicker::new_main_search(&p, Some(cap_a), 6, 0, SENTINEL_PLANES, &mut sc);
-        let tt_out = mp.next_move(&p, &h2, &mut sc).unwrap();
+        let mut mp = MovePicker::new_main_search(&p, Some(cap_a), 6, SENTINEL_PLANES, slot(0));
+        let tt_out = h2.next_move(&mut mp, &p).unwrap();
         assert_eq!(tt_out, cap_a, "TT move leads");
         // Bump cap_b between the TT stage and CAPTURE_INIT.
         h2.capture.update(moved, cap_b.to_sq(), victim, 12_000);
         let rest = {
             let mut v = Vec::new();
-            while let Some(m) = mp.next_move(&p, &h2, &mut sc) {
+            while let Some(m) = h2.next_move(&mut mp, &p) {
                 v.push(m);
             }
             v
@@ -1803,8 +1909,7 @@ mod tests {
         );
         assert!(legal_moves(&p).contains(&q_target));
 
-        let mut sc = scratch();
-        let mut mp = MovePicker::new_main_search(&p, None, 6, 0, cont_planes, &mut sc);
+        let mut mp = MovePicker::new_main_search(&p, None, 6, cont_planes, slot(0));
         // No captures in this position, so the first next_move enters QUIET_INIT.
         // Bump the plane cell for q_target before that first call.
         h.continuation.update_at(
@@ -1813,7 +1918,7 @@ mod tests {
             q_target.to_sq(),
             30_000,
         );
-        let first = mp.next_move(&p, &h, &mut sc).unwrap();
+        let first = h.next_move(&mut mp, &p).unwrap();
         assert_eq!(
             first, q_target,
             "the quiet whose live continuation cell was bumped must lead"
@@ -1856,10 +1961,10 @@ mod tests {
 
             let check_squares = p.check_squares();
             for ply in [0, 1, 4, 5, 6, 40] {
-                let scorer = QuietScorer::new(&p, ply, &h, planes);
+                let scorer = h.quiet_scorer(&p, ply, planes);
                 for &m in &quiets {
                     assert_eq!(
-                        scorer.score(&p, m, &check_squares),
+                        score_quiet_at!(h, scorer, &p, m, &check_squares),
                         score_quiet(&p, m, ply, &h, planes, &check_squares),
                         "{sfen} ply {ply} move {}",
                         format_usi_move(m)
@@ -1951,11 +2056,10 @@ mod tests {
 
         // Drive the real picker with the reference `clear()` histories (no
         // lowPlyHistory fill, so the -5091 baseline is exact).
-        let h = crate::worker_block::turns::histories();
-        let mut sc = scratch();
-        let mut mp = main_picker(&p, None, 1, 0, &mut sc);
+        let mut h = crate::worker_block::turns::histories();
+        let mut mp = main_picker(&p, None, 1, 0);
         let mut emitted = Vec::new();
-        while let Some(m) = mp.next_move(&p, &h, &mut sc) {
+        while let Some(m) = h.next_move(&mut mp, &p) {
             emitted.push(format_usi_move(m));
         }
 
@@ -2035,8 +2139,7 @@ mod tests {
             ],
         );
 
-        let mut sc = scratch();
-        let emitted = collect_usi(main_picker(&p, None, depth, ply, &mut sc), &p, &h, &mut sc);
+        let emitted = collect_usi(main_picker(&p, None, depth, ply), &p, &mut h);
         let at = |usi: &str| emitted.iter().position(|s| s == usi).unwrap();
         assert!(
             at("3d2c") < at("5f5e"),
@@ -2108,12 +2211,11 @@ mod tests {
     /// Drive both pickers with the identical `skip_at` schedule (call
     /// `skip_quiet_moves` immediately before the `skip_at`-th `next_move`) and
     /// assert an identical yielded sequence.
-    fn assert_gate_main(case: &GateCase, hist: &Histories, skip_at: Option<usize>) {
+    fn assert_gate_main(case: &GateCase, hist: &mut Histories, skip_at: Option<usize>) {
         let p = pos(case.sfen);
         let tt = tt_pick(&p, &case.tt);
-        let mut sc = scratch();
         let mut prod =
-            MovePicker::new_main_search(&p, tt, case.depth, case.ply, SENTINEL_PLANES, &mut sc);
+            MovePicker::new_main_search(&p, tt, case.depth, SENTINEL_PLANES, slot(case.ply));
         let mut twin =
             TwinMovePicker::new_main_search(&p, tt, case.depth, case.ply, SENTINEL_PLANES);
 
@@ -2125,7 +2227,7 @@ mod tests {
                 prod.skip_quiet_moves();
                 twin.skip_quiet_moves();
             }
-            let a = prod.next_move(&p, hist, &mut sc);
+            let a = hist.next_move(&mut prod, &p);
             let b = twin.next_move(&p, hist);
             assert_eq!(
                 a,
@@ -2147,15 +2249,14 @@ mod tests {
 
     /// Drive both qsearch pickers (in check → evasion, else qcapture) to
     /// exhaustion and assert identical sequences.
-    fn assert_gate_qsearch(sfen: &str, tt_usi: Option<&str>, hist: &Histories) {
+    fn assert_gate_qsearch(sfen: &str, tt_usi: Option<&str>, hist: &mut Histories) {
         let p = pos(sfen);
         let tt = tt_move(&p, tt_usi);
-        let mut sc = scratch();
-        let mut prod = MovePicker::new_qsearch(&p, tt, SENTINEL_PLANES, &mut sc);
+        let mut prod = MovePicker::new_qsearch(&p, tt, SENTINEL_PLANES, slot(0));
         let mut twin = TwinMovePicker::new_qsearch(&p, tt, SENTINEL_PLANES);
         let mut n = 0usize;
         loop {
-            let a = prod.next_move(&p, hist, &mut sc);
+            let a = hist.next_move(&mut prod, &p);
             let b = twin.next_move(&p, hist);
             assert_eq!(a, b, "qsearch diverged at step {n} for {sfen}");
             if a.is_none() {
@@ -2166,14 +2267,13 @@ mod tests {
     }
 
     /// Drive both ProbCut pickers to exhaustion and assert identical sequences.
-    fn assert_gate_probcut(sfen: &str, threshold: i32, hist: &Histories) {
+    fn assert_gate_probcut(sfen: &str, threshold: i32, hist: &mut Histories) {
         let p = pos(sfen);
-        let mut sc = scratch();
-        let mut prod = MovePicker::new_probcut(&p, None, threshold, &mut sc);
+        let mut prod = MovePicker::new_probcut(&p, None, threshold, slot(0));
         let mut twin = TwinMovePicker::new_probcut(&p, None, threshold);
         let mut n = 0usize;
         loop {
-            let a = prod.next_move(&p, hist, &mut sc);
+            let a = hist.next_move(&mut prod, &p);
             let b = twin.next_move(&p, hist);
             assert_eq!(
                 a, b,
@@ -2255,12 +2355,12 @@ mod tests {
             || filled_histories(-9),
         ];
         for profile in profiles {
-            let hist = profile();
+            let mut hist = profile();
             for case in GATE_MAIN_CASES {
                 // No skip, plus skips at assorted iteration points fed identically
                 // to both pickers.
                 for skip_at in [None, Some(0), Some(1), Some(2), Some(4), Some(8)] {
-                    assert_gate_main(case, &hist, skip_at);
+                    assert_gate_main(case, &mut hist, skip_at);
                 }
             }
         }
@@ -2287,9 +2387,9 @@ mod tests {
             || filled_histories(-5),
         ];
         for profile in profiles {
-            let hist = profile();
+            let mut hist = profile();
             for &(sfen, tt) in cases {
-                assert_gate_qsearch(sfen, tt, &hist);
+                assert_gate_qsearch(sfen, tt, &mut hist);
             }
         }
     }
@@ -2307,10 +2407,10 @@ mod tests {
                 filled_histories(3)
             }];
         for profile in profiles {
-            let hist = profile();
+            let mut hist = profile();
             for sfen in sfens {
                 for threshold in [-2000, 0, 1, 500, 5000] {
-                    assert_gate_probcut(sfen, threshold, &hist);
+                    assert_gate_probcut(sfen, threshold, &mut hist);
                 }
             }
         }

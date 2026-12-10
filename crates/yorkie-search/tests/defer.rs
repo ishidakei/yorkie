@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use yorkie_search::defer::BusyTable;
-use yorkie_search::{QSearch, SearchControl, TallySlot, WorkerResult, generate_root_moves};
+use yorkie_search::{QSearch, SearchControl, WorkerResult, generate_root_moves};
 mod serial;
 mod text_str;
 mod workers;
@@ -123,8 +123,6 @@ fn one_worker_with_defer_on_matches_the_fixtures() {
     }
 }
 
-static SLOTS: [TallySlot; 2] = [TallySlot::new(), TallySlot::new()];
-
 /// Worker `index`'s histories, in that worker's block.
 fn worker_histories(index: usize) -> yorkie_search::WorkerHistories {
     let worker = yorkie_search::worker_block::WorkerIndex::new(index)
@@ -155,7 +153,11 @@ fn two_workers<N: yorkie_eval::NetworkParams + Copy + Send>(
             let control = &control;
             scope.spawn(move || {
                 let mut search = QSearch::with_histories(net, worker_histories(index));
-                search.set_best_move_tally(&SLOTS, index);
+                search.set_best_move_tally(
+                    yorkie_search::worker_block::WorkerIndex::new(index)
+                        .expect("the build has a block for each worker"),
+                    2,
+                );
                 search.set_control(control());
                 search.set_defer(true, 2);
                 match switches {

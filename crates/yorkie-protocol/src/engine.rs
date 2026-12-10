@@ -41,8 +41,8 @@ use yorkie_eval::{NetworkParams, NnueError, network_file};
 use yorkie_numa::{CpuIndex, NumaIndex, NumaLayout, SysfsError, mempolicy};
 use yorkie_search::worker_block::WorkerIndex;
 use yorkie_search::{
-    BookConfig, BookHit, EnteringKingConfig, Prng, QSearch, RootMove, RootWidth, SearchControl,
-    SharedHistories, TallySlot, TimeControl, TimeInput, TimeManagement, VALUE_INFINITE,
+    BEST_MOVE_TALLY, BookConfig, BookHit, EnteringKingConfig, Prng, QSearch, RootMove, RootWidth,
+    SearchControl, SharedHistories, TimeControl, TimeInput, TimeManagement, VALUE_INFINITE,
     WorkerHistories, WorkerResult, WorkerVote, YorkieProbe, declaration_win, generate_root_moves,
     probe_book, select_best_worker,
 };
@@ -584,16 +584,6 @@ static FIRST_FINISH: yorkie_search::timeline::FirstFinish =
 /// ends that search knows to join the coordinator rather than leave it running.
 static PONDERING: AtomicBool = AtomicBool::new(false);
 
-/// Per-worker node counters (index 0 = main, `1..` = helpers), read by the
-/// aggregate node ceiling and the final aggregated `info ... nodes` — both
-/// `verbose2`, like the counters themselves.
-#[cfg(feature = "verbose2")]
-static NODE_SLOTS: [TallySlot; POOL_CAPACITY] = [const { TallySlot::new() }; POOL_CAPACITY];
-
-/// Per-worker best-move-change counters: each worker bumps its own slot at the
-/// root and the main worker folds them all each iteration.
-static BMC_SLOTS: [TallySlot; POOL_CAPACITY] = [const { TallySlot::new() }; POOL_CAPACITY];
-
 /// Every position of the game so far, which a `go`'s yorkie-book probe reads
 /// ([`Engine::fill_game_path`]).
 ///
@@ -617,28 +607,19 @@ fn seen_positions(path: &[PackedSfen], skip_moves: usize) -> &[PackedSfen] {
     &path[skip_moves.min(path.len().saturating_sub(1))..]
 }
 
-/// The node counters of a pool of `workers`, one slot per worker.
-#[cfg(feature = "verbose2")]
-fn node_tally(workers: usize) -> &'static [TallySlot] {
-    &NODE_SLOTS[..workers]
-}
-
-/// The best-move-change counters of a pool of `workers`, one slot per worker.
-fn bmc_tally(workers: usize) -> &'static [TallySlot] {
-    &BMC_SLOTS[..workers]
-}
-
-/// Clear every flag, and zero the counters of a pool of `workers`, for a search
-/// about to start.
+/// Clear every flag, and zero the per-worker counters of a pool of `workers`
+/// — the first `workers` slots of the search's node counters (index 0 = main,
+/// `1..` = helpers, `verbose2`) and of its best-move-change counters — for a
+/// search about to start.
 fn arm_search(workers: usize) {
     STOP.store(false, Ordering::Relaxed);
     PONDER_STOP.store(false, Ordering::Relaxed);
     PONDERING.store(false, Ordering::Relaxed);
     #[cfg(feature = "verbose2")]
-    for slot in node_tally(workers) {
+    for slot in &yorkie_search::NODE_TALLY[..workers] {
         slot.store(0, Ordering::Relaxed);
     }
-    for slot in bmc_tally(workers) {
+    for slot in &BEST_MOVE_TALLY[..workers] {
         slot.store(0, Ordering::Relaxed);
     }
 }
@@ -2340,18 +2321,14 @@ impl<P: EngineSink> Engine<P> {
         let infinite = limits.infinite;
 
         // The per-worker counters of this pool, cleared by `arm_search` above.
-        #[cfg(feature = "verbose2")]
-        let node_slots = node_tally(workers);
-        let bmc_slots = bmc_tally(workers);
+        let pool_workers = workers;
 
         // What the coordinator keeps searching on once its reply is out. Its
         // flags are the session's own, cleared by `arm_search` like the rest.
         let ponder = PonderJob {
             enabled: ponder_after_reply,
             helpers,
-            #[cfg(feature = "verbose2")]
-            node_slots,
-            bmc_slots,
+            pool_workers,
             #[cfg(feature = "random")]
             random_seed: self.random_seed,
             #[cfg(feature = "verbose2")]
@@ -2380,9 +2357,7 @@ impl<P: EngineSink> Engine<P> {
             control,
             histories,
             vote_buffers,
-            #[cfg(feature = "verbose2")]
-            node_slots,
-            bmc_slots,
+            pool_workers,
             helpers,
             worker_plan,
             book,
@@ -2717,18 +2692,12 @@ struct HelperJob {
     /// Whether this search is the one that thinks past the reply, whose root has
     /// the opponent to move.
     thinking_ahead: bool,
-    /// Per-worker node counters; the helper publishes `nodes` to
-    /// `node_slots[index]`. The aggregate they form is read by the node ceiling
-    /// and by the search `info` lines, both `verbose2`.
-    #[cfg(feature = "verbose2")]
-    node_slots: &'static [TallySlot],
-    /// Per-worker best-move-change counters; the helper `fetch_add`s its own
-    /// `bmc_slots[index]` at the root, and the main worker folds every slot
-    /// each iteration.
-    bmc_slots: &'static [TallySlot],
-    /// This helper's index into `node_slots` / `bmc_slots` (`>= 1`; index 0 is the
-    /// main worker).
-    index: usize,
+    /// How many workers the pool runs, whose slots are the first of the search
+    /// crate's per-worker counters: the helper publishes `nodes` to its own
+    /// node-counter slot (`verbose2`) and adds to its own best-move-change slot
+    /// at the root, its slot being its worker index, and the main worker folds
+    /// every slot of the pool.
+    pool_workers: usize,
     /// The entering-king declaration thresholds snapshot for this `go`.
     entering_king: EnteringKingConfig,
     /// `go mate` mode — disable early mate break, enable mate-found stop. Only
@@ -3042,8 +3011,8 @@ fn helper_loop<N: NetworkParams>(
                 time: None,
             });
             #[cfg(feature = "verbose2")]
-            qs.set_node_tally(job.node_slots, job.index);
-            qs.set_best_move_tally(job.bmc_slots, job.index);
+            qs.set_node_tally(worker, job.pool_workers);
+            qs.set_best_move_tally(worker, job.pool_workers);
             qs.set_entering_king(job.entering_king);
             qs.set_thinking_ahead(job.thinking_ahead);
             #[cfg(feature = "verbose2")]
@@ -3642,12 +3611,10 @@ struct PonderJob {
     enabled: bool,
     /// The helpers, dispatched to again for this search.
     helpers: Helpers,
-    /// The per-worker node counters, published to as in any other search. What
-    /// they hold has already been read by the reply this search follows.
-    #[cfg(feature = "verbose2")]
-    node_slots: &'static [TallySlot],
-    /// The per-worker best-move-change counters.
-    bmc_slots: &'static [TallySlot],
+    /// How many workers the pool runs: their per-worker counters are published
+    /// to as in any other search. What they hold has already been read by the
+    /// reply this search follows.
+    pool_workers: usize,
     /// The game's evaluation-noise seed, the same one the reply was searched
     /// under.
     #[cfg(feature = "random")]
@@ -3751,7 +3718,7 @@ impl PonderJob {
         let entering_king = EnteringKingConfig::new(&root);
 
         macro_rules! ponder_job {
-            ($h:expr) => {
+            () => {
                 HelperJob {
                     pos: root.clone(),
                     root_moves: root_moves.clone(),
@@ -3759,10 +3726,7 @@ impl PonderJob {
                     limit_depth: SEARCH_MAX_DEPTH,
                     stop: &PONDER_STOP,
                     thinking_ahead: true,
-                    #[cfg(feature = "verbose2")]
-                    node_slots: self.node_slots,
-                    bmc_slots: self.bmc_slots,
-                    index: $h + 1,
+                    pool_workers: self.pool_workers,
                     entering_king,
                     #[cfg(feature = "verbose2")]
                     mate_mode: false,
@@ -3779,11 +3743,11 @@ impl PonderJob {
             };
         }
         #[cfg(not(low_priority_worker))]
-        for (h, slot) in self.helpers.slots.iter().enumerate() {
-            slot.assign(ponder_job!(h));
+        for slot in self.helpers.slots.iter() {
+            slot.assign(ponder_job!());
         }
         #[cfg(low_priority_worker)]
-        let low_dispatched = self.helpers.dispatch(|h| ponder_job!(h));
+        let low_dispatched = self.helpers.dispatch(|_| ponder_job!());
 
         let mut qs = QSearch::with_histories(net, histories);
         // No clock and no ceiling: the stop flag is the whole of this search's
@@ -3795,8 +3759,8 @@ impl PonderJob {
             time: None,
         });
         #[cfg(feature = "verbose2")]
-        qs.set_node_tally(self.node_slots, 0);
-        qs.set_best_move_tally(self.bmc_slots, 0);
+        qs.set_node_tally(WorkerIndex::MAIN, self.pool_workers);
+        qs.set_best_move_tally(WorkerIndex::MAIN, self.pool_workers);
         qs.set_entering_king(entering_king);
         // The engine's side is the one that just moved, not the one to move at
         // this root.
@@ -3885,13 +3849,12 @@ struct CoordinatorJob<P: EngineSink> {
     vote_buffers: VoteBuffers,
     /// Per-worker node counters (index 0 = main, `1..` = helpers), zeroed for
     /// this `go` by the engine. The aggregate node ceiling and the final
-    /// aggregated `info ... nodes` are the readers, both `verbose2`.
-    #[cfg(feature = "verbose2")]
-    node_slots: &'static [TallySlot],
-    /// Per-worker best-move-change counters, same slot-per-worker shape and
+    /// aggregated `info ... nodes` are the readers, both `verbose2`. The
+    /// best-move-change counters have the same slot-per-worker shape and are
     /// zeroed on the same terms: each worker bumps its own slot at the root and
-    /// the main worker folds them all each iteration.
-    bmc_slots: &'static [TallySlot],
+    /// the main worker folds them all each iteration. Both are the search
+    /// crate's statics; this is how many of their slots are the pool's.
+    pool_workers: usize,
     /// The persistent helpers to dispatch to.
     helpers: Helpers,
     /// The active worker plan: the coordinator pins itself to worker 0's CPU and
@@ -4008,9 +3971,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         control,
         histories,
         vote_buffers,
-        #[cfg(feature = "verbose2")]
-        node_slots,
-        bmc_slots,
+        pool_workers,
         helpers,
         worker_plan,
         book,
@@ -4190,9 +4151,9 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         FIRST_FINISH.reset();
     }
 
-    // Dispatch a job to every helper (helper h → worker h + 1).
+    // Dispatch a job to every helper.
     macro_rules! go_job {
-        ($h:expr) => {
+        () => {
             HelperJob {
                 pos: pos.clone(),
                 root_moves: root_moves.clone(),
@@ -4200,10 +4161,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 limit_depth: depth,
                 stop: &STOP,
                 thinking_ahead: false,
-                #[cfg(feature = "verbose2")]
-                node_slots,
-                bmc_slots,
-                index: $h + 1,
+                pool_workers,
                 entering_king,
                 #[cfg(feature = "verbose2")]
                 mate_mode,
@@ -4220,11 +4178,11 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         };
     }
     #[cfg(not(low_priority_worker))]
-    for (h, slot) in helpers.slots.iter().enumerate() {
-        slot.assign(go_job!(h));
+    for slot in helpers.slots.iter() {
+        slot.assign(go_job!());
     }
     #[cfg(low_priority_worker)]
-    let low_dispatched = helpers.dispatch(|h| go_job!(h));
+    let low_dispatched = helpers.dispatch(|_| go_job!());
 
     // The main worker is the only one given a PV sink, and only a `verbose2`
     // build has one to give. `MultiPV` rides on the same feature for a different
@@ -4235,8 +4193,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     let mut qs = QSearch::with_histories(net, histories);
     qs.set_control(control);
     #[cfg(feature = "verbose2")]
-    qs.set_node_tally(node_slots, 0);
-    qs.set_best_move_tally(bmc_slots, 0);
+    qs.set_node_tally(WorkerIndex::MAIN, pool_workers);
+    qs.set_best_move_tally(WorkerIndex::MAIN, pool_workers);
     qs.set_entering_king(entering_king);
     #[cfg(feature = "verbose2")]
     qs.set_mate_mode(mate_mode);
@@ -5152,9 +5110,9 @@ mod tests {
         PONDER_STOP.store(true, Ordering::Relaxed);
         PONDERING.store(true, Ordering::Relaxed);
         let n = POOL_CAPACITY;
-        bmc_tally(n)[n - 1].store(9, Ordering::Relaxed);
+        BEST_MOVE_TALLY[n - 1].store(9, Ordering::Relaxed);
         #[cfg(feature = "verbose2")]
-        node_tally(n)[n - 1].store(9, Ordering::Relaxed);
+        yorkie_search::NODE_TALLY[n - 1].store(9, Ordering::Relaxed);
 
         arm_search(n);
 
@@ -5162,22 +5120,25 @@ mod tests {
         assert!(!PONDER_STOP.load(Ordering::Relaxed));
         assert!(!PONDERING.load(Ordering::Relaxed));
         assert!(
-            bmc_tally(n).iter().all(|s| s.load(Ordering::Relaxed) == 0),
+            BEST_MOVE_TALLY[..n]
+                .iter()
+                .all(|s| s.load(Ordering::Relaxed) == 0),
             "every best-move-change counter starts at zero"
         );
         #[cfg(feature = "verbose2")]
         assert!(
-            node_tally(n).iter().all(|s| s.load(Ordering::Relaxed) == 0),
+            yorkie_search::NODE_TALLY[..n]
+                .iter()
+                .all(|s| s.load(Ordering::Relaxed) == 0),
             "every node counter starts at zero"
         );
     }
 
     #[test]
     fn a_pool_hands_its_workers_one_counter_each() {
-        assert_eq!(bmc_tally(1).len(), 1);
-        assert_eq!(bmc_tally(POOL_CAPACITY).len(), POOL_CAPACITY);
+        assert_eq!(BEST_MOVE_TALLY.len(), POOL_CAPACITY);
         #[cfg(feature = "verbose2")]
-        assert_eq!(node_tally(POOL_CAPACITY).len(), POOL_CAPACITY);
+        assert_eq!(yorkie_search::NODE_TALLY.len(), POOL_CAPACITY);
         assert_eq!(HELPER_SLOTS.len(), POOL_CAPACITY - 1);
     }
 
@@ -5836,10 +5797,7 @@ mod tests {
                 limit_depth: SEARCH_MAX_DEPTH,
                 stop: &STOP,
                 thinking_ahead: false,
-                #[cfg(feature = "verbose2")]
-                node_slots: node_tally(2),
-                bmc_slots: bmc_tally(2),
-                index: 1,
+                pool_workers: 2,
                 #[cfg(feature = "verbose2")]
                 mate_mode: false,
                 #[cfg(feature = "random")]

@@ -22,10 +22,8 @@
 //! the finny table are fields of it too. So inside the search every table is
 //! the search's own address — the `self` it already holds in a register — plus
 //! a constant, and no pointer to a table is stored anywhere or loaded on the
-//! way to one. After the search comes the move-picker buffers, which a search
-//! passes down its recursion as an argument, so they cannot be a field of the
-//! search they are passed beside; their address is the region's, which the
-//! linker fixed, plus the search's offset in it.
+//! way to one. The move-picker buffers are in the bundle too, beside the
+//! tables the picker scores against.
 //!
 //! The history bundle outlives each search: it stays in the block from one
 //! search to the next for as long as the block is held, and the next search
@@ -65,9 +63,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use yorkie_storage::LARGE_PAGE_ALIGN;
 
-use crate::history::{SharedHistories, Spaced};
+use crate::history::SharedHistories;
 use crate::movepick::PickerScratch;
-use crate::qsearch::{MAX_PLY, PLY_RANGE, PickerStack, QSearch, STACK_LEN, SearchStack};
+use crate::qsearch::{MAX_PLY, PICKER_BUFFERS, PickerStack, QSearch, STACK_LEN, SearchStack};
 use crate::update::{Histories, SearchStackCell};
 
 /// Blocks in the region: one per worker the build is configured for.
@@ -113,9 +111,15 @@ impl WorkerIndex {
         (1..WORKER_BLOCKS).map(|i| WorkerIndex(i as u16))
     }
 
-    /// The index as a number.
+    /// The index as a number, known to the compiler to be below
+    /// [`WORKER_BLOCKS`], so a table of one entry per block needs no check.
+    #[inline(always)]
     pub const fn get(self) -> usize {
-        self.0 as usize
+        let i = self.0 as usize;
+        // SAFETY: every constructor bounds the private field below
+        // `WORKER_BLOCKS` (see the type's documentation).
+        unsafe { core::hint::assert_unchecked(i < WORKER_BLOCKS) };
+        i
     }
 }
 
@@ -127,8 +131,7 @@ impl WorkerIndex {
 /// that it fits.
 pub(crate) const SEARCH_BYTES: usize = size_of::<QSearch<yorkie_eval::PtrNetwork>>();
 
-/// One worker's block: its search, tables inline, then the move-picker
-/// buffers.
+/// One worker's block: its search, every table inline.
 ///
 /// The type's alignment is the large-page size, so its size is rounded up to a
 /// whole number of large pages: that padding is what keeps two workers' tables
@@ -136,11 +139,7 @@ pub(crate) const SEARCH_BYTES: usize = size_of::<QSearch<yorkie_eval::PtrNetwork
 #[repr(C, align(2097152))]
 pub struct WorkerBlock {
     search: MaybeUninit<[u8; SEARCH_BYTES]>,
-    picker_scratch: Spaced<MaybeUninit<PickerStack>>,
 }
-
-/// Where the move-picker buffers sit in a block.
-const PICKER_OFFSET: usize = core::mem::offset_of!(WorkerBlock, picker_scratch);
 
 const _: () = assert!(align_of::<WorkerBlock>() == 2 * 1024 * 1024);
 const _: () = assert!(align_of::<WorkerBlock>().is_multiple_of(LARGE_PAGE_ALIGN));
@@ -204,19 +203,6 @@ static OWNED: [AtomicBool; WORKER_INDEX_RANGE] =
 /// given twice says the same thing again, so a race on it costs nothing.
 static ADVISED: AtomicBool = AtomicBool::new(false);
 
-/// The move-picker buffers of the block whose search starts at `search`.
-///
-/// The address is the region's plus the search's offset in it, so the pointer
-/// carries the region's provenance, not the search's: the buffers lie outside
-/// the search, and are lent down its recursion beside it.
-#[inline]
-pub(crate) fn picker_scratch_of(search: usize) -> *mut PickerStack {
-    let base = region();
-    base.cast::<u8>()
-        .wrapping_add(search - base.addr() + PICKER_OFFSET)
-        .cast()
-}
-
 /// Write a fresh cell into every slot of `p`: every cell at its default, with
 /// its `pv` reserved to the longest line, so a PV update never grows it on the
 /// hot path.
@@ -240,10 +226,10 @@ pub(crate) unsafe fn write_search_stack(p: *mut SearchStack) {
 ///
 /// `p` must be valid for writes of one [`PickerStack`] and aligned for it.
 pub(crate) unsafe fn write_picker_stack(p: *mut PickerStack) {
-    for ply in 0..PLY_RANGE {
-        // SAFETY: `ply < PLY_RANGE`, so the pair is inside the storage the
+    for i in 0..PICKER_BUFFERS {
+        // SAFETY: `i < PICKER_BUFFERS`, so the buffer is inside the storage the
         // caller hands over.
-        unsafe { (&raw mut (*p)[ply]).write([PickerScratch::new(), PickerScratch::new()]) };
+        unsafe { (&raw mut (*p)[i]).write(PickerScratch::new()) };
     }
 }
 
@@ -438,6 +424,14 @@ pub(crate) mod turns {
         held.low_ply.fill(crate::history::LOW_PLY_HISTORY_FILL);
         QSearch::with_histories(net, held)
     }
+
+    /// [`search`] over a network of all-zero parameters, for a test of the
+    /// search's tables rather than of what it finds. The network lives for
+    /// the rest of the test process.
+    pub(crate) fn zero_search() -> WorkerSearch<yorkie_eval::PtrNetwork> {
+        static NET: std::sync::OnceLock<yorkie_eval::OwnedNetwork> = std::sync::OnceLock::new();
+        search(NET.get_or_init(yorkie_eval::OwnedNetwork::zeroed).network())
+    }
 }
 
 #[cfg(test)]
@@ -446,7 +440,7 @@ mod tests {
     use super::*;
 
     /// Every table of a search starts on its own 64 KiB boundary, and the
-    /// search and the move-picker buffers fit their block without overlap.
+    /// tables fit their block without overlap.
     #[test]
     fn every_table_sits_on_its_spacing_without_overlap() {
         use crate::history::TABLE_SPACING;
@@ -464,11 +458,7 @@ mod tests {
         }
         let (_, last, len) = sorted[sorted.len() - 1];
         assert!(last + len <= SEARCH_BYTES);
-        const {
-            assert!(SEARCH_BYTES <= PICKER_OFFSET);
-            assert!(PICKER_OFFSET.is_multiple_of(TABLE_SPACING));
-            assert!(PICKER_OFFSET + size_of::<PickerStack>() <= size_of::<WorkerBlock>());
-        }
+        const { assert!(SEARCH_BYTES <= size_of::<WorkerBlock>()) }
     }
 
     /// The blocks tile the region: each a whole number of large pages, back
@@ -525,14 +515,5 @@ mod tests {
         drop(first);
         let again = take_block_0(&shared);
         assert_eq!(again.backing_region(), (addr, len));
-    }
-
-    /// The move-picker buffers of a block lie in that block, after its search.
-    #[test]
-    fn the_picker_buffers_lie_after_the_search_in_its_block() {
-        let block = region();
-        let at = picker_scratch_of(block.addr()).addr();
-        assert_eq!(at, block.addr() + PICKER_OFFSET);
-        assert!(at + size_of::<PickerStack>() <= block.addr() + size_of::<WorkerBlock>());
     }
 }

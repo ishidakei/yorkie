@@ -2,22 +2,22 @@
 //! `update_all_stats`, `update_quiet_histories`,
 //! `update_continuation_histories` and `update_correction_history`.
 //!
-//! These functions are decoupled from the search body: they operate on a
-//! self-contained [`Histories`] bundle and a slice of
-//! [`SearchStackCell`]s, with the reference's `(ss-N)->continuationHistory`
-//! pointers modelled as flat indices into the continuation tables. `qsearch`
-//! reconciles [`SearchStackCell`] with its live search stack and supplies the
-//! real plane indices.
+//! The updates are methods of the search: they read its stack of
+//! [`SearchStackCell`]s and write its [`Histories`] bundle, both fields of the
+//! search, with the reference's `(ss-N)->continuationHistory` pointers
+//! modelled as flat indices into the continuation tables.
 
+use yorkie_eval::NetworkParams;
 use yorkie_state::{Color, Move, Piece, Position, Square};
 use yorkie_storage::{VALUE_NONE, Value};
 
 use crate::history::{
     ButterflyHistory, CapturePieceToHistory, ContPlane, ContinuationCorrectionHistory,
-    ContinuationHistory, CorrChannel, CorrPlane, LOW_PLY_HISTORY_SIZE, LowPlyHistory,
-    SharedHistories, TtMoveHistory,
+    ContinuationHistory, CorrChannel, CorrPlane, LowPly, LowPlyHistory, PieceSquare,
+    SharedHistories, Spaced, TtMoveHistory,
 };
 use crate::params;
+use crate::qsearch::{PickerStack, Ply, QSearch};
 pub use crate::worker_block::WorkerHistories;
 
 // The reference `clear()` init values. Each parameter's range lies inside
@@ -141,6 +141,18 @@ pub struct Histories {
     /// in every search.
     #[cfg(repetition_index)]
     pub history_index: yorkie_state::HistoryIndex,
+    /// The [`MovePicker`](crate::movepick::MovePicker) buffers, two per ply
+    /// ([`PickerStack`]). Not a history table either: they ride in this bundle
+    /// because the picker's stages are methods of it, which fill a buffer with
+    /// moves and score them against the tables beside it, and name both as
+    /// fields of the bundle at the use. A live picker holds the
+    /// [`PickerSlot`](crate::movepick::PickerSlot) of its buffer, so a buffer
+    /// is the bundle's own address — the search's — plus a constant and an
+    /// offset the slot's types keep in range.
+    ///
+    /// What a buffer holds between two pickers is never read: the stage that
+    /// first writes a buffer empties it first.
+    pub(crate) pickers: Spaced<PickerStack>,
 }
 
 // Each table starts on its own 64 KiB boundary, in the order declared.
@@ -176,6 +188,7 @@ impl Histories {
                 params::TT_MOVE_HISTORY_INIT.get() as i16,
             ));
             (&raw mut (*at).shared).write(shared);
+            crate::worker_block::write_picker_stack(&raw mut (*at).pickers.0);
             // Room for a game of a thousand plies before the root. A window of
             // sixteen never reads the index, so it gets none.
             #[cfg(repetition_index)]
@@ -280,16 +293,7 @@ impl Default for SearchStackCell {
     }
 }
 
-/// Cells in a [`StackWindow`].
-pub const WINDOW_LEN: usize = 7;
-
-/// The search-stack cells a node's history updates read: the six below the
-/// node's own cell, then its own, last. The updates take the window rather than
-/// the stack and an index into it, so every offset they read at is checked
-/// against the constant length when the code is compiled.
-pub type StackWindow = [SearchStackCell; WINDOW_LEN];
-
-/// Weights for [`update_continuation_histories`]: each entry pairs a distance
+/// Weights for [`QSearch::update_continuation_histories`]: each entry pairs a distance
 /// back from the current cell, starting at `ss - 1`, with the weight of the
 /// plane formed there. The plane five plies back takes no update.
 ///
@@ -330,227 +334,236 @@ fn is_capture(pos: &Position, m: Move) -> bool {
     !m.is_drop() && pos.board().get(m.to_sq()).is_some()
 }
 
-/// `update_continuation_histories(ss, pc, to, bonus)`: fold `bonus` into the
-/// continuation planes of the previous plies formed with the current
-/// `(pc, to)`.
-///
-/// `recent` ends at the *current* cell; every distance a weight names is at
-/// most six, so the six cells below it hold each cell the walk reads.
-pub fn update_continuation_histories(
-    hist: &mut Histories,
-    recent: &StackWindow,
-    pc: Piece,
-    to: Square,
-    bonus: i32,
-) {
-    let weights = conthist_bonuses();
-    let multipliers = conthist_multipliers();
-    let in_check = recent[6].in_check;
-    let mut positive = 0;
-    for &(i, weight) in weights {
-        // Only update the first 2 continuation histories if we are in check.
-        if in_check && i > 2 {
-            break;
-        }
-        let prev = &recent[6 - i];
-        if prev.current_move.is_some_and(Move::is_ok) {
-            positive += usize::from(hist.continuation.get_at(prev.cont_hist, pc, to) > 0);
-            // In `i64`: the bonus times the weight and the multiplier leaves
-            // `i32` under the registered ranges; the quotient fits it again.
-            let scaled =
-                i64::from(bonus) * i64::from(weight) * i64::from(multipliers[positive]) / 65536;
-            let value = scaled as i32 + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
-            hist.continuation.update_at(prev.cont_hist, pc, to, value);
+/// The history updates are methods of the search: each reads the search stack
+/// and writes the history tables, both fields of the search, named at the use.
+/// A node is given as its `Ply`, and a stack cell the walk reads is that
+/// ply's cell less a distance of at most six (seven for the parent's walk), so
+/// every index lies inside the stack by the ply's type.
+impl<N: NetworkParams> QSearch<N> {
+    /// `update_continuation_histories(ss, pc, to, bonus)`: fold `bonus` into
+    /// the continuation planes of the previous plies formed with the current
+    /// `(pc, to)`.
+    ///
+    /// `ss` is `node`'s cell less `BACK`: `0` for the node's own walk, `1` for
+    /// the walk from its parent's cell. Every distance a weight names is at
+    /// most six, and the stack holds seven sentinel cells below the root's,
+    /// so each cell the walk reads is in the stack.
+    pub(crate) fn update_continuation_histories<const BACK: usize>(
+        &mut self,
+        node: Ply,
+        pc: Piece,
+        to: Square,
+        bonus: i32,
+    ) {
+        const { assert!(BACK <= 1) };
+        let ss = node.cell() - BACK;
+        let in_check = self.stack[ss].in_check;
+        // The entry's place in a plane, the same in every plane updated.
+        let ps = PieceSquare::new(pc, to);
+        let mut positive = 0;
+        for &(i, weight) in conthist_bonuses() {
+            // Only update the first 2 continuation histories if we are in check.
+            if in_check && i > 2 {
+                break;
+            }
+            if self.stack[ss - i].current_move.is_some_and(Move::is_ok) {
+                let plane = self.stack[ss - i].cont_hist;
+                positive += usize::from(self.histories.continuation.get_at_ps(plane, ps) > 0);
+                // In `i64`: the bonus times the weight and the multiplier leaves
+                // `i32` under the registered ranges; the quotient fits it again.
+                let scaled = i64::from(bonus)
+                    * i64::from(weight)
+                    * i64::from(conthist_multipliers()[positive])
+                    / 65536;
+                let value = scaled as i32 + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
+                self.histories.continuation.update_at_ps(plane, ps, value);
+            }
         }
     }
-}
 
-/// `update_quiet_histories(pos, ss, w, move, bonus)`: the reference's
-/// quiet-move heuristic bump. `recent` ends at the current cell.
-pub fn update_quiet_histories(
-    hist: &mut Histories,
-    pos: &Position,
-    recent: &StackWindow,
-    m: Move,
-    bonus: i32,
-) {
-    let us = pos.side_to_move();
-    hist.main.update(us, m, bonus);
+    /// `update_quiet_histories(pos, ss, w, move, bonus)`: the reference's
+    /// quiet-move heuristic bump, at `node`.
+    pub(crate) fn update_quiet_histories(
+        &mut self,
+        pos: &Position,
+        node: Ply,
+        m: Move,
+        bonus: i32,
+    ) {
+        let us = pos.side_to_move();
+        self.histories.main.update(us, m, bonus);
 
-    let ply = recent[6].ply;
-    if (ply as usize) < LOW_PLY_HISTORY_SIZE {
-        hist.low_ply
-            .update(ply as usize, m, bonus * params::LOW_PLY_BONUS.get() / 1024);
-    }
-
-    // `pos.moved_piece(move)` is `moved_piece_after` in this engine.
-    let moved = m.moved_piece_after();
-    update_continuation_histories(
-        hist,
-        recent,
-        moved,
-        m.to_sq(),
-        bonus * params::CONT_BONUS.get() / 1024,
-    );
-
-    // Asymmetric pawn-history bump: one share of a bonus above
-    // `pawn_bonus_split`, another of the rest.
-    let pawn_bonus = bonus
-        * if bonus > params::PAWN_BONUS_SPLIT.get() {
-            params::PAWN_BONUS.get()
-        } else {
-            params::PAWN_MALUS.get()
+        if let Some(row) = LowPly::new(self.stack[node.cell()].ply) {
+            self.histories
+                .low_ply
+                .update_at(row, m, bonus * params::LOW_PLY_BONUS.get() / 1024);
         }
-        / 1024;
-    hist.shared
-        .pawn_update(pos.pawn_key(), moved, m.to_sq(), pawn_bonus);
-}
 
-/// `update_all_stats(...)`: the post-search history-statistics update run when
-/// a best move is found.
-///
-/// `recent` ends at the current cell and `parent` at the one below it, which
-/// the refutation penalty updates from. `prior_capture` is a caller argument
-/// because this module does not model the Position's captured-piece stack.
-#[expect(clippy::too_many_arguments)]
-pub fn update_all_stats(
-    hist: &mut Histories,
-    pos: &Position,
-    recent: &StackWindow,
-    parent: &StackWindow,
-    best_move: Move,
-    prev_sq: Option<Square>,
-    quiets_searched: &[Option<Move>],
-    captures_searched: &[Option<Move>],
-    depth: i32,
-    tt_move: Option<Move>,
-    prior_capture: bool,
-) {
-    let moved_piece = best_move.moved_piece_after();
-    let prev = &recent[5];
-
-    let mut bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
-        .min(params::STAT_BONUS_MAX.get())
-        + params::STAT_BONUS_TT_MOVE.get() * (Some(best_move) == tt_move) as i32
-        + params::STAT_BONUS_PARENT.get() * prev.stat_score / 1024;
-    let malus = (params::STAT_MALUS_DEPTH.get() * depth + params::STAT_MALUS_OFFSET.get())
-        .min(params::STAT_MALUS_MAX.get());
-    // The bonus grows with the moves searched besides the best one,
-    // `stat_bonus_searched` 65536ths of it per move. The reference multiplies a
-    // negative bonus as an unsigned 64-bit number and truncates the quotient
-    // back to 32 bits, which rounds it toward negative infinity: the floor
-    // division here is that quotient.
-    let searched = (quiets_searched.len() + captures_searched.len()) as i64;
-    bonus += (i64::from(bonus) * searched * i64::from(params::STAT_BONUS_SEARCHED.get()))
-        .div_euclid(65536) as i32;
-
-    if !is_capture(pos, best_move) {
-        update_quiet_histories(
-            hist,
-            pos,
-            recent,
-            best_move,
-            bonus * params::QUIET_BONUS_SCALE.get() / 1024,
+        // `pos.moved_piece(move)` is `moved_piece_after` in this engine.
+        let moved = m.moved_piece_after();
+        self.update_continuation_histories::<0>(
+            node,
+            moved,
+            m.to_sq(),
+            bonus * params::CONT_BONUS.get() / 1024,
         );
 
-        // Decrease stats for all non-best quiet moves.
-        let mut actual_malus = malus * params::QUIET_MALUS_SCALE.get() / 1024;
-        for mv in quiets_searched.iter().flatten() {
-            actual_malus = actual_malus * params::QUIET_MALUS_DECAY.get() / 1024;
-            update_quiet_histories(hist, pos, recent, *mv, -actual_malus);
-        }
-    } else if let Some(captured) = pos.board().get(best_move.to_sq()) {
-        // Increase stats for the best move when it was a capture. A capture's
-        // destination is always occupied, so the `if let` never falls through;
-        // it just keeps the site panic-free instead of an `expect`.
-        hist.capture.update(
-            moved_piece,
-            best_move.to_sq(),
-            captured,
-            bonus * params::CAPTURE_BONUS_SCALE.get() / 1024,
-        );
+        // Asymmetric pawn-history bump: one share of a bonus above
+        // `pawn_bonus_split`, another of the rest.
+        let pawn_bonus = bonus
+            * if bonus > params::PAWN_BONUS_SPLIT.get() {
+                params::PAWN_BONUS.get()
+            } else {
+                params::PAWN_MALUS.get()
+            }
+            / 1024;
+        self.histories
+            .shared
+            .pawn_update(pos.pawn_key(), moved, m.to_sq(), pawn_bonus);
     }
 
-    // Extra penalty for a quiet early move that was not a TT move in the
-    // previous ply when it gets refuted.
-    if let Some(prev_sq) = prev_sq
-        && prev.move_count == 1 + prev.tt_hit as i32
-        && !prior_capture
-        && let Some(prev_piece) = pos.board().get(prev_sq)
-    {
-        update_continuation_histories(
-            hist,
-            parent,
-            prev_piece,
-            prev_sq,
-            -malus * params::REFUTATION_PENALTY.get() / 1024,
-        );
-    }
+    /// `update_all_stats(...)`: the post-search history-statistics update run
+    /// when a best move is found at `node`.
+    ///
+    /// The refutation penalty walks from the parent's cell. `prior_capture` is
+    /// a caller argument because this module does not model the Position's
+    /// captured-piece stack. The two searched lists are the node's own, on the
+    /// caller's stack frame.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn update_all_stats(
+        &mut self,
+        pos: &Position,
+        node: Ply,
+        best_move: Move,
+        prev_sq: Option<Square>,
+        quiets_searched: &[Option<Move>],
+        captures_searched: &[Option<Move>],
+        depth: i32,
+        tt_move: Option<Move>,
+        prior_capture: bool,
+    ) {
+        let moved_piece = best_move.moved_piece_after();
+        let prev = node.cell() - 1;
 
-    // Decrease stats for all non-best capture moves.
-    for &mv in captures_searched.iter().flatten() {
-        let moved = mv.moved_piece_after();
-        if let Some(captured) = pos.board().get(mv.to_sq()) {
-            hist.capture.update(
-                moved,
-                mv.to_sq(),
+        let mut bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
+            .min(params::STAT_BONUS_MAX.get())
+            + params::STAT_BONUS_TT_MOVE.get() * (Some(best_move) == tt_move) as i32
+            + params::STAT_BONUS_PARENT.get() * self.stack[prev].stat_score / 1024;
+        let malus = (params::STAT_MALUS_DEPTH.get() * depth + params::STAT_MALUS_OFFSET.get())
+            .min(params::STAT_MALUS_MAX.get());
+        // The bonus grows with the moves searched besides the best one,
+        // `stat_bonus_searched` 65536ths of it per move. The reference
+        // multiplies a negative bonus as an unsigned 64-bit number and
+        // truncates the quotient back to 32 bits, which rounds it toward
+        // negative infinity: the floor division here is that quotient.
+        let searched = (quiets_searched.len() + captures_searched.len()) as i64;
+        bonus += (i64::from(bonus) * searched * i64::from(params::STAT_BONUS_SEARCHED.get()))
+            .div_euclid(65536) as i32;
+
+        if !is_capture(pos, best_move) {
+            self.update_quiet_histories(
+                pos,
+                node,
+                best_move,
+                bonus * params::QUIET_BONUS_SCALE.get() / 1024,
+            );
+
+            // Decrease stats for all non-best quiet moves.
+            let mut actual_malus = malus * params::QUIET_MALUS_SCALE.get() / 1024;
+            for mv in quiets_searched.iter().flatten() {
+                actual_malus = actual_malus * params::QUIET_MALUS_DECAY.get() / 1024;
+                self.update_quiet_histories(pos, node, *mv, -actual_malus);
+            }
+        } else if let Some(captured) = pos.board().get(best_move.to_sq()) {
+            // Increase stats for the best move when it was a capture. A
+            // capture's destination is always occupied, so the `if let` never
+            // falls through; it just keeps the site panic-free instead of an
+            // `expect`.
+            self.histories.capture.update(
+                moved_piece,
+                best_move.to_sq(),
                 captured,
-                -malus * params::CAPTURE_MALUS_SCALE.get() / 1024,
+                bonus * params::CAPTURE_BONUS_SCALE.get() / 1024,
             );
         }
+
+        // Extra penalty for a quiet early move that was not a TT move in the
+        // previous ply when it gets refuted.
+        if let Some(prev_sq) = prev_sq
+            && self.stack[prev].move_count == 1 + self.stack[prev].tt_hit as i32
+            && !prior_capture
+            && let Some(prev_piece) = pos.board().get(prev_sq)
+        {
+            self.update_continuation_histories::<1>(
+                node,
+                prev_piece,
+                prev_sq,
+                -malus * params::REFUTATION_PENALTY.get() / 1024,
+            );
+        }
+
+        // Decrease stats for all non-best capture moves.
+        for &mv in captures_searched.iter().flatten() {
+            let moved = mv.moved_piece_after();
+            if let Some(captured) = pos.board().get(mv.to_sq()) {
+                self.histories.capture.update(
+                    moved,
+                    mv.to_sq(),
+                    captured,
+                    -malus * params::CAPTURE_MALUS_SCALE.get() / 1024,
+                );
+            }
+        }
     }
-}
 
-/// `update_correction_history(pos, ss, w, bonus)`: fold `bonus` into the
-/// correction channels. `recent` ends at the current cell.
-pub fn update_correction_history(
-    hist: &mut Histories,
-    pos: &Position,
-    recent: &StackWindow,
-    bonus: i32,
-) {
-    hist.shared
-        .correction_update(pos.pawn_key(), CorrChannel::Pawn, bonus);
-    hist.shared.correction_update(
-        pos.minor_piece_key(),
-        CorrChannel::Minor,
-        bonus * params::CORR_UPDATE_MINOR.get() / 128,
-    );
-    hist.shared.correction_update(
-        pos.non_pawn_key(Color::White),
-        CorrChannel::NonPawnWhite,
-        bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
-    );
-    hist.shared.correction_update(
-        pos.non_pawn_key(Color::Black),
-        CorrChannel::NonPawnBlack,
-        bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
-    );
+    /// `update_correction_history(pos, ss, w, bonus)`: fold `bonus` into the
+    /// correction channels, at `node`.
+    pub(crate) fn update_correction_history(&mut self, pos: &Position, node: Ply, bonus: i32) {
+        self.histories
+            .shared
+            .correction_update(pos.pawn_key(), CorrChannel::Pawn, bonus);
+        self.histories.shared.correction_update(
+            pos.minor_piece_key(),
+            CorrChannel::Minor,
+            bonus * params::CORR_UPDATE_MINOR.get() / 128,
+        );
+        self.histories.shared.correction_update(
+            pos.non_pawn_key(Color::White),
+            CorrChannel::NonPawnWhite,
+            bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
+        );
+        self.histories.shared.correction_update(
+            pos.non_pawn_key(Color::Black),
+            CorrChannel::NonPawnBlack,
+            bonus * params::CORR_UPDATE_NON_PAWN.get() / 128,
+        );
 
-    let (prev1, prev2, prev4, prev6) = (&recent[5], &recent[4], &recent[2], &recent[0]);
-    if let Some(m) = prev1.current_move
-        && m.is_ok()
-    {
-        let to = m.to_sq();
-        if let Some(pc) = pos.board().get(to) {
-            hist.continuation_correction.update_at(
-                prev2.cont_corr,
-                pc,
-                to,
-                bonus * params::CORR_UPDATE_CONT_2.get() / 128,
-            );
-            hist.continuation_correction.update_at(
-                prev4.cont_corr,
-                pc,
-                to,
-                bonus * params::CORR_UPDATE_CONT_4.get() / 128,
-            );
-            hist.continuation_correction.update_at(
-                prev6.cont_corr,
-                pc,
-                to,
-                bonus * params::CORR_UPDATE_CONT_6.get() / 128,
-            );
+        // `(ss-1)`, `(ss-2)`, `(ss-4)` and `(ss-6)`.
+        let ss = node.cell();
+        if let Some(m) = self.stack[ss - 1].current_move
+            && m.is_ok()
+        {
+            let to = m.to_sq();
+            if let Some(pc) = pos.board().get(to) {
+                self.histories.continuation_correction.update_at(
+                    self.stack[ss - 2].cont_corr,
+                    pc,
+                    to,
+                    bonus * params::CORR_UPDATE_CONT_2.get() / 128,
+                );
+                self.histories.continuation_correction.update_at(
+                    self.stack[ss - 4].cont_corr,
+                    pc,
+                    to,
+                    bonus * params::CORR_UPDATE_CONT_4.get() / 128,
+                );
+                self.histories.continuation_correction.update_at(
+                    self.stack[ss - 6].cont_corr,
+                    pc,
+                    to,
+                    bonus * params::CORR_UPDATE_CONT_6.get() / 128,
+                );
+            }
         }
     }
 }
@@ -559,8 +572,8 @@ pub fn update_correction_history(
 mod tests {
     use super::*;
     use crate::history::{
-        CAPTURE_HISTORY_D, CONTINUATION_HISTORY_D, CORRECTION_HISTORY_D, MAIN_HISTORY_D,
-        PAWN_HISTORY_D, apply_gravity,
+        CAPTURE_HISTORY_D, CONTINUATION_HISTORY_D, CORRECTION_HISTORY_D, LOW_PLY_HISTORY_SIZE,
+        MAIN_HISTORY_D, PAWN_HISTORY_D, apply_gravity,
     };
     use yorkie_state::{Move, PieceKind, Square};
 
@@ -822,15 +835,19 @@ mod tests {
         parse_sfen("4k4/9/9/9/4P4/9/9/9/4K4 b - 1").unwrap()
     }
 
-    /// A minimal stack with `base` sentinel cells before the working cell, all
-    /// defaulted. Returns the vector; index `base` is the "current" cell.
-    fn fresh_stack(len: usize) -> Vec<SearchStackCell> {
-        vec![SearchStackCell::default(); len]
+    /// A fresh search over the all-zero network in worker 0's block, every
+    /// stack cell at its default and every table at its `clear()` init —
+    /// `lowPlyHistory` zero, as a new bundle leaves it.
+    fn test_search() -> crate::WorkerSearch<yorkie_eval::PtrNetwork> {
+        let mut q = crate::worker_block::turns::zero_search();
+        q.histories.low_ply.fill(0);
+        q
     }
 
-    /// The window of `stack` ending at cell `ss`.
-    fn window(stack: &[SearchStackCell], ss: usize) -> &StackWindow {
-        stack[ss + 1 - WINDOW_LEN..=ss].try_into().unwrap()
+    /// The node whose stack cell is `ss`: the root's cell is the first after
+    /// the seven sentinels.
+    fn node(ss: usize) -> Ply {
+        Ply::new(ss as i32 - 7).expect("a cell a ply owns")
     }
 
     // ---- update_continuation_histories ------------------------------------
@@ -843,18 +860,17 @@ mod tests {
         // weighted plane receives its share with the near-ply constant only on
         // i==1, the plane five plies back none. Every entry starts negative, so
         // every update takes the first multiplier.
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 7usize;
-        let mut stack = fresh_stack(ss + 1);
 
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
         let dummy = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), pawn);
         // Give each of the six previous plies an ok move and a unique plane.
         for i in 1..=6 {
-            stack[ss - i].current_move = Some(dummy);
-            stack[ss - i].cont_hist = ContPlane::new(i); // distinct planes 1..=6
+            q.stack[ss - i].current_move = Some(dummy);
+            q.stack[ss - i].cont_hist = ContPlane::new(i); // distinct planes 1..=6
         }
-        stack[ss].in_check = false;
+        q.stack[ss].in_check = false;
 
         let pc = Piece::new(PieceKind::Silver, Color::Black);
         let to = Square::new(3, 3).unwrap();
@@ -862,10 +878,10 @@ mod tests {
 
         // Pre-values are all the -553 continuation init.
         let pre: Vec<i32> = (1..=6)
-            .map(|i| hist.continuation.get_at(ContPlane::new(i), pc, to))
+            .map(|i| q.histories.continuation.get_at(ContPlane::new(i), pc, to))
             .collect();
 
-        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, bonus);
+        q.update_continuation_histories::<0>(node(ss), pc, to, bonus);
 
         assert!(pre.iter().all(|&v| v <= 0));
         for (idx, i) in (1..=6).enumerate() {
@@ -878,7 +894,7 @@ mod tests {
                 None => pre[idx],
             };
             assert_eq!(
-                hist.continuation.get_at(ContPlane::new(i), pc, to),
+                q.histories.continuation.get_at(ContPlane::new(i), pc, to),
                 expected,
                 "continuation plane {i} mismatch",
             );
@@ -888,26 +904,27 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn each_positive_plane_raises_the_multiplier_of_the_planes_from_it_on() {
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 7usize;
-        let mut stack = fresh_stack(ss + 1);
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
         let dummy = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), pawn);
         for i in 1..=6 {
-            stack[ss - i].current_move = Some(dummy);
-            stack[ss - i].cont_hist = ContPlane::new(i);
+            q.stack[ss - i].current_move = Some(dummy);
+            q.stack[ss - i].cont_hist = ContPlane::new(i);
         }
         let pc = Piece::new(PieceKind::Silver, Color::Black);
         let to = Square::new(3, 3).unwrap();
         // Planes 2 and 4 hold a positive entry, the rest the negative init.
         for i in [2, 4] {
-            hist.continuation.update_at(ContPlane::new(i), pc, to, 5000);
+            q.histories
+                .continuation
+                .update_at(ContPlane::new(i), pc, to, 5000);
         }
         let pre: Vec<i32> = (1..=6)
-            .map(|i| hist.continuation.get_at(ContPlane::new(i), pc, to))
+            .map(|i| q.histories.continuation.get_at(ContPlane::new(i), pc, to))
             .collect();
         let bonus = 1000;
-        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, bonus);
+        q.update_continuation_histories::<0>(node(ss), pc, to, bonus);
 
         // How many planes held a positive entry, counting up to each one.
         for (i, positive) in [(1, 0), (2, 1), (3, 1), (4, 2), (6, 2)] {
@@ -919,7 +936,7 @@ mod tests {
                 + params::CONT_NEAR_PLY.get() * (i < 2) as i32;
             let expected = apply_gravity(pre[i - 1] as i16, write, CONTINUATION_HISTORY_D) as i32;
             assert_eq!(
-                hist.continuation.get_at(ContPlane::new(i), pc, to),
+                q.histories.continuation.get_at(ContPlane::new(i), pc, to),
                 expected,
                 "continuation plane {i} mismatch",
             );
@@ -930,33 +947,32 @@ mod tests {
     #[test]
     fn continuation_histories_skips_deep_plies_when_in_check() {
         // With the current cell in check, only i <= 2 are updated.
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 7usize;
-        let mut stack = fresh_stack(ss + 1);
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
         let dummy = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), pawn);
         for i in 1..=6 {
-            stack[ss - i].current_move = Some(dummy);
-            stack[ss - i].cont_hist = ContPlane::new(i);
+            q.stack[ss - i].current_move = Some(dummy);
+            q.stack[ss - i].cont_hist = ContPlane::new(i);
         }
-        stack[ss].in_check = true;
+        q.stack[ss].in_check = true;
 
         let pc = Piece::new(PieceKind::Silver, Color::Black);
         let to = Square::new(3, 3).unwrap();
-        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, 1000);
+        q.update_continuation_histories::<0>(node(ss), pc, to, 1000);
 
         // Planes 1,2 changed; 3..6 remain at the -553 init.
         assert_ne!(
-            hist.continuation.get_at(ContPlane::new(1), pc, to),
+            q.histories.continuation.get_at(ContPlane::new(1), pc, to),
             continuation_init() as i32
         );
         assert_ne!(
-            hist.continuation.get_at(ContPlane::new(2), pc, to),
+            q.histories.continuation.get_at(ContPlane::new(2), pc, to),
             continuation_init() as i32
         );
         for i in 3..=6 {
             assert_eq!(
-                hist.continuation.get_at(ContPlane::new(i), pc, to),
+                q.histories.continuation.get_at(ContPlane::new(i), pc, to),
                 continuation_init() as i32,
                 "plane {i} must be untouched in check",
             );
@@ -967,29 +983,28 @@ mod tests {
     #[test]
     fn continuation_histories_skips_null_prev_moves() {
         // A ply whose currentMove is not ok is skipped.
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 7usize;
-        let mut stack = fresh_stack(ss + 1);
         // Only (ss-1) has an ok move; the rest keep `None`.
         let pawn = Piece::new(PieceKind::Pawn, Color::Black);
-        stack[ss - 1].current_move = Some(Move::make(
+        q.stack[ss - 1].current_move = Some(Move::make(
             Square::new(4, 4).unwrap(),
             Square::new(4, 3).unwrap(),
             pawn,
         ));
-        stack[ss - 1].cont_hist = ContPlane::new(1);
+        q.stack[ss - 1].cont_hist = ContPlane::new(1);
 
         let pc = Piece::new(PieceKind::Silver, Color::Black);
         let to = Square::new(3, 3).unwrap();
-        update_continuation_histories(&mut hist, window(&stack, ss), pc, to, 1000);
+        q.update_continuation_histories::<0>(node(ss), pc, to, 1000);
 
         assert_ne!(
-            hist.continuation.get_at(ContPlane::new(1), pc, to),
+            q.histories.continuation.get_at(ContPlane::new(1), pc, to),
             continuation_init() as i32
         );
         // Plane 0 (the sentinel the other cells point at) is untouched.
         assert_eq!(
-            hist.continuation.get_at(ContPlane::SENTINEL, pc, to),
+            q.histories.continuation.get_at(ContPlane::SENTINEL, pc, to),
             continuation_init() as i32
         );
     }
@@ -999,19 +1014,18 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn quiet_histories_hand_computed() {
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let pos = simple_pos();
         let ss = 7usize;
-        let mut stack = fresh_stack(ss + 1);
-        stack[ss].ply = 2; // < LOW_PLY_HISTORY_SIZE, so lowPlyHistory updates.
+        q.stack[ss].ply = 2; // < LOW_PLY_HISTORY_SIZE, so lowPlyHistory updates.
         // Give (ss-1) an ok move + plane so a continuation write lands.
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
-        stack[ss - 1].current_move = Some(Move::make(
+        q.stack[ss - 1].current_move = Some(Move::make(
             Square::new(0, 6).unwrap(),
             Square::new(0, 5).unwrap(),
             bp,
         ));
-        stack[ss - 1].cont_hist = ContPlane::new(3);
+        q.stack[ss - 1].cont_hist = ContPlane::new(3);
 
         // The quiet move under test: black pawn 5e->5d (quiet, no capture).
         let mv = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
@@ -1022,19 +1036,22 @@ mod tests {
         let moved = mv.moved_piece_after();
         let to = mv.to_sq();
 
-        let main_pre = hist.main.get(us, mv) as i16;
-        let low_pre = hist.low_ply.get(2, mv) as i16;
-        let pawn_pre = hist.shared.pawn_get(pk, moved, to) as i16;
-        let cont_pre = hist.continuation.get_at(ContPlane::new(3), moved, to) as i16;
+        let main_pre = q.histories.main.get(us, mv) as i16;
+        let low_pre = q.histories.low_ply.get(2, mv) as i16;
+        let pawn_pre = q.histories.shared.pawn_get(pk, moved, to) as i16;
+        let cont_pre = q
+            .histories
+            .continuation
+            .get_at(ContPlane::new(3), moved, to) as i16;
 
-        update_quiet_histories(&mut hist, &pos, window(&stack, ss), mv, bonus);
+        q.update_quiet_histories(&pos, node(ss), mv, bonus);
 
         assert_eq!(
-            hist.main.get(us, mv),
+            q.histories.main.get(us, mv),
             apply_gravity(main_pre, bonus, MAIN_HISTORY_D) as i32,
         );
         assert_eq!(
-            hist.low_ply.get(2, mv),
+            q.histories.low_ply.get(2, mv),
             apply_gravity(low_pre, bonus * 734 / 1024, MAIN_HISTORY_D) as i32,
         );
         // continuation write uses bonus*795/1024 at plane 3, at the first
@@ -1044,12 +1061,14 @@ mod tests {
             / 65536)
             + params::CONT_NEAR_PLY.get();
         assert_eq!(
-            hist.continuation.get_at(ContPlane::new(3), moved, to),
+            q.histories
+                .continuation
+                .get_at(ContPlane::new(3), moved, to),
             apply_gravity(cont_pre, cont_write, CONTINUATION_HISTORY_D) as i32,
         );
         // pawn write: bonus>0 ⇒ *1056/1024.
         assert_eq!(
-            hist.shared.pawn_get(pk, moved, to),
+            q.histories.shared.pawn_get(pk, moved, to),
             apply_gravity(pawn_pre, bonus * 1056 / 1024, PAWN_HISTORY_D) as i32,
         );
     }
@@ -1057,20 +1076,19 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn quiet_histories_negative_bonus_uses_the_malus_pawn_scale() {
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let pos = simple_pos();
         let ss = 7usize;
-        let stack = fresh_stack(ss + 1);
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let mv = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
         let bonus = -800;
         let pk = pos.pawn_key();
         let moved = mv.moved_piece_after();
         let to = mv.to_sq();
-        let pawn_pre = hist.shared.pawn_get(pk, moved, to) as i16;
-        update_quiet_histories(&mut hist, &pos, window(&stack, ss), mv, bonus);
+        let pawn_pre = q.histories.shared.pawn_get(pk, moved, to) as i16;
+        q.update_quiet_histories(&pos, node(ss), mv, bonus);
         assert_eq!(
-            hist.shared.pawn_get(pk, moved, to),
+            q.histories.shared.pawn_get(pk, moved, to),
             apply_gravity(pawn_pre, bonus * 423 / 1024, PAWN_HISTORY_D) as i32,
         );
     }
@@ -1084,9 +1102,8 @@ mod tests {
         // so the capture branch runs: captureHistory[rook][5d][pawn] gets the
         // +bonus*1423/1024 bump; no quiet updates.
         let pos = parse_sfen("4k4/9/9/4p4/4R4/9/9/9/4K4 b - 1").unwrap();
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 8usize;
-        let stack = fresh_stack(ss + 1);
 
         let rook = Piece::new(PieceKind::Rook, Color::Black);
         let from = Square::new(4, 4).unwrap();
@@ -1097,25 +1114,13 @@ mod tests {
 
         let depth = 6;
         // bestMove != ttMove here (ttMove is none), so the +378 term is 0.
-        let bonus = (133 * depth - 85).min(1379) + 38 * stack[ss - 1].stat_score / 1024;
-        let pre = hist.capture.get(rook, to, captured) as i16;
+        let bonus = (133 * depth - 85).min(1379) + 38 * q.stack[ss - 1].stat_score / 1024;
+        let pre = q.histories.capture.get(rook, to, captured) as i16;
 
-        update_all_stats(
-            &mut hist,
-            &pos,
-            window(&stack, ss),
-            window(&stack, ss - 1),
-            best,
-            None,
-            &[],
-            &[],
-            depth,
-            None,
-            false,
-        );
+        q.update_all_stats(&pos, node(ss), best, None, &[], &[], depth, None, false);
 
         assert_eq!(
-            hist.capture.get(rook, to, captured),
+            q.histories.capture.get(rook, to, captured),
             apply_gravity(pre, bonus * 1423 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }
@@ -1126,9 +1131,8 @@ mod tests {
         // bestMove is a quiet pawn push; one other quiet was searched. The best
         // gets +bonus*903/1024; the other gets the decayed negated malus.
         let pos = simple_pos();
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 8usize;
-        let stack = fresh_stack(ss + 1);
 
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let best = Move::make(Square::new(4, 4).unwrap(), Square::new(4, 3).unwrap(), bp);
@@ -1138,20 +1142,18 @@ mod tests {
 
         let depth = 5;
         let tt_move = best; // bestMove == ttMove ⇒ +378 in the bonus.
-        let bonus = (133 * depth - 85).min(1379) + 378 + 38 * stack[ss - 1].stat_score / 1024;
+        let bonus = (133 * depth - 85).min(1379) + 378 + 38 * q.stack[ss - 1].stat_score / 1024;
         // One other move was searched, so the bonus grows by a 256th.
         let bonus = bonus + bonus / 256;
         let malus = (968 * depth - 235).min(2244);
 
         let us = pos.side_to_move();
-        let best_main_pre = hist.main.get(us, best) as i16;
-        let other_main_pre = hist.main.get(us, other) as i16;
+        let best_main_pre = q.histories.main.get(us, best) as i16;
+        let other_main_pre = q.histories.main.get(us, other) as i16;
 
-        update_all_stats(
-            &mut hist,
+        q.update_all_stats(
             &pos,
-            window(&stack, ss),
-            window(&stack, ss - 1),
+            node(ss),
             best,
             None,
             &[Some(other)],
@@ -1163,14 +1165,14 @@ mod tests {
 
         // Best move mainHistory: +bonus*903/1024.
         assert_eq!(
-            hist.main.get(us, best),
+            q.histories.main.get(us, best),
             apply_gravity(best_main_pre, bonus * 903 / 1024, MAIN_HISTORY_D) as i32,
         );
         // The single non-best quiet: actualMalus starts malus*1168/1024, then
         // is decayed *922/1024 once, applied negated.
         let actual_malus = (malus * 1168 / 1024) * 922 / 1024;
         assert_eq!(
-            hist.main.get(us, other),
+            q.histories.main.get(us, other),
             apply_gravity(other_main_pre, -actual_malus, MAIN_HISTORY_D) as i32,
         );
     }
@@ -1189,17 +1191,14 @@ mod tests {
         // -60000 makes it -1646, whose growth over two moves, -12.86, rounds
         // down to -13 rather than toward zero.
         for (parent_stat, expected_bonus) in [(0, 580 + 580 * 2 / 256), (-60000, -1646 - 13)] {
-            let mut stack = fresh_stack(9);
-            stack[7].stat_score = parent_stat;
+            let mut q = test_search();
+            q.stack[7].stat_score = parent_stat;
             let bonus = (133 * depth - 85).min(1379) + 38 * parent_stat / 1024;
             assert_eq!(bonus, if parent_stat == 0 { 580 } else { -1646 });
-            let mut hist = crate::worker_block::turns::histories();
-            let pre = hist.main.get(us, best) as i16;
-            update_all_stats(
-                &mut hist,
+            let pre = q.histories.main.get(us, best) as i16;
+            q.update_all_stats(
                 &pos,
-                window(&stack, 8),
-                window(&stack, 7),
+                node(8),
                 best,
                 None,
                 &[Some(other)],
@@ -1209,7 +1208,7 @@ mod tests {
                 false,
             );
             assert_eq!(
-                hist.main.get(us, best),
+                q.histories.main.get(us, best),
                 apply_gravity(pre, expected_bonus * 903 / 1024, MAIN_HISTORY_D) as i32,
                 "parent statistics score {parent_stat}",
             );
@@ -1222,9 +1221,8 @@ mod tests {
         // A non-best capture in capturesSearched gets captureHistory
         // -malus*1380/1024. Best is a quiet so the quiet branch runs for it.
         let pos = parse_sfen("4k4/9/9/4p4/3RR4/9/9/9/4K4 b - 1").unwrap();
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 8usize;
-        let stack = fresh_stack(ss + 1);
 
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         // Best: a quiet king move so the quiet branch runs.
@@ -1240,13 +1238,11 @@ mod tests {
 
         let depth = 4;
         let malus = (968 * depth - 235).min(2244);
-        let pre = hist.capture.get(rook, cto, captured) as i16;
+        let pre = q.histories.capture.get(rook, cto, captured) as i16;
 
-        update_all_stats(
-            &mut hist,
+        q.update_all_stats(
             &pos,
-            window(&stack, ss),
-            window(&stack, ss - 1),
+            node(ss),
             best,
             None,
             &[],
@@ -1257,7 +1253,7 @@ mod tests {
         );
 
         assert_eq!(
-            hist.capture.get(rook, cto, captured),
+            q.histories.capture.get(rook, cto, captured),
             apply_gravity(pre, -malus * 1380 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }
@@ -1269,26 +1265,25 @@ mod tests {
         // previous ply's continuation plane is penalised at [piece_on(prevSq)]
         // [prevSq] with -malus*704/1024.
         let pos = simple_pos();
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 8usize;
-        let mut stack = fresh_stack(ss + 1);
 
         // prevSq = 5e, occupied by the black pawn.
         let prev_sq = Square::new(4, 4).unwrap();
         let prev_piece = pos.board().get(prev_sq).unwrap();
 
         // (ss-1) is the refuted ply: moveCount 1, ttHit false ⇒ 1 == 1+0.
-        stack[ss - 1].move_count = 1;
-        stack[ss - 1].tt_hit = false;
+        q.stack[ss - 1].move_count = 1;
+        q.stack[ss - 1].tt_hit = false;
         // update_continuation_histories(ss-1, ...) reads (ss-1).in_check and
         // (ss-1-i).currentMove/cont_hist. Give (ss-2) an ok move + plane.
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
-        stack[ss - 2].current_move = Some(Move::make(
+        q.stack[ss - 2].current_move = Some(Move::make(
             Square::new(0, 6).unwrap(),
             Square::new(0, 5).unwrap(),
             bp,
         ));
-        stack[ss - 2].cont_hist = ContPlane::new(5);
+        q.stack[ss - 2].cont_hist = ContPlane::new(5);
 
         // Best is a quiet so the quiet branch runs; depth for malus.
         let bk = Piece::new(PieceKind::King, Color::Black);
@@ -1299,15 +1294,14 @@ mod tests {
         // (ss-1) continuation write: pc=prev_piece, to=prev_sq, plane from
         // (ss-2).cont_hist (=5), at the first plane's weight and multiplier,
         // plus the near-ply constant.
-        let pre = hist
+        let pre = q
+            .histories
             .continuation
             .get_at(ContPlane::new(5), prev_piece, prev_sq) as i16;
 
-        update_all_stats(
-            &mut hist,
+        q.update_all_stats(
             &pos,
-            window(&stack, ss),
-            window(&stack, ss - 1),
+            node(ss),
             best,
             Some(prev_sq),
             &[],
@@ -1321,7 +1315,8 @@ mod tests {
             / 65536)
             + params::CONT_NEAR_PLY.get();
         assert_eq!(
-            hist.continuation
+            q.histories
+                .continuation
                 .get_at(ContPlane::new(5), prev_piece, prev_sq),
             apply_gravity(pre, write, CONTINUATION_HISTORY_D) as i32,
         );
@@ -1336,9 +1331,8 @@ mod tests {
         // landing there has `piece_on(to) == Some` (the continuation-correction
         // reads it). Parsed via SFEN so the partial keys are consistent.
         let pos2 = parse_sfen("4k4/9/9/4P4/9/9/9/9/4K4 b - 1").unwrap();
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 7usize;
-        let mut stack = fresh_stack(ss + 1);
 
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         let to = Square::new(4, 3).unwrap(); // 5d
@@ -1347,54 +1341,65 @@ mod tests {
             Some(bp),
             "fixture places a pawn on 5d"
         );
-        stack[ss - 1].current_move = Some(Move::make(Square::new(4, 4).unwrap(), to, bp));
-        stack[ss - 2].cont_corr = ContinuationCorrectionHistory::plane_index(bp, to);
-        stack[ss - 4].cont_corr = ContinuationCorrectionHistory::plane_index(bp, to);
+        q.stack[ss - 1].current_move = Some(Move::make(Square::new(4, 4).unwrap(), to, bp));
+        q.stack[ss - 2].cont_corr = ContinuationCorrectionHistory::plane_index(bp, to);
+        q.stack[ss - 4].cont_corr = ContinuationCorrectionHistory::plane_index(bp, to);
         let six_plane = ContinuationCorrectionHistory::plane_index(
             Piece::new(PieceKind::Silver, Color::White),
             to,
         );
-        stack[ss - 6].cont_corr = six_plane;
+        q.stack[ss - 6].cont_corr = six_plane;
 
         let bonus = 200;
-        let six_pre = hist.continuation_correction.get_at(six_plane, bp, to) as i16;
+        let six_pre = q
+            .histories
+            .continuation_correction
+            .get_at(six_plane, bp, to) as i16;
 
-        let pawn_pre = hist
+        let pawn_pre = q
+            .histories
             .shared
             .correction_get(pos2.pawn_key(), CorrChannel::Pawn) as i16;
         let minor_pre =
-            hist.shared
+            q.histories
+                .shared
                 .correction_get(pos2.minor_piece_key(), CorrChannel::Minor) as i16;
-        let wnp_pre = hist
+        let wnp_pre = q
+            .histories
             .shared
             .correction_get(pos2.non_pawn_key(Color::White), CorrChannel::NonPawnWhite)
             as i16;
-        let bnp_pre = hist
+        let bnp_pre = q
+            .histories
             .shared
             .correction_get(pos2.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack)
             as i16;
         let plane = ContinuationCorrectionHistory::plane_index(bp, to);
-        let cc_pre = hist.continuation_correction.get_at(plane, bp, to) as i16;
+        let cc_pre = q.histories.continuation_correction.get_at(plane, bp, to) as i16;
 
-        update_correction_history(&mut hist, &pos2, window(&stack, ss), bonus);
+        q.update_correction_history(&pos2, node(ss), bonus);
 
         assert_eq!(
-            hist.shared
+            q.histories
+                .shared
                 .correction_get(pos2.pawn_key(), CorrChannel::Pawn),
             apply_gravity(pawn_pre, bonus, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
-            hist.shared
+            q.histories
+                .shared
                 .correction_get(pos2.minor_piece_key(), CorrChannel::Minor),
             apply_gravity(minor_pre, bonus * 144 / 128, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
-            hist.shared
+            q.histories
+                .shared
                 .correction_get(pos2.non_pawn_key(Color::White), CorrChannel::NonPawnWhite),
             apply_gravity(wnp_pre, bonus * 179 / 128, CORRECTION_HISTORY_D) as i32,
         );
         assert_eq!(
-            hist.shared
+            q.histories
+                .shared
                 .correction_get(pos2.non_pawn_key(Color::Black), CorrChannel::NonPawnBlack),
             apply_gravity(bnp_pre, bonus * 179 / 128, CORRECTION_HISTORY_D) as i32,
         );
@@ -1403,12 +1408,14 @@ mod tests {
         let after_124 = apply_gravity(cc_pre, bonus * 124 / 128, CORRECTION_HISTORY_D);
         let after_70 = apply_gravity(after_124, bonus * 70 / 128, CORRECTION_HISTORY_D);
         assert_eq!(
-            hist.continuation_correction.get_at(plane, bp, to),
+            q.histories.continuation_correction.get_at(plane, bp, to),
             after_70 as i32,
         );
         // The plane six plies back takes its own share.
         assert_eq!(
-            hist.continuation_correction.get_at(six_plane, bp, to),
+            q.histories
+                .continuation_correction
+                .get_at(six_plane, bp, to),
             apply_gravity(six_pre, bonus * 32 / 128, CORRECTION_HISTORY_D) as i32,
         );
     }
@@ -1418,18 +1425,19 @@ mod tests {
     fn correction_history_skips_continuation_when_prev_move_not_ok() {
         // With (ss-1).currentMove not ok, only the four channel writes fire.
         let pos = simple_pos();
-        let mut hist = crate::worker_block::turns::histories();
+        let mut q = test_search();
         let ss = 7usize;
-        let stack = fresh_stack(ss + 1);
         let bonus = 128;
-        let pawn_pre = hist
+        let pawn_pre = q
+            .histories
             .shared
             .correction_get(pos.pawn_key(), CorrChannel::Pawn) as i16;
 
-        update_correction_history(&mut hist, &pos, window(&stack, ss), bonus);
+        q.update_correction_history(&pos, node(ss), bonus);
 
         assert_eq!(
-            hist.shared
+            q.histories
+                .shared
                 .correction_get(pos.pawn_key(), CorrChannel::Pawn),
             apply_gravity(pawn_pre, bonus, CORRECTION_HISTORY_D) as i32,
         );
@@ -1437,7 +1445,8 @@ mod tests {
         let sentinel = CorrPlane::SENTINEL;
         let bp = Piece::new(PieceKind::Pawn, Color::Black);
         assert_eq!(
-            hist.continuation_correction
+            q.histories
+                .continuation_correction
                 .get_at(sentinel, bp, Square::new(4, 3).unwrap()),
             continuation_correction_init() as i32,
         );
