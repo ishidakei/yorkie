@@ -3439,7 +3439,7 @@ impl<N: NetworkParams> QSearch<N> {
         root_pos: &Position,
         mut root_moves: Vec<RootMove>,
         limit_depth: i32,
-        sink: &mut PvSink<'_>,
+        sink: &mut PvSink,
     ) -> WorkerResult {
         self.drive_worker(root_pos, &mut root_moves, limit_depth, Some(sink))
     }
@@ -3478,7 +3478,7 @@ impl<N: NetworkParams> QSearch<N> {
         root_pos: &Position,
         root_moves: &mut Vec<RootMove>,
         limit_depth: i32,
-        #[cfg(feature = "verbose2")] mut pv: Option<&mut PvSink<'_>>,
+        #[cfg(feature = "verbose2")] mut pv: Option<&mut PvSink>,
     ) -> WorkerResult {
         self.set_root_side(root_pos.side_to_move());
         self.set_read_tt(true);
@@ -4039,7 +4039,7 @@ impl<N: NetworkParams> QSearch<N> {
         #[cfg(feature = "verbose2")] root_pos: &Position,
         #[cfg(feature = "verbose2")] pv_idx: usize,
         #[cfg(feature = "verbose2")] multi_pv: usize,
-        #[cfg(feature = "verbose2")] mut pv: Option<&mut PvSink<'_>>,
+        #[cfg(feature = "verbose2")] mut pv: Option<&mut PvSink>,
     ) -> Value {
         self.sel_depth = 0;
 
@@ -4256,7 +4256,7 @@ impl<N: NetworkParams> QSearch<N> {
     #[cfg(feature = "verbose2")]
     fn emit_pv(
         &mut self,
-        sink: &mut PvSink<'_>,
+        sink: &mut PvSink,
         root_pos: &Position,
         root_moves: &[RootMove],
         pv_idx: usize,

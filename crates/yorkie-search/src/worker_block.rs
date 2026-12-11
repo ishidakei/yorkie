@@ -25,6 +25,12 @@
 //! way to one. The move-picker buffers are in the bundle too, beside the
 //! tables the picker scores against.
 //!
+//! After the search, a block holds the worker's own correction and pawn
+//! tables, sized for one worker. A worker of an engine reads and writes its
+//! node's shared tables instead; its own are what a search of one worker with
+//! no engine around it uses ([`WorkerHistories::claim_own`]), and what a
+//! measurement that cuts the sharing keeps to the worker.
+//!
 //! The history bundle outlives each search: it stays in the block from one
 //! search to the next for as long as the block is held, and the next search
 //! is built around it. Its alignment is the large-page size, so whatever
@@ -59,7 +65,7 @@
 //! region is an ordinary `static` of the same type, zero like BSS.
 
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
 
 use yorkie_storage::LARGE_PAGE_ALIGN;
 
@@ -131,7 +137,8 @@ impl WorkerIndex {
 /// that it fits.
 pub(crate) const SEARCH_BYTES: usize = size_of::<QSearch<yorkie_eval::PtrNetwork>>();
 
-/// One worker's block: its search, every table inline.
+/// One worker's block: its search, every table inline, and the worker's own
+/// single-thread correction and pawn tables.
 ///
 /// The type's alignment is the large-page size, so its size is rounded up to a
 /// whole number of large pages: that padding is what keeps two workers' tables
@@ -139,12 +146,46 @@ pub(crate) const SEARCH_BYTES: usize = size_of::<QSearch<yorkie_eval::PtrNetwork
 #[repr(C, align(2097152))]
 pub struct WorkerBlock {
     search: MaybeUninit<[u8; SEARCH_BYTES]>,
+    own: OwnTables,
+}
+
+/// A value started on a large-page boundary.
+#[repr(C, align(2097152))]
+struct LargePaged<T>(T);
+
+/// A worker's own correction and pawn tables, sized for one worker: what a
+/// search reads and writes in place of a node's shared tables when it searches
+/// alone (see [`WorkerHistories::claim_own`]), or when a measurement cuts the
+/// sharing. Zero until the set over them is built, which is a valid
+/// `AtomicI16`; only ever reached through shared references to its atomics.
+#[repr(C)]
+struct OwnTables {
+    correction: LargePaged<[AtomicI16; SharedHistories::correction_len(1)]>,
+    pawn: LargePaged<[AtomicI16; SharedHistories::pawn_len(1)]>,
 }
 
 const _: () = assert!(align_of::<WorkerBlock>() == 2 * 1024 * 1024);
 const _: () = assert!(align_of::<WorkerBlock>().is_multiple_of(LARGE_PAGE_ALIGN));
+const _: () = assert!(align_of::<LargePaged<u8>>().is_multiple_of(LARGE_PAGE_ALIGN));
 const _: () = assert!(size_of::<WorkerBlock>().is_multiple_of(LARGE_PAGE_ALIGN));
 const _: () = assert!(SEARCH_BYTES.is_multiple_of(LARGE_PAGE_ALIGN));
+
+/// Worker `worker`'s own correction and pawn tables.
+///
+/// Their entries are atomics in static storage that lives for the whole
+/// program, and nothing makes a unique reference to them: the block's holder
+/// reaches its search and history bundle, which lie before them in the block,
+/// and no other part of it. So any number of shared references to them may
+/// coexist on any threads.
+pub(crate) fn own_tables(worker: WorkerIndex) -> (&'static [AtomicI16], &'static [AtomicI16]) {
+    // SAFETY: a `WorkerIndex` is below `WORKER_BLOCKS`, so the block is inside
+    // the region; the region is zero at start, which is a valid `AtomicI16`,
+    // and the tables are only reached through shared references (above).
+    unsafe {
+        let own = &raw const (*region().add(worker.get())).own;
+        (&(*own).correction.0, &(*own).pawn.0)
+    }
+}
 
 /// The region: [`WORKER_BLOCKS`] blocks, back to back.
 #[repr(C)]
@@ -203,6 +244,18 @@ static OWNED: [AtomicBool; WORKER_INDEX_RANGE] =
 /// given twice says the same thing again, so a race on it costs nothing.
 static ADVISED: AtomicBool = AtomicBool::new(false);
 
+/// Raise worker `worker`'s flag, or `None` when it is raised already. The
+/// first hold in the process gives the huge-page hint over the region.
+fn hold(worker: WorkerIndex) -> Option<()> {
+    OWNED[worker.get()]
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    if !ADVISED.swap(true, Ordering::Relaxed) {
+        yorkie_storage::advise_huge_pages(region().addr(), REGION_BYTES);
+    }
+    Some(())
+}
+
 /// Write a fresh cell into every slot of `p`: every cell at its default, with
 /// its `pv` reserved to the longest line, so a PV update never grows it on the
 /// hot path.
@@ -256,18 +309,25 @@ impl WorkerHistories {
     /// that refusal is what the design relies on, so it is checked in every
     /// build. Nothing in the block is written.
     pub fn claim(worker: WorkerIndex, shared: SharedHistories) -> Option<Self> {
-        if OWNED[worker.get()]
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return None;
-        }
-        if !ADVISED.swap(true, Ordering::Relaxed) {
-            yorkie_storage::advise_huge_pages(region().addr(), REGION_BYTES);
-        }
+        hold(worker)?;
         Some(Self {
             worker,
             pending: Some(shared),
+        })
+    }
+
+    /// Hold worker `worker`'s block, its bundle to be attached to the worker's
+    /// own single-thread correction and pawn tables in the block: what a search
+    /// of one worker with no engine around it uses.
+    ///
+    /// `None` when the block is held, as for [`Self::claim`]. The own tables
+    /// are written here, once the block is held, so a holder's search never
+    /// sees them start over.
+    pub fn claim_own(worker: WorkerIndex) -> Option<Self> {
+        hold(worker)?;
+        Some(Self {
+            worker,
+            pending: Some(SharedHistories::own(worker)),
         })
     }
 
@@ -278,13 +338,14 @@ impl WorkerHistories {
             .unwrap_or_else(|| panic!("worker {}'s block is held", worker.get()))
     }
 
-    /// Worker 0's block, its bundle attached to single-thread shared tables of
-    /// its own and filled on the calling thread: the bundle a measurement
+    /// Worker 0's block, its bundle attached to the worker's own single-thread
+    /// tables and filled on the calling thread: the bundle a measurement
     /// searches with.
     ///
     /// Panics if the block is held, as [`Self::for_worker`] does.
     pub fn new() -> Self {
-        let mut histories = Self::for_worker(WorkerIndex::MAIN, SharedHistories::new(1));
+        let mut histories = Self::claim_own(WorkerIndex::MAIN)
+            .unwrap_or_else(|| panic!("worker 0's block is held"));
         histories.fill_if_pending();
         histories
     }
@@ -391,15 +452,15 @@ pub(crate) mod turns {
     use crate::qsearch::WorkerSearch;
     use yorkie_eval::NetworkParams;
 
-    /// Worker 0's block, its bundle attached to `shared`, once no other test
-    /// holds it. Nothing in the block is written.
+    /// Worker 0's block, its bundle attached to the block's own tables
+    /// ([`WorkerHistories::claim_own`]), once no other test holds it.
     ///
     /// Gives up after a minute: a test that holds the block and asks for it
     /// again would wait forever.
-    pub(crate) fn take_block_0(shared: &SharedHistories) -> WorkerHistories {
+    pub(crate) fn take_block_0() -> WorkerHistories {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            if let Some(held) = WorkerHistories::claim(WorkerIndex::MAIN, shared.clone()) {
+            if let Some(held) = WorkerHistories::claim_own(WorkerIndex::MAIN) {
                 return held;
             }
             assert!(
@@ -413,7 +474,7 @@ pub(crate) mod turns {
     /// What [`WorkerHistories::new`] returns, once no other test holds the
     /// block.
     pub(crate) fn histories() -> WorkerHistories {
-        let mut held = take_block_0(&SharedHistories::new(1));
+        let mut held = take_block_0();
         held.fill_if_pending();
         held
     }
@@ -489,20 +550,34 @@ mod tests {
     /// block for gets none, and a block given back can be claimed again — at
     /// the same address, disjoint from every other worker's block.
     ///
-    /// `miri, ignore`: a claim carries the node-shared tables, and building
-    /// them fills every entry, which miri walks one at a time.
+    /// The block's own tables lie inside it, past its search, each on a
+    /// large-page boundary.
+    ///
+    /// `miri, ignore`: a claim of the block's own tables fills every entry,
+    /// which miri walks one at a time.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_block_has_one_holder_at_a_time() {
-        let shared = SharedHistories::new(1);
-        let first = take_block_0(&shared);
-        assert!(WorkerHistories::claim(WorkerIndex::MAIN, shared.clone()).is_none());
+        let mut first = take_block_0();
+        first.fill_if_pending();
+        assert!(WorkerHistories::claim_own(WorkerIndex::MAIN).is_none());
         assert!(WorkerIndex::new(WORKER_BLOCKS).is_none());
         let (addr, len) = first.backing_region();
         assert!(addr.is_multiple_of(LARGE_PAGE_ALIGN));
         assert_eq!(len, size_of::<WorkerBlock>());
+        let (correction, pawn) = own_tables(WorkerIndex::MAIN);
+        for table in [correction, pawn] {
+            let at = table.as_ptr().addr();
+            assert!(at.is_multiple_of(LARGE_PAGE_ALIGN));
+            assert!(at >= addr + SEARCH_BYTES && at + size_of_val(table) <= addr + len);
+        }
+        assert!(
+            first
+                .shared
+                .same_tables(&SharedHistories::build(1, correction, pawn))
+        );
         for other in WorkerIndex::helpers() {
-            let Some(held) = WorkerHistories::claim(other, shared.clone()) else {
+            let Some(held) = WorkerHistories::claim_own(other) else {
                 continue;
             };
             let (o, olen) = held.backing_region();
@@ -513,7 +588,7 @@ mod tests {
             );
         }
         drop(first);
-        let again = take_block_0(&shared);
+        let again = take_block_0();
         assert_eq!(again.backing_region(), (addr, len));
     }
 }

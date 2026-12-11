@@ -12,7 +12,7 @@
 //! `comment` module beside this one). The comment is composed before the line is written,
 //! so the move and its comment go out in the one write.
 //!
-//! [`Log`] is the record of the exchange: every line received and sent, each
+//! [`LOG`] is the record of the exchange: every line received and sent, each
 //! with a timestamp, and the client's own notes, one line each, enough to
 //! reconstruct a game afterwards. The password never reaches it. The log is
 //! the search crate's, because in a `verbose2` build the search writes its PV
@@ -20,9 +20,9 @@
 
 use std::io::{self, Write};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub(crate) use yorkie_search::csa_log::{LOG_LINE_BYTES, Log};
+pub(crate) use yorkie_search::csa_log::{LOG, LOG_LINE_BYTES};
 use yorkie_state::{CsaMoveBuf, TextWriter};
 #[cfg(feature = "verbose2")]
 use yorkie_state::{Move, Position};
@@ -64,8 +64,9 @@ struct WireState<W> {
     out: Option<W>,
     /// A move is owed: the next reply the engine gives is sent.
     armed: bool,
-    /// When the last line went out.
-    last_sent: Instant,
+    /// When the last line went out, or the connection was attached; `None`
+    /// before the first connection.
+    last_sent: Option<Instant>,
     /// A write to the connection failed: it is taken as lost.
     broken: bool,
 }
@@ -76,23 +77,21 @@ pub(crate) struct Wire<W> {
     /// What the comment on the owed move is composed from.
     #[cfg(feature = "verbose2")]
     commentary: Mutex<Commentary>,
-    /// Lent to the search's PV sink for each search in a `verbose2` build.
-    pub(crate) log: Log,
 }
 
 impl<W: Write> Wire<W> {
-    /// A wire with nothing to send to yet.
-    pub(crate) fn new(log: Log) -> Self {
+    /// A wire with nothing to send to yet. A constant, so the client's wire
+    /// can be a `static`.
+    pub(crate) const fn new() -> Self {
         Self {
             state: Mutex::new(WireState {
                 out: None,
                 armed: false,
-                last_sent: Instant::now(),
+                last_sent: None,
                 broken: false,
             }),
             #[cfg(feature = "verbose2")]
-            commentary: Mutex::new(Commentary::default()),
-            log,
+            commentary: Mutex::new(Commentary::new()),
         }
     }
 
@@ -104,7 +103,7 @@ impl<W: Write> Wire<W> {
     pub(crate) fn attach(&self, out: W) {
         let mut s = self.lock();
         s.out = Some(out);
-        s.last_sent = Instant::now();
+        s.last_sent = Some(Instant::now());
         s.broken = false;
     }
 
@@ -123,31 +122,48 @@ impl<W: Write> Wire<W> {
         self.lock().broken
     }
 
-    /// Write `line` and its line feed in one write.
-    fn write(state: &mut WireState<W>, line: &[u8]) -> io::Result<()> {
+    /// Write `line` and its line feed in one write, if `when` holds once the
+    /// wire's lock is taken; `None` when it does not, and nothing is written.
+    fn write(&self, line: &[u8], when: When) -> Option<io::Result<()>> {
         let mut bytes = [0u8; SEND_LINE_BYTES];
         let mut out = TextWriter::new(&mut bytes);
         out.bytes(line).byte(b'\n');
-        if out.overflowed() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
+        let overflowed = out.overflowed();
         let len = out.len();
-        let result = match state.out.as_mut() {
+        let mut s = self.lock();
+        match when {
+            When::Now => {}
+            When::Owed => {
+                if !s.armed {
+                    return None;
+                }
+                s.armed = false;
+            }
+            When::IdleFor(idle) => {
+                if s.out.is_none() || s.last_sent.is_some_and(|t| t.elapsed() < idle) {
+                    return None;
+                }
+            }
+        }
+        if overflowed {
+            return Some(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+        }
+        let result = match s.out.as_mut() {
             Some(w) => w.write_all(&bytes[..len]).and_then(|()| w.flush()),
             None => Err(io::Error::from(io::ErrorKind::NotConnected)),
         };
         bytes.fill(0);
-        state.last_sent = Instant::now();
+        s.last_sent = Some(Instant::now());
         if result.is_err() {
-            state.broken = true;
+            s.broken = true;
         }
-        result
+        Some(result)
     }
 
     /// Send one line, and log it.
     pub(crate) fn send(&self, line: &[u8]) -> io::Result<()> {
-        let result = Self::write(&mut self.lock(), line);
-        self.log.line(b'>', &[line]);
+        let result = self.write(line, When::Now).unwrap_or(Ok(()));
+        LOG.line(b'>', &[line]);
         result
     }
 
@@ -161,11 +177,11 @@ impl<W: Write> Wire<W> {
         let result = if overflowed {
             Err(io::Error::from(io::ErrorKind::InvalidInput))
         } else {
-            Self::write(&mut self.lock(), &bytes[..len])
+            self.write(&bytes[..len], When::Now).unwrap_or(Ok(()))
         };
         bytes.fill(0);
         std::hint::black_box(&bytes);
-        self.log.line(b'>', &[b"LOGIN ", name, b" ********"]);
+        LOG.line(b'>', &[b"LOGIN ", name, b" ********"]);
         result
     }
 
@@ -236,39 +252,39 @@ impl<W: Write> Wire<W> {
         let mut line = [0u8; SEND_LINE_BYTES];
         #[cfg(feature = "verbose2")]
         let text = self.commented(reply, text, &mut line);
-        let result = {
-            let mut s = self.lock();
-            if !s.armed {
-                drop(s);
-                self.log
-                    .note(&[b"reply ", text, b" dropped: no move is owed"]);
-                return;
-            }
-            s.armed = false;
-            Self::write(&mut s, text)
+        let Some(result) = self.write(text, When::Owed) else {
+            LOG.note(&[b"reply ", text, b" dropped: no move is owed"]);
+            return;
         };
-        self.log.line(b'>', &[text]);
+        LOG.line(b'>', &[text]);
         if let Err(e) = result {
-            write_io_error(&self.log, b"sending the move failed", &e);
+            write_io_error(b"sending the move failed", &e);
         }
     }
 
     /// Send a bare line feed if nothing has been sent for `idle`.
-    pub(crate) fn keep_alive(&self, idle: std::time::Duration) -> io::Result<()> {
-        let result = {
-            let mut s = self.lock();
-            if s.out.is_none() || s.last_sent.elapsed() < idle {
-                return Ok(());
-            }
-            Self::write(&mut s, b"")
+    pub(crate) fn keep_alive(&self, idle: Duration) -> io::Result<()> {
+        let Some(result) = self.write(b"", When::IdleFor(idle)) else {
+            return Ok(());
         };
-        self.log.line(b'>', &[b"(keep-alive)"]);
+        LOG.line(b'>', &[b"(keep-alive)"]);
         result
     }
 }
 
+/// When [`Wire::write`] sends its line.
+#[derive(Clone, Copy)]
+enum When {
+    /// Always.
+    Now,
+    /// Only while a move is owed; sending it settles the debt.
+    Owed,
+    /// Only on a connection nothing has gone out on for this long.
+    IdleFor(Duration),
+}
+
 /// Log an I/O failure, naming its errno when it has one.
-pub(crate) fn write_io_error(log: &Log, what: &[u8], e: &io::Error) {
+pub(crate) fn write_io_error(what: &[u8], e: &io::Error) {
     let mut bytes = [0u8; 64];
     let mut out = TextWriter::new(&mut bytes);
     match e.raw_os_error() {
@@ -279,7 +295,7 @@ pub(crate) fn write_io_error(log: &Log, what: &[u8], e: &io::Error) {
             out.bytes(b": ").bytes(kind_name(e.kind()));
         }
     }
-    log.note(&[what, out.as_bytes()]);
+    LOG.note(&[what, out.as_bytes()]);
 }
 
 fn kind_name(kind: io::ErrorKind) -> &'static [u8] {
@@ -295,12 +311,78 @@ fn kind_name(kind: io::ErrorKind) -> &'static [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::os::unix::fs::FileExt as _;
+    use std::sync::OnceLock;
+
     use yorkie_state::{Position, parse_usi_move};
 
-    fn wire() -> Wire<Vec<u8>> {
-        let w = Wire::new(Log::Memory(Mutex::new(Vec::new())));
+    /// What [`LOG`] writes in this test binary, read back.
+    ///
+    /// The first use hands the log a file, as the client does, and keeps a
+    /// second handle on it to read with; the file's name is removed at once,
+    /// so nothing is left behind. Miri's isolation has no files, so under Miri
+    /// the tests check what was sent and not what was logged.
+    #[cfg(not(miri))]
+    struct Tail(u64);
+
+    #[cfg(not(miri))]
+    impl Tail {
+        fn reader() -> &'static File {
+            static READER: OnceLock<File> = OnceLock::new();
+            READER.get_or_init(|| {
+                let path = std::env::temp_dir().join(format!(
+                    "yorkie-protocol-csa-log-test-{}",
+                    std::process::id()
+                ));
+                let file = File::create(&path).expect("create the test log");
+                let reader = File::open(&path).expect("open the test log");
+                let _ = std::fs::remove_file(&path);
+                LOG.to_file(file);
+                reader
+            })
+        }
+
+        /// From where the log stands now.
+        fn here() -> Self {
+            Self(Self::reader().metadata().expect("test log size").len())
+        }
+
+        /// The lines logged since [`Self::here`], each without its timestamp.
+        fn lines(&self) -> Vec<String> {
+            let file = Self::reader();
+            let end = file.metadata().expect("test log size").len();
+            let mut buf = vec![0u8; (end - self.0) as usize];
+            file.read_exact_at(&mut buf, self.0)
+                .expect("read the test log");
+            String::from_utf8(buf)
+                .expect("ASCII")
+                .lines()
+                .map(|l| l[25..].to_owned())
+                .collect()
+        }
+
+        /// The lines logged as sent since [`Self::here`].
+        fn sent_lines(&self) -> Vec<String> {
+            let mut lines = self.lines();
+            lines.retain(|l| l.starts_with("> "));
+            lines
+        }
+    }
+
+    /// The tests of this binary log to the one log, and under `cargo test`
+    /// run as threads of one process, so a wire test holds its turn for its
+    /// whole body: the lines it reads back are its own.
+    fn turn() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wire() -> (MutexGuard<'static, ()>, Wire<Vec<u8>>) {
+        let turn = turn();
+        let w = Wire::new();
         w.attach(Vec::new());
-        w
+        (turn, w)
     }
 
     fn sent(w: &Wire<Vec<u8>>) -> Vec<u8> {
@@ -309,22 +391,29 @@ mod tests {
 
     #[test]
     fn the_password_is_sent_and_never_logged() {
-        let w = wire();
+        let (_turn, w) = wire();
+        #[cfg(not(miri))]
+        let tail = Tail::here();
         w.send_login(b"me", b"s3cret-pass").unwrap();
         assert_eq!(sent(&w), b"LOGIN me s3cret-pass\n");
-        let log = w.log.bytes();
-        assert!(!log.windows(11).any(|x| x == b"s3cret-pass"));
-        assert!(log.ends_with(b" > LOGIN me ********\n"));
+        #[cfg(not(miri))]
+        {
+            assert!(!tail.lines().iter().any(|l| l.contains("s3cret-pass")));
+            assert_eq!(tail.sent_lines(), ["> LOGIN me ********"]);
+        }
     }
 
     #[test]
     fn a_password_with_a_comma_goes_out_as_it_is_in_one_login_line() {
         // The floodgate login puts the game name in the password field:
         // `<game name>,<password>`.
-        let w = wire();
+        let (_turn, w) = wire();
+        #[cfg(not(miri))]
+        let tail = Tail::here();
         w.send_login(b"me", b"floodgate-300-10F,s3cret").unwrap();
         assert_eq!(sent(&w), b"LOGIN me floodgate-300-10F,s3cret\n");
-        assert!(w.log.bytes().ends_with(b" > LOGIN me ********\n"));
+        #[cfg(not(miri))]
+        assert_eq!(tail.sent_lines(), ["> LOGIN me ********"]);
     }
 
     /// A build without `verbose2` reports no score and no variation, so every
@@ -332,7 +421,9 @@ mod tests {
     #[cfg(not(feature = "verbose2"))]
     #[test]
     fn without_verbose2_a_reply_is_the_bare_protocol_line() {
-        let w = wire();
+        let (_turn, w) = wire();
+        #[cfg(not(miri))]
+        let tail = Tail::here();
         let pos = Position::startpos();
         let mv = parse_usi_move(b"7g7f", &pos).unwrap();
         for reply in [Reply::BestMove { mv }, Reply::Resign, Reply::Win] {
@@ -340,9 +431,8 @@ mod tests {
             w.send_reply(reply);
         }
         assert_eq!(sent(&w), b"+7776FU\n%TORYO\n%KACHI\n");
-        let log = String::from_utf8(w.log.bytes()).unwrap();
-        let logged: Vec<&str> = log.lines().map(|l| &l[25..]).collect();
-        assert_eq!(logged, ["> +7776FU", "> %TORYO", "> %KACHI"]);
+        #[cfg(not(miri))]
+        assert_eq!(tail.sent_lines(), ["> +7776FU", "> %TORYO", "> %KACHI"]);
     }
 
     #[cfg(feature = "verbose2")]
@@ -360,7 +450,9 @@ mod tests {
     #[cfg(feature = "verbose2")]
     #[test]
     fn a_searched_move_carries_its_comment_in_the_same_line_and_the_log() {
-        let w = wire();
+        let (_turn, w) = wire();
+        #[cfg(not(miri))]
+        let tail = Tail::here();
         let root = Position::startpos();
         let pv = usi_moves(&root, &["7g7f", "3c3d", "2g2f"]);
         w.arm();
@@ -368,17 +460,14 @@ mod tests {
         w.report_line(90, &pv);
         w.send_reply(Reply::BestMove { mv: pv[0] });
         assert_eq!(sent(&w), b"+7776FU,'* 100 -3334FU +2726FU\n");
-        assert!(
-            w.log
-                .bytes()
-                .ends_with(b" > +7776FU,'* 100 -3334FU +2726FU\n")
-        );
+        #[cfg(not(miri))]
+        assert_eq!(tail.sent_lines(), ["> +7776FU,'* 100 -3334FU +2726FU"]);
     }
 
     #[cfg(feature = "verbose2")]
     #[test]
     fn resigning_declaring_and_a_book_move_carry_no_comment() {
-        let w = wire();
+        let (_turn, w) = wire();
         let root = Position::startpos();
         let pv = usi_moves(&root, &["7g7f", "3c3d"]);
         for reply in [Reply::Resign, Reply::Win] {
@@ -403,7 +492,9 @@ mod tests {
     #[cfg(feature = "verbose2")]
     #[test]
     fn the_longest_comment_fits_one_sent_line() {
-        let w = wire();
+        let (_turn, w) = wire();
+        #[cfg(not(miri))]
+        let tail = Tail::here();
         let root = Position::startpos();
         let shuffle = ["2h3h", "8b7b", "3h2h", "7b8b"];
         let usi: Vec<&str> = shuffle.iter().copied().cycle().take(1000).collect();
@@ -417,13 +508,16 @@ mod tests {
         assert!(line.starts_with(b"+2838HI,'* 0 -8272HI +3828HI"));
         assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
         // The log holds the whole line.
-        let log = w.log.bytes();
-        assert!(log.ends_with(&[b" > ".as_slice(), &line].concat()));
+        #[cfg(not(miri))]
+        {
+            let line = String::from_utf8(line).expect("ASCII");
+            assert_eq!(tail.sent_lines(), [format!("> {}", line.trim_end())]);
+        }
     }
 
     #[test]
     fn a_reply_goes_out_only_while_a_move_is_owed() {
-        let w = wire();
+        let (_turn, w) = wire();
         let pos = Position::startpos();
         let mv = parse_usi_move(b"7g7f", &pos).unwrap();
         w.send_reply(Reply::BestMove { mv });
@@ -443,7 +537,7 @@ mod tests {
 
     #[test]
     fn a_declaration_goes_out_as_kachi_in_place_of_a_move() {
-        let w = wire();
+        let (_turn, w) = wire();
         w.arm();
         w.send_reply(Reply::Win);
         // The declaration is the reply the arming owed; nothing follows it.
@@ -453,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_keep_alive_is_a_bare_line_and_only_after_the_idle_time() {
-        let w = wire();
+        let (_turn, w) = wire();
         w.keep_alive(std::time::Duration::from_secs(3600)).unwrap();
         assert_eq!(sent(&w), b"");
         w.keep_alive(std::time::Duration::ZERO).unwrap();
@@ -474,7 +568,8 @@ mod tests {
 
     #[test]
     fn a_failed_write_marks_the_connection_lost_until_another_is_attached() {
-        let w = Wire::new(Log::Memory(Mutex::new(Vec::new())));
+        let _turn = turn();
+        let w = Wire::new();
         w.attach(Dead);
         assert!(!w.is_broken());
         assert!(w.send(b"AGREE").is_err());
@@ -491,7 +586,7 @@ mod tests {
 
     #[test]
     fn nothing_is_owed_across_a_lost_connection() {
-        let w = wire();
+        let (_turn, w) = wire();
         w.arm();
         let old = w.detach().unwrap();
         assert_eq!(old, b"");

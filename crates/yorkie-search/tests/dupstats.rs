@@ -266,7 +266,7 @@ fn one_worker_matches_the_fixtures_and_sees_no_other_worker() {
 fn worker_histories(index: usize) -> yorkie_search::WorkerHistories {
     let worker = yorkie_search::worker_block::WorkerIndex::new(index)
         .expect("the build has a block for the worker");
-    yorkie_search::WorkerHistories::for_worker(worker, yorkie_search::SharedHistories::new(1))
+    yorkie_search::WorkerHistories::claim_own(worker).expect("the worker's block is free")
 }
 
 /// Run two workers over `pos` to `depth` on the shared table, each on its own

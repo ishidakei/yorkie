@@ -48,7 +48,6 @@ pub(crate) const MATE_CP: i64 = 100_000;
 pub(crate) const COMMENT_BYTES: usize = 2048;
 
 /// The search's last reported line and the position it was searched from.
-#[derive(Default)]
 pub(crate) struct Commentary {
     /// The position the owed move is played from.
     root: Option<Position>,
@@ -61,6 +60,16 @@ pub(crate) struct Commentary {
 }
 
 impl Commentary {
+    /// Nothing reported, and no move owed.
+    pub(crate) const fn new() -> Self {
+        Self {
+            root: None,
+            reported: false,
+            score: 0,
+            pv: Vec::new(),
+        }
+    }
+
     /// A move is owed from `root`: what was reported before belongs to another
     /// move.
     pub(crate) fn begin(&mut self, root: &Position) {
@@ -152,7 +161,7 @@ mod tests {
     }
 
     fn comment(root: &Position, score: Value, pv: &[Move], room: usize) -> String {
-        let mut c = Commentary::default();
+        let mut c = Commentary::new();
         c.begin(root);
         c.report(score, pv);
         let mut bytes = [0u8; 4 * COMMENT_BYTES];
@@ -225,7 +234,7 @@ mod tests {
     fn a_line_that_does_not_start_with_the_move_sent_gets_no_comment() {
         let root = Position::startpos();
         let pv = moves(&root, &["7g7f", "3c3d"]);
-        let mut c = Commentary::default();
+        let mut c = Commentary::new();
         c.begin(&root);
         c.report(0, &pv);
         let mut bytes = [0u8; 64];

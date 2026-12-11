@@ -69,7 +69,6 @@ use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -90,7 +89,7 @@ use crate::engine::{
 use session::{BuildRules, EndReason, LimitCheck, Phase, Resumption, RuleCheck, Session, Step};
 use summary::SideTime;
 
-use wire::{Log, MAX_CREDENTIAL_BYTES, Wire, write_io_error};
+use wire::{LOG, MAX_CREDENTIAL_BYTES, Wire, write_io_error};
 
 /// The environment variables the connection settings are read from.
 pub const HOST_VAR: &str = "YORKIE_CSA_HOST";
@@ -273,14 +272,21 @@ fn install_sigterm_handler() -> io::Result<()> {
     }
 }
 
-/// Where the engine's output goes in this client: its move to the server, and
-/// everything else to the log.
+/// The client's connection: the one place a line is sent from, by the
+/// session's thread and by the search thread replying with a move alike.
 ///
-/// A clone is a handle to the same wire, not a second one.
-#[derive(Clone)]
-pub struct CsaSink {
-    wire: Arc<Wire<TcpStream>>,
-}
+/// A process runs one client, and the client sends to this wire for as long as
+/// the process lives, through every connection it makes, so the wire is
+/// static and each use names it. Its connection is attached and detached as
+/// the client connects and loses it. What it sends goes to the client's log,
+/// `LOG`, which is static too and named the same way.
+static WIRE: Wire<TcpStream> = Wire::new();
+
+/// Where the engine's output goes in this client: its move to the server
+/// through `WIRE`, and everything else to `LOG`. Zero-sized, so a clone is
+/// nothing at all.
+#[derive(Clone, Copy)]
+pub struct CsaSink;
 
 impl CsaSink {
     /// The per-reply statistics line, to the log.
@@ -294,7 +300,7 @@ impl CsaSink {
             marks,
         );
         let len = cursor.position() as usize;
-        self.wire.log.notes(&bytes[..len]);
+        LOG.notes(&bytes[..len]);
     }
 
     /// One PV line of the final block, to the log; the first line is also what
@@ -304,30 +310,30 @@ impl CsaSink {
     #[cfg(feature = "verbose2")]
     fn log_pv(&self, info: &PvInfo) {
         if info.multipv == 1 {
-            self.wire.report_line(info.score, &info.pv);
+            WIRE.report_line(info.score, &info.pv);
         }
         let mut bytes = [0u8; INFO_BYTES + 64];
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
-        self.wire.log.notes(&bytes[..len]);
+        LOG.notes(&bytes[..len]);
     }
 }
 
 impl EngineSink for CsaSink {
     fn notice(&self, msg: &[u8]) -> io::Result<()> {
-        self.wire.log.note(&[b"info string ", msg]);
+        LOG.note(&[b"info string ", msg]);
         Ok(())
     }
 
     #[cfg(feature = "verbose1")]
     fn diagnostic(&self, msg: &[u8]) {
-        self.wire.log.note(&[b"info string ", msg]);
+        LOG.note(&[b"info string ", msg]);
     }
 
     fn reply(&self, reply: Reply, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
         // The move goes out first; what the log says about it can wait.
-        self.wire.send_reply(reply);
+        WIRE.send_reply(reply);
         #[cfg(feature = "verbose1")]
         self.log_stats(
             #[cfg(feature = "verbose3")]
@@ -347,8 +353,8 @@ impl EngineSink for CsaSink {
         #[cfg(feature = "verbose2")] _time_ms: u64,
     ) {
         #[cfg(feature = "verbose2")]
-        self.wire.forget_line();
-        self.wire.send_reply(Reply::BestMove { mv: hit.best });
+        WIRE.forget_line();
+        WIRE.send_reply(Reply::BestMove { mv: hit.best });
         #[cfg(feature = "verbose1")]
         self.log_stats(
             #[cfg(feature = "verbose3")]
@@ -366,14 +372,14 @@ impl EngineSink for CsaSink {
     /// The main worker logs its PV lines while it searches, and keeps the
     /// last first line, which [`Self::searched`] hands on to the comment.
     #[cfg(feature = "verbose2")]
-    fn pv_sink(&self) -> PvSink<'_> {
-        PvSink::new(&self.wire.log)
+    fn pv_sink(&self) -> PvSink {
+        PvSink::default()
     }
 
     #[cfg(feature = "verbose2")]
-    fn searched(&self, sink: &PvSink<'_>) {
+    fn searched(&self, sink: &PvSink) {
         if let Some((score, pv)) = sink.first_line() {
-            self.wire.report_line(score, pv);
+            WIRE.report_line(score, pv);
         }
     }
 }
@@ -468,7 +474,6 @@ impl<R: Read> LineReader<R> {
 /// drive.
 pub struct CsaEngine {
     settings: CsaSettings,
-    wire: Arc<Wire<TcpStream>>,
     engine: Engine<CsaSink>,
     session: Session,
     /// Connection attempts since the client was last logged in, which the
@@ -486,35 +491,45 @@ enum Served {
     Lost,
 }
 
+impl Drop for CsaEngine {
+    /// The session is over, however it ended. The search is stopped and joined
+    /// first, so nothing replies through the wire once the client is gone, and
+    /// then the connection is taken off the wire and closed; the wire itself is
+    /// static and outlives the client, with nothing attached.
+    fn drop(&mut self) {
+        WIRE.disarm();
+        self.engine.stop();
+        self.engine.finish_search_join();
+        if let Some(stream) = WIRE.detach() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 impl CsaEngine {
-    /// A client for `settings`, its engine built but not yet initialised.
-    /// Fails only when the log file cannot be opened.
+    /// The process's client for `settings`, its engine built but not yet
+    /// initialised. Fails only when the log file cannot be opened.
+    ///
+    /// A process builds one client: the client's connection and log are the
+    /// process's (`WIRE` and `LOG`), and the log is handed its file here, before the
+    /// engine starts a thread that could log.
     pub fn new(settings: CsaSettings) -> io::Result<Self> {
-        let log = match &settings.log {
-            Some(path) => Log::File(
+        if let Some(path) = &settings.log {
+            LOG.to_file(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)?,
-            ),
-            None => Log::Stderr,
-        };
-        let wire = Arc::new(Wire::new(log));
-        let engine = Engine::new(CsaSink {
-            wire: Arc::clone(&wire),
-        });
+            );
+        }
+        let engine = Engine::new(CsaSink);
         Ok(Self {
             settings,
-            wire,
             engine,
             session: Session::new(BuildRules::COMPILED),
             attempts: 0,
             relogin: false,
         })
-    }
-
-    fn log(&self) -> &Log {
-        &self.wire.log
     }
 
     /// Initialise the engine, connect, log in and play until the server or a
@@ -533,7 +548,7 @@ impl CsaEngine {
         // This thread reads the server; it runs where the host keeps its
         // non-search work.
         self.engine.pin_to_shared_cpu();
-        self.log().note(&[b"starting ", ENGINE_NAME]);
+        LOG.note(&[b"starting ", ENGINE_NAME]);
         self.ready()?;
         let mut stream = self.connect()?;
         loop {
@@ -543,7 +558,7 @@ impl CsaEngine {
             }
             self.drop_connection();
             if self.session.phase() == Phase::LoggingOut {
-                self.log().note(&[b"connection closed while logging out"]);
+                LOG.note(&[b"connection closed while logging out"]);
                 return Ok(());
             }
             match self.reconnect() {
@@ -557,12 +572,10 @@ impl CsaEngine {
     /// connection is lost.
     fn serve(&mut self, stream: TcpStream) -> io::Result<Served> {
         let mut reader = LineReader::new(stream.try_clone()?);
-        self.wire.attach(stream);
-        let login = self
-            .wire
-            .send_login(&self.settings.id, &self.settings.password);
+        WIRE.attach(stream);
+        let login = WIRE.send_login(&self.settings.id, &self.settings.password);
         if let Err(e) = login {
-            write_io_error(self.log(), b"sending LOGIN failed", &e);
+            write_io_error(b"sending LOGIN failed", &e);
             return self.lost_or(e);
         }
 
@@ -576,27 +589,27 @@ impl CsaEngine {
                 && matches!(self.session.phase(), Phase::LoggingIn | Phase::Waiting)
                 && !self.session.game_in_progress()
             {
-                self.log().note(&[b"SIGTERM: logging out"]);
+                LOG.note(&[b"SIGTERM: logging out"]);
                 self.session.logging_out();
-                if let Err(e) = self.wire.send(b"LOGOUT") {
+                if let Err(e) = WIRE.send(b"LOGOUT") {
                     return self.lost_or(e);
                 }
                 logout_deadline = Some(Instant::now() + LOGOUT_WAIT);
             }
             if logout_deadline.is_some_and(|d| Instant::now() >= d) {
-                self.log().note(&[b"no answer to LOGOUT; closing"]);
+                LOG.note(&[b"no answer to LOGOUT; closing"]);
                 return Ok(Served::Done);
             }
             self.watch_resumption(&mut resume_deadline);
-            if self.wire.is_broken() {
-                self.log().note(&[b"a write to the server failed"]);
+            if WIRE.is_broken() {
+                LOG.note(&[b"a write to the server failed"]);
                 return Ok(Served::Lost);
             }
             match reader.next(&mut line) {
                 Ok(Received::Line(len, at)) => {
                     last_received = at;
                     let text = &line[..len];
-                    self.log().line(b'<', &[text]);
+                    LOG.line(b'<', &[text]);
                     let step = self.session.on_line(text);
                     match self.act(step, at) {
                         Ok(Some(served)) => return Ok(served),
@@ -606,29 +619,28 @@ impl CsaEngine {
                 }
                 Ok(Received::TooLong) => {
                     last_received = Instant::now();
-                    self.log().note(&[b"received a line too long to read"]);
+                    LOG.note(&[b"received a line too long to read"]);
                 }
                 Ok(Received::Idle) => {}
                 Ok(Received::Closed) => {
-                    self.log().note(&[b"the server closed the connection"]);
+                    LOG.note(&[b"the server closed the connection"]);
                     return Ok(Served::Lost);
                 }
                 Err(e) => {
-                    write_io_error(self.log(), b"reading from the server failed", &e);
+                    write_io_error(b"reading from the server failed", &e);
                     return Ok(Served::Lost);
                 }
             }
             if last_received.elapsed() > SILENCE_LIMIT {
-                self.log()
-                    .note(&[b"nothing from the server for too long; the connection is lost"]);
+                LOG.note(&[b"nothing from the server for too long; the connection is lost"]);
                 return Ok(Served::Lost);
             }
             // A blank line before the login is answered would be read as a
             // malformed `LOGIN`.
             if self.session.phase() != Phase::LoggingIn
-                && let Err(e) = self.wire.keep_alive(KEEP_ALIVE_IDLE)
+                && let Err(e) = WIRE.keep_alive(KEEP_ALIVE_IDLE)
             {
-                write_io_error(self.log(), b"keep-alive failed", &e);
+                write_io_error(b"keep-alive failed", &e);
                 return Ok(Served::Lost);
             }
         }
@@ -637,7 +649,7 @@ impl CsaEngine {
     /// An error while serving a connection: the connection lost, if a write
     /// to it failed; the error itself otherwise.
     fn lost_or(&self, e: io::Error) -> io::Result<Served> {
-        if self.wire.is_broken() {
+        if WIRE.is_broken() {
             Ok(Served::Lost)
         } else {
             Err(e)
@@ -664,18 +676,17 @@ impl CsaEngine {
     /// The connection is lost: stop the search, close the connection and
     /// keep the game it interrupted.
     fn drop_connection(&mut self) {
-        self.wire.disarm();
+        WIRE.disarm();
         self.engine.stop();
         self.engine.finish_search_join();
-        if let Some(stream) = self.wire.detach() {
+        if let Some(stream) = WIRE.detach() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         self.session.connection_lost();
         if self.session.interrupted().is_some() {
             self.log_interrupted(b"connection lost during ", b"");
         } else {
-            self.log()
-                .note(&[b"connection lost with no game in progress"]);
+            LOG.note(&[b"connection lost with no game in progress"]);
         }
     }
 
@@ -688,8 +699,7 @@ impl CsaEngine {
             let until = Instant::now() + wait;
             loop {
                 if TERM_REQUESTED.load(Ordering::Relaxed) && !self.session.game_in_progress() {
-                    self.log()
-                        .note(&[b"SIGTERM with no game in progress: not reconnecting"]);
+                    LOG.note(&[b"SIGTERM with no game in progress: not reconnecting"]);
                     return None;
                 }
                 let left = until.saturating_duration_since(Instant::now());
@@ -706,7 +716,7 @@ impl CsaEngine {
                 .bytes(b", after waiting ")
                 .u64(wait.as_millis() as u64)
                 .bytes(b" ms");
-            self.log().note(&[out.as_bytes()]);
+            LOG.note(&[out.as_bytes()]);
             if let Ok(stream) = self.connect() {
                 self.relogin = true;
                 return Some(stream);
@@ -728,7 +738,7 @@ impl CsaEngine {
             .bytes(b" after move ")
             .u64(game.ply() as u64)
             .bytes(after);
-        self.log().note(&[out.as_bytes()]);
+        LOG.note(&[out.as_bytes()]);
     }
 
     /// The heavy initialisation, before the client logs in, so that the engine
@@ -744,7 +754,7 @@ impl CsaEngine {
                     clear_alloc_count();
                     crate::stats::clear_search_counts();
                 }
-                self.log().note(&[b"engine ready"]);
+                LOG.note(&[b"engine ready"]);
                 return Ok(());
             }
             ReadyOutcome::LoadFailed(reason) => {
@@ -764,7 +774,7 @@ impl CsaEngine {
                 });
             }
         }
-        self.log().note(&[out.as_bytes()]);
+        LOG.note(&[out.as_bytes()]);
         Err(io::Error::other("the engine could not be made ready"))
     }
 
@@ -773,12 +783,12 @@ impl CsaEngine {
     /// up regularly. Each address the host resolves to is tried in turn, for
     /// at most [`CONNECT_TIMEOUT`] each. The address is not logged.
     fn connect(&self) -> io::Result<TcpStream> {
-        self.log().note(&[b"connecting to the server"]);
+        LOG.note(&[b"connecting to the server"]);
         let host = OsStr::to_str(&self.settings.host).unwrap_or_default();
         let stream = Self::open(host, self.settings.port).inspect_err(|e| {
-            write_io_error(self.log(), b"connecting failed", e);
+            write_io_error(b"connecting failed", e);
         })?;
-        self.log().note(&[b"connected"]);
+        LOG.note(&[b"connected"]);
         Ok(stream)
     }
 
@@ -805,25 +815,24 @@ impl CsaEngine {
             Step::LoginOk => {
                 self.attempts = 0;
                 if self.relogin {
-                    self.log().note(&[b"logged in again"]);
+                    LOG.note(&[b"logged in again"]);
                     self.log_interrupted(b"waiting for the server to offer ", b" back");
                 } else {
-                    self.log().note(&[b"logged in"]);
+                    LOG.note(&[b"logged in"]);
                 }
             }
             Step::LoginRefused if self.relogin => {
                 // `shogi-server` refuses a name it still counts as playing,
                 // until it has noticed the old connection is gone.
-                self.log()
-                    .note(&[b"login refused; the server may still hold the lost connection"]);
+                LOG.note(&[b"login refused; the server may still hold the lost connection"]);
                 return Ok(Some(Served::Lost));
             }
             Step::LoginRefused => {
-                self.log().note(&[b"login refused"]);
+                LOG.note(&[b"login refused"]);
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied));
             }
             Step::LoggedOut => {
-                self.log().note(&[b"logged out"]);
+                LOG.note(&[b"logged out"]);
                 return Ok(Some(Served::Done));
             }
             Step::Offered { limit, rule } => {
@@ -839,9 +848,9 @@ impl CsaEngine {
                 let mut agree = TextWriter::new(&mut bytes);
                 agree.bytes(b"AGREE ").bytes(&game.summary.game_id);
                 if agree.overflowed() {
-                    self.wire.send(b"AGREE")?;
+                    WIRE.send(b"AGREE")?;
                 } else {
-                    self.wire.send(agree.as_bytes())?;
+                    WIRE.send(agree.as_bytes())?;
                 }
                 self.session.agreed();
             }
@@ -850,17 +859,17 @@ impl CsaEngine {
                 let mut out = TextWriter::new(&mut bytes);
                 out.bytes(b"unreadable game summary: ");
                 e.write_message(&mut out);
-                self.log().note(&[out.as_bytes(), b"; refusing the game"]);
-                self.wire.send(b"REJECT")?;
+                LOG.note(&[out.as_bytes(), b"; refusing the game"]);
+                WIRE.send(b"REJECT")?;
                 self.session.refused();
             }
             Step::LimitTooLong => {
                 self.log_offer();
                 self.log_limit(LimitCheck::ServerLonger);
-                self.wire.send(b"REJECT")?;
+                WIRE.send(b"REJECT")?;
                 self.session.refused();
             }
-            Step::Rejected => self.log().note(&[b"the game was refused"]),
+            Step::Rejected => LOG.note(&[b"the game was refused"]),
             Step::Started => {
                 self.log_clock();
                 self.move_if_owed(at);
@@ -875,14 +884,14 @@ impl CsaEngine {
                 let mut bytes = [0u8; 256];
                 let mut out = TextWriter::new(&mut bytes);
                 e.write_message(&mut out);
-                self.log().note(&[
+                LOG.note(&[
                     b"the server relayed ",
                     line,
                     b", which this position does not allow (",
                     out.as_bytes(),
                     b"); following the server",
                 ]);
-                self.wire.disarm();
+                WIRE.disarm();
                 self.engine.stop();
             }
             Step::GameOver {
@@ -890,10 +899,10 @@ impl CsaEngine {
                 result,
                 declared,
             } => {
-                self.wire.disarm();
+                WIRE.disarm();
                 self.engine.stop();
                 self.engine.finish_search_join();
-                self.log().note(&[
+                LOG.note(&[
                     b"game over: ",
                     result.name(),
                     b" (",
@@ -904,7 +913,7 @@ impl CsaEngine {
                     self.log_declaration_answer(reason);
                 }
             }
-            Step::Unexpected(_) => self.log().note(&[b"(not expected here; ignored)"]),
+            Step::Unexpected(_) => LOG.note(&[b"(not expected here; ignored)"]),
         }
         Ok(None)
     }
@@ -946,17 +955,14 @@ impl CsaEngine {
                 }
             }
         }
-        self.log().note(&[out.as_bytes()]);
+        LOG.note(&[out.as_bytes()]);
         resumption
     }
 
     /// Search and answer, if the engine owes the server a move.
     fn move_if_owed(&mut self, at: Instant) {
         let Self {
-            session,
-            engine,
-            wire,
-            ..
+            session, engine, ..
         } = self;
         let Some(game) = session.game() else {
             return;
@@ -968,24 +974,23 @@ impl CsaEngine {
             None => PositionSfen::StartPos,
             Some(fields) => PositionSfen::Sfen(fields),
         };
-        wire.arm();
+        WIRE.arm();
         #[cfg(feature = "verbose2")]
-        wire.comment_from(&game.pos);
+        WIRE.comment_from(&game.pos);
         if engine.set_position(sfen, game.usi_moves()).is_err() {
             // The moves were each checked as they arrived, so only the length
             // of the game, or a starting position without one king a side or
             // with more pieces than one set, can be refused; there is nothing
             // left to search.
-            wire.log
-                .note(&[b"the engine refused the game's position; resigning"]);
-            wire.send_reply(Reply::Resign);
+            LOG.note(&[b"the engine refused the game's position; resigning"]);
+            WIRE.send_reply(Reply::Resign);
             return;
         }
         match engine.go_at(game.go_params(), at) {
             GoOutcome::Started => {}
             GoOutcome::NoNetwork => {
-                wire.log.note(&[b"no evaluation network loaded; resigning"]);
-                wire.send_reply(Reply::Resign);
+                LOG.note(&[b"no evaluation network loaded; resigning"]);
+                WIRE.send_reply(Reply::Resign);
             }
         }
     }
@@ -993,15 +998,13 @@ impl CsaEngine {
     /// What the server made of this client's `%KACHI`.
     fn log_declaration_answer(&self, reason: Option<EndReason>) {
         match reason {
-            Some(EndReason::Jishogi) => self.log().note(&[b"the server accepted the declaration"]),
-            Some(EndReason::IllegalMove) => self.log().note(&[
+            Some(EndReason::Jishogi) => LOG.note(&[b"the server accepted the declaration"]),
+            Some(EndReason::IllegalMove) => LOG.note(&[
                 b"the server refused the declaration made under ",
                 rule_name(BuildRules::COMPILED.rule),
                 b": the server's rule, or its reading of the position, is not this build's",
             ]),
-            _ => self
-                .log()
-                .note(&[b"the server ended the game after the declaration"]),
+            _ => LOG.note(&[b"the server ended the game after the declaration"]),
         }
     }
 
@@ -1026,7 +1029,7 @@ impl CsaEngine {
                   position a draw: refusing the game"
             }
         });
-        self.log().note(&[out.as_bytes()]);
+        LOG.note(&[out.as_bytes()]);
     }
 
     /// The declaration rule the summary names, against the build's.
@@ -1034,10 +1037,9 @@ impl CsaEngine {
         let ours = rule_name(BuildRules::COMPILED.rule);
         match rule {
             RuleCheck::Same => {
-                self.log()
-                    .note(&[b"declaration rule: ", ours, b", the server's as well"]);
+                LOG.note(&[b"declaration rule: ", ours, b", the server's as well"]);
             }
-            RuleCheck::Differs(theirs) => self.log().note(&[
+            RuleCheck::Differs(theirs) => LOG.note(&[
                 b"declaration rule MISMATCH: this build declares under ",
                 ours,
                 b", the server judges by ",
@@ -1049,7 +1051,7 @@ impl CsaEngine {
                     .session
                     .game()
                     .map_or(&b""[..], |g| &g.summary.declaration[..]);
-                self.log().note(&[
+                LOG.note(&[
                     b"declaration rule: this build declares under ",
                     ours,
                     b"; the server names ",
@@ -1057,7 +1059,7 @@ impl CsaEngine {
                     b", a rule this client does not know",
                 ]);
             }
-            RuleCheck::NotNamed => self.log().note(&[
+            RuleCheck::NotNamed => LOG.note(&[
                 b"declaration rule: this build declares under ",
                 ours,
                 b"; the summary does not name the server's",
@@ -1077,7 +1079,7 @@ impl CsaEngine {
             .u64(game.clock.remaining_units(Color::Black))
             .bytes(b" -")
             .u64(game.clock.remaining_units(Color::White));
-        self.log().note(&[out.as_bytes()]);
+        LOG.note(&[out.as_bytes()]);
     }
 
     /// What the offered game is, for the log.
@@ -1111,7 +1113,7 @@ impl CsaEngine {
                 .u64(s.moves.len() as u64)
                 .bytes(b" moves already played");
         }
-        self.log().note(&[out.as_bytes()]);
+        LOG.note(&[out.as_bytes()]);
     }
 }
 

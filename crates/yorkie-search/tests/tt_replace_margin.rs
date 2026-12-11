@@ -11,9 +11,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use yorkie_search::history::LOW_PLY_HISTORY_FILL;
 use yorkie_search::worker_block::WORKER_BLOCKS;
-use yorkie_search::{
-    QSearch, SharedHistories, WorkerHistories, WorkerResult, WorkerSearch, generate_root_moves,
-};
+use yorkie_search::{QSearch, WorkerHistories, WorkerResult, WorkerSearch, generate_root_moves};
 mod text_str;
 
 use text_str::{parse_sfen, parse_usi_move};
@@ -78,13 +76,11 @@ fn is_legal(pos: &Position, mv: Move) -> bool {
 /// 0's block back: the engine's constructor claims the block or panics, and
 /// the two workers here take turns at it.
 fn search_in_turn<N: yorkie_eval::NetworkParams>(net: N) -> WorkerSearch<N> {
-    let shared = SharedHistories::new(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut histories = loop {
-        if let Some(held) = WorkerHistories::claim(
-            yorkie_search::worker_block::WorkerIndex::MAIN,
-            shared.clone(),
-        ) {
+        if let Some(held) =
+            WorkerHistories::claim_own(yorkie_search::worker_block::WorkerIndex::MAIN)
+        {
             break held;
         }
         assert!(

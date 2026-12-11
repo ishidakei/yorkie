@@ -32,11 +32,10 @@
 //! inlined without an attribute.
 
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI16, Ordering};
 
 use yorkie_state::{Color, Move, Piece, Square};
-use yorkie_storage::{LargePageAlloc, Zeroable};
+use yorkie_storage::Zeroable;
 
 /// The boundary every per-worker table starts on: the alignment of each
 /// table type below, of the search stack, the accumulator stack, the finny
@@ -609,10 +608,16 @@ const PAWN_SLOT_LEN: usize = PIECE_NB * SQ_NB;
 /// the handle, and the tables are sized by the node's thread count exactly so
 /// that contention for an entry thins out as the node grows.
 ///
-/// A table is either in static storage, which lives as long as the program, or
-/// on the heap, kept alive by the reference count every handle over it holds.
-/// Static storage is never freed, so a set wholly in static storage counts
-/// nothing.
+/// Every table is in static storage, which lives as long as the program: a
+/// node's tables in that node's block of the node region, and a worker's own
+/// single-thread tables in that worker's block (see [`crate::worker_block`]).
+/// So a handle owns nothing and counts nothing: a copy of one is two addresses
+/// and two masks.
+///
+/// The handle keeps each table's address rather than naming a static at the
+/// use, because one handle type serves every one of those statics: which node
+/// a worker sits on, and whether it searches with its node's tables or its
+/// own, is decided when the engine builds its workers, not when it is linked.
 #[derive(Clone)]
 pub struct SharedHistories {
     /// Correction table: `(corr_mask + 1) * CORR_SLOT_LEN` atomic `i16`.
@@ -625,9 +630,6 @@ pub struct SharedHistories {
     pawn: NonNull<AtomicI16>,
     /// `pawnHistory.get_size() - 1` — the pawn slot mask.
     pawn_mask: usize,
-    /// Those of the two tables that are on the heap, held by every handle over
-    /// them; `None` when both are in static storage.
-    _heap: Option<Arc<HeapTables>>,
     /// The node's tables, which this worker's set reads and writes through for
     /// each table it does not keep a private copy of; `None` on a node's own
     /// set. See [`Self::private_over`].
@@ -641,30 +643,20 @@ pub struct SharedHistories {
     pawn_own: bool,
 }
 
-// Two table addresses, two masks and the heap handle. A worker holds the
-// handle inline, so this is what it adds to the worker's own state.
+// Two table addresses and two masks. A worker holds the handle inline, so this
+// is what it adds to the worker's own state.
 #[cfg(not(feature = "dupstats"))]
-const _: () = assert!(size_of::<SharedHistories>() == 40);
+const _: () = assert!(size_of::<SharedHistories>() == 32);
 
 // SAFETY: the handle holds the addresses of `AtomicI16` entries, which are
-// `Sync`, and the entries live for as long as the handle does: static storage
-// for the whole program, and heap tables for as long as `heap`, an `Arc` that
-// is itself `Send + Sync`. Every access through the handle is a shared
-// reference to an atomic.
+// `Sync`, in static storage that lives for the whole program. Every access
+// through the handle is a shared reference to an atomic.
 unsafe impl Send for SharedHistories {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for SharedHistories {}
 
-/// The tables of a set that are on the heap, behind every handle over them.
-/// The boxes are never moved out or touched after the set is built: the
-/// handles reach the entries through the addresses taken then.
-struct HeapTables {
-    _correction: Option<Box<[AtomicI16], LargePageAlloc>>,
-    _pawn: Option<Box<[AtomicI16], LargePageAlloc>>,
-}
-
 /// The base of `table`, which must hold `len` entries.
-fn table_base(table: &[AtomicI16], len: usize, name: &str) -> NonNull<AtomicI16> {
+fn table_base(table: &'static [AtomicI16], len: usize, name: &str) -> NonNull<AtomicI16> {
     assert_eq!(
         table.len(),
         len,
@@ -685,61 +677,28 @@ impl SharedHistories {
     }
 
     /// Build the shared tables for a node of `thread_count` workers, which must
-    /// be a non-zero power of two, both on the heap.
-    ///
-    /// The allocation **and** the initial fill run here, so calling this inside
-    /// a node-bound thread lets first-touch place every page on that node.
-    pub fn new(thread_count: usize) -> Self {
-        Self::build(thread_count, None, None)
-    }
-
-    /// Build the shared tables for a node of `thread_count` workers, which must
-    /// be a non-zero power of two: each table over the static storage given
-    /// for it, which must hold exactly [`Self::correction_len`] or
-    /// [`Self::pawn_len`] entries, and on the heap when none is given.
+    /// be a non-zero power of two, over the static storage given for them,
+    /// which must hold exactly [`Self::correction_len`] and [`Self::pawn_len`]
+    /// entries.
     ///
     /// Every entry of both tables is written here, so calling this inside a
-    /// node-bound thread lets first-touch place every page on that node, and a
-    /// table over static storage starts exactly as a fresh heap table does,
-    /// whatever the storage held before.
+    /// node-bound thread lets first-touch place every page on that node, and
+    /// the tables start at their initial values whatever the storage held
+    /// before.
     pub fn build(
         thread_count: usize,
-        correction: Option<&'static [AtomicI16]>,
-        pawn: Option<&'static [AtomicI16]>,
+        correction: &'static [AtomicI16],
+        pawn: &'static [AtomicI16],
     ) -> Self {
         assert!(
             thread_count.is_power_of_two() && thread_count != 0,
             "SharedHistories thread_count must be a non-zero power of two, got {thread_count}"
         );
-        let corr_len = Self::correction_len(thread_count);
-        let pawn_len = Self::pawn_len(thread_count);
-        let heap_correction = correction
-            .is_none()
-            .then(|| LargePageAlloc::zeroed_slice(corr_len));
-        let heap_pawn = pawn
-            .is_none()
-            .then(|| LargePageAlloc::zeroed_slice(pawn_len));
-        let heap = (heap_correction.is_some() || heap_pawn.is_some()).then(|| {
-            Arc::new(HeapTables {
-                _correction: heap_correction,
-                _pawn: heap_pawn,
-            })
-        });
-        let heap_tables = heap.as_deref();
-        let correction = correction
-            .or_else(|| heap_tables.and_then(|h| h._correction.as_deref()))
-            .expect("a correction table without static storage is on the heap");
-        let pawn = pawn
-            .or_else(|| heap_tables.and_then(|h| h._pawn.as_deref()))
-            .expect("a pawn table without static storage is on the heap");
-        let correction = table_base(correction, corr_len, "correction");
-        let pawn = table_base(pawn, pawn_len, "pawn");
         let out = Self {
-            correction,
+            correction: table_base(correction, Self::correction_len(thread_count), "correction"),
             corr_mask: thread_count * CORRHIST_BASE_SIZE - 1,
-            pawn,
+            pawn: table_base(pawn, Self::pawn_len(thread_count), "pawn"),
             pawn_mask: thread_count * PAWN_HISTORY_BASE_SIZE - 1,
-            _heap: heap,
             #[cfg(feature = "dupstats")]
             delegate: None,
             #[cfg(feature = "dupstats")]
@@ -755,14 +714,33 @@ impl SharedHistories {
         out
     }
 
-    /// One worker's set of the tables, for a measurement that cuts the sharing
-    /// of one or both: the correction table (when `corr_own`) and the pawn
-    /// table (when `pawn_own`) are the worker's own, on the heap and sized for
-    /// one worker as a lone search's are, and every other read and write goes
-    /// to `node`.
+    /// Worker `worker`'s own single-thread tables, in its block, every entry
+    /// written.
+    ///
+    /// The tables are the block's, so the caller is about to hold the block or
+    /// holds it, and no search reads them while this runs: the fill would
+    /// start them over under that search.
+    pub(crate) fn own(worker: crate::worker_block::WorkerIndex) -> Self {
+        let (correction, pawn) = crate::worker_block::own_tables(worker);
+        Self::build(1, correction, pawn)
+    }
+
+    /// Worker `worker`'s set of the tables, for a measurement that cuts the
+    /// sharing of one or both: the correction table (when `corr_own`) and the
+    /// pawn table (when `pawn_own`) are the worker's own single-thread tables
+    /// in its block, sized for one worker as a lone search's are, and every
+    /// other read and write goes to `node`.
+    ///
+    /// The worker's own tables are written here, so this is called while no
+    /// search runs, before the worker's block goes to its next holder.
     #[cfg(feature = "dupstats")]
-    pub fn private_over(node: SharedHistories, corr_own: bool, pawn_own: bool) -> Self {
-        let mut own = Self::new(1);
+    pub fn private_over(
+        node: SharedHistories,
+        worker: crate::worker_block::WorkerIndex,
+        corr_own: bool,
+        pawn_own: bool,
+    ) -> Self {
+        let mut own = Self::own(worker);
         own.delegate = Some(Box::new(node));
         own.corr_own = corr_own;
         own.pawn_own = pawn_own;
@@ -1249,12 +1227,51 @@ mod shared_tests {
         CorrChannel::NonPawnBlack,
     ];
 
+    /// A set over storage the test owns, freed when the test is done with it.
+    struct TestSet {
+        set: SharedHistories,
+        _correction: Box<[AtomicI16], yorkie_storage::LargePageAlloc>,
+        _pawn: Box<[AtomicI16], yorkie_storage::LargePageAlloc>,
+    }
+
+    impl TestSet {
+        fn new(thread_count: usize) -> Self {
+            let correction = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(
+                SharedHistories::correction_len(thread_count.max(1)),
+            );
+            let pawn = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(
+                SharedHistories::pawn_len(thread_count.max(1)),
+            );
+            // SAFETY: the boxes' entries do not move when the boxes do, and
+            // they are dropped with the `TestSet`, after its last use in the
+            // test; every handle a test clones out of it is gone by then.
+            let (c, p): (&'static [AtomicI16], &'static [AtomicI16]) = unsafe {
+                (
+                    &*std::ptr::from_ref(&*correction),
+                    &*std::ptr::from_ref(&*pawn),
+                )
+            };
+            Self {
+                set: SharedHistories::build(thread_count, c, p),
+                _correction: correction,
+                _pawn: pawn,
+            }
+        }
+    }
+
+    impl std::ops::Deref for TestSet {
+        type Target = SharedHistories;
+        fn deref(&self) -> &SharedHistories {
+            &self.set
+        }
+    }
+
     /// Table sizing scales the slot count by `thread_count` for both tables.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn sizing_scales_with_thread_count() {
         for &tc in &[1usize, 2, 4, 8] {
-            let sh = SharedHistories::new(tc);
+            let sh = TestSet::new(tc);
             assert_eq!(sh.thread_count(), tc);
             assert_eq!(sh.correction_slots(), tc * CORRHIST_BASE_SIZE);
             assert_eq!(sh.pawn_slots(), tc * PAWN_HISTORY_BASE_SIZE);
@@ -1265,20 +1282,20 @@ mod shared_tests {
     #[test]
     #[should_panic(expected = "power of two")]
     fn rejects_non_power_of_two() {
-        let _ = SharedHistories::new(3);
+        let _ = TestSet::new(3);
     }
 
     #[test]
     #[should_panic(expected = "power of two")]
     fn rejects_zero_thread_count() {
-        let _ = SharedHistories::new(0);
+        let _ = TestSet::new(0);
     }
 
     /// Init values: pawn `-1292`, correction `-5`, across distinct slots.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn init_values() {
-        let sh = SharedHistories::new(1);
+        let sh = TestSet::new(1);
         assert_eq!(sh.pawn_get(0, bp(), to()), -1292);
         assert_eq!(sh.pawn_get(0xFFFF, bp(), to()), -1292);
         for &side in &[0u64, 1] {
@@ -1300,7 +1317,7 @@ mod shared_tests {
         // bit 0 is the side to move, which selects no plane.
         let key_b = (PAWN_HISTORY_BASE_SIZE as u64) << 1;
 
-        let one = SharedHistories::new(1);
+        let one = TestSet::new(1);
         let b_before = one.pawn_get(key_b, bp(), to());
         one.pawn_update(key_a, bp(), to(), 1_000_000);
         assert_ne!(
@@ -1309,7 +1326,7 @@ mod shared_tests {
             "thread_count 1: keys 0 and 8192 must share one plane"
         );
 
-        let two = SharedHistories::new(2);
+        let two = TestSet::new(2);
         let b_before = two.pawn_get(key_b, bp(), to());
         two.pawn_update(key_a, bp(), to(), 1_000_000);
         assert_ne!(
@@ -1341,7 +1358,7 @@ mod shared_tests {
         ];
         let squares = [Square::new(0, 0).unwrap(), to(), Square::new(8, 8).unwrap()];
         for tc in [1usize, 2] {
-            let sh = SharedHistories::new(tc);
+            let sh = TestSet::new(tc);
             let keys = [0u64, 1, 0x1234_5678_9abc_def0, u64::MAX];
             for (k, &key) in keys.iter().enumerate() {
                 for (i, &pc) in pieces.iter().enumerate() {
@@ -1373,7 +1390,7 @@ mod shared_tests {
         let key_a = 0u64;
         let key_b = CORRHIST_BASE_SIZE as u64; // 131072
 
-        let one = SharedHistories::new(1);
+        let one = TestSet::new(1);
         one.correction_update(key_a, CorrChannel::Pawn, 1_000_000);
         assert_ne!(
             one.correction_get(key_b, CorrChannel::Pawn),
@@ -1381,7 +1398,7 @@ mod shared_tests {
             "thread_count 1: correction keys 0 and 131072 share a slot"
         );
 
-        let two = SharedHistories::new(2);
+        let two = TestSet::new(2);
         two.correction_update(key_a, CorrChannel::Pawn, 1_000_000);
         assert_ne!(
             two.correction_get(key_a, CorrChannel::Pawn),
@@ -1400,7 +1417,7 @@ mod shared_tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn the_side_bit_splits_corrections_and_not_pawn_planes() {
-        let sh = SharedHistories::new(1);
+        let sh = TestSet::new(1);
         let black = 0x2468_ace0u64;
         let white = black | 1;
         sh.correction_update(black, CorrChannel::Pawn, 1_000_000);
@@ -1432,7 +1449,7 @@ mod shared_tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn concurrent_updates_terminate_within_limit() {
-        let sh = SharedHistories::new(2);
+        let sh = TestSet::new(2);
         let key = 12_345u64;
         let handles: Vec<_> = (0..2)
             .map(|t| {
@@ -1459,18 +1476,16 @@ mod shared_tests {
     }
 
     /// A clone of a handle addresses the tables the original does, so an
-    /// update through one is read through the other, and the heap tables stay
-    /// alive while any handle over them does; a second set is a second pair
-    /// of tables.
+    /// update through one is read through the other; a second set is a second
+    /// pair of tables.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_clone_addresses_the_same_tables_and_keeps_them_alive() {
-        let first = SharedHistories::new(1);
+    fn a_clone_addresses_the_same_tables() {
+        let first = TestSet::new(1);
         let second = first.clone();
         assert!(first.same_tables(&second));
         assert_eq!(first.correction_region(), second.correction_region());
         assert_eq!(first.pawn_region(), second.pawn_region());
-        drop(first);
         second.pawn_update(7, bp(), to(), 4000);
         second.correction_update(7, CorrChannel::Minor, 500);
         let third = second.clone();
@@ -1483,29 +1498,35 @@ mod shared_tests {
             third.correction_get(7, CorrChannel::Minor),
             i32::from(correction_init())
         );
-        let other = SharedHistories::new(1);
+        let other = TestSet::new(1);
         assert!(!other.same_tables(&second));
         let (a, alen) = other.pawn_region();
         let (b, blen) = second.pawn_region();
         assert!(a + alen <= b || b + blen <= a, "two sets overlap");
     }
 
-    /// A table given static storage is built over that storage, its every
-    /// entry written to the initial value whatever it held, and reads and
-    /// writes through it exactly as a heap table does.
+    /// A set is built over the storage it is given, its every entry written
+    /// to the initial value whatever it held, and reads and writes go to that
+    /// storage in place.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_table_over_static_storage_is_filled_and_used_in_place() {
+    fn a_table_is_filled_and_used_in_place() {
         let corr: &'static [AtomicI16] = Box::leak(
             (0..SharedHistories::correction_len(1))
                 .map(|_| AtomicI16::new(77))
                 .collect(),
         );
-        let sh = SharedHistories::build(1, Some(corr), None);
+        let pawn: &'static [AtomicI16] = Box::leak(
+            (0..SharedHistories::pawn_len(1))
+                .map(|_| AtomicI16::new(77))
+                .collect(),
+        );
+        let sh = SharedHistories::build(1, corr, pawn);
         assert_eq!(
             sh.correction_region(),
             (corr.as_ptr().addr(), size_of_val(corr))
         );
+        assert_eq!(sh.pawn_region(), (pawn.as_ptr().addr(), size_of_val(pawn)));
         assert!(
             corr.iter()
                 .all(|e| e.load(Ordering::Relaxed) == correction_init())
@@ -1525,6 +1546,6 @@ mod shared_tests {
     #[should_panic(expected = "does not hold the entries")]
     fn static_storage_of_the_wrong_length_is_refused() {
         static SHORT: [AtomicI16; 8] = [const { AtomicI16::new(0) }; 8];
-        let _ = SharedHistories::build(1, Some(&SHORT), Some(&SHORT));
+        let _ = SharedHistories::build(1, &SHORT, &SHORT);
     }
 }

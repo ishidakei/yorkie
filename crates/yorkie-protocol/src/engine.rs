@@ -842,13 +842,13 @@ pub trait EngineSink: Clone + Send + 'static {
     /// one sink type, aimed at this protocol layer's output. Built once per
     /// `go`, and only in a build that prints them.
     #[cfg(feature = "verbose2")]
-    fn pv_sink(&self) -> PvSink<'_>;
+    fn pv_sink(&self) -> PvSink;
 
     /// The main worker's search is over, and `sink` holds what it wrote. The
     /// CSA client takes from it the line the comment on its move is composed
     /// from; it is called before [`Self::pv_block`] and [`Self::reply`].
     #[cfg(all(feature = "verbose2", feature = "csa"))]
-    fn searched(&self, sink: &PvSink<'_>);
+    fn searched(&self, sink: &PvSink);
 }
 
 /// The engine: the position, the pool, the search and everything they need,
@@ -983,10 +983,10 @@ pub struct Engine<P: EngineSink> {
     /// size, so `[0]` is the coordinator's and `[1..]` the helpers', each of
     /// which is handed its own when the pool spawns it.
     worker_shared: Vec<SharedHistories>,
-    /// This engine's hold on the static storage of the node-shared tables, or
-    /// `None` when another engine in the process holds it and this one keeps
-    /// its tables on the heap.
-    node_tables: Option<NodeClaim>,
+    /// This engine's hold on the static storage of the node-shared tables. An
+    /// engine holds it for its whole life, as it holds worker 0's block, so a
+    /// process runs one engine at a time.
+    node_tables: NodeClaim,
     /// The coordinator's collection buffers. `None` only while a search holds
     /// them, exactly like [`Self::histories`].
     vote_buffers: Option<VoteBuffers>,
@@ -1041,8 +1041,9 @@ impl<P: EngineSink> Engine<P> {
         // Build the per-node shared correction / pawn tables: the helpers are
         // handed theirs as the pool spawns them, and the coordinator (worker 0)
         // gets its node's set here.
-        let node_tables = NodeClaim::claim();
-        let worker_shared = build_worker_shared(&worker_plan, node_tables.as_ref());
+        let node_tables = NodeClaim::claim()
+            .unwrap_or_else(|| panic!("another engine in this process holds the node region"));
+        let worker_shared = build_worker_shared(&worker_plan, &node_tables);
         let pool = ThreadPool::with_binding(threads, worker_plan, &worker_shared);
         // The pool decides the worker count — it refuses a size below one — so
         // what the buffers are sized by is the pool, not the setting it was
@@ -1379,7 +1380,7 @@ impl<P: EngineSink> Engine<P> {
         // assignment, so every pool rebuild resets them. The coordinator's own
         // game-scoped per-worker tables persist, so only its shared handle is
         // swapped.
-        self.worker_shared = build_worker_shared(&self.worker_plan, self.node_tables.as_ref());
+        self.worker_shared = build_worker_shared(&self.worker_plan, &self.node_tables);
         if let Some(h) = self.histories.as_mut() {
             h.set_shared(self.worker_shared[0].clone());
         }
@@ -3495,14 +3496,15 @@ fn pin_worker(plan: &WorkerPlan, worker: usize) {
 /// thread pinned to one of that node's worker CPUs, so the pages first-touch
 /// there. A build that pins no worker builds its one set on the calling thread.
 ///
-/// A table goes in the node's block of static storage when `node_tables` holds
-/// it and the build laid one out for the node at least as large as the set
-/// (a plan with the build's own workers, or fewer); on the heap otherwise.
-/// Building over a block writes every entry the set uses, so a rebuild starts
-/// it over exactly as a fresh heap table would.
+/// Each set lies in its node's block of the node region `node_tables` holds.
+/// The build lays a block out for every node its workers sit on, sized for the
+/// node's share of the build's workers, and a plan never covers more workers
+/// than the build has ([`POOL_CAPACITY`]) nor puts one elsewhere, so every
+/// set fits its block. Building over a block writes every entry the set uses,
+/// so a rebuild starts the tables over.
 ///
 /// Returns one handle per worker, each addressing its node's table set.
-fn build_worker_shared(plan: &WorkerPlan, node_tables: Option<&NodeClaim>) -> Vec<SharedHistories> {
+fn build_worker_shared(plan: &WorkerPlan, node_tables: &NodeClaim) -> Vec<SharedHistories> {
     let counts = shared_node_counts(plan.system_nodes());
 
     let mut node_shared: std::collections::BTreeMap<NumaIndex, SharedHistories> =
@@ -3520,8 +3522,12 @@ fn build_worker_shared(plan: &WorkerPlan, node_tables: Option<&NodeClaim>) -> Ve
             .system_nodes()
             .position(|n| n == node)
             .expect("every counted node holds at least one worker");
-        let correction = node_tables.and_then(|t| t.correction(node, thread_count));
-        let pawn = node_tables.and_then(|t| t.pawn(node, thread_count));
+        let correction = node_tables
+            .correction(node, thread_count)
+            .expect("the build lays out a correction table for every node its plans use");
+        let pawn = node_tables
+            .pawn(node, thread_count)
+            .expect("the build lays out a pawn table for every node its plans use");
         let build = || SharedHistories::build(thread_count, correction, pawn);
         let built = match plan.cpu(worker) {
             Some(cpu) => {
@@ -3539,10 +3545,19 @@ fn build_worker_shared(plan: &WorkerPlan, node_tables: Option<&NodeClaim>) -> Ve
         use yorkie_storage::cut::{Cut, on};
         let (corr_own, pawn_own) = (on(Cut::CorrPrivate), on(Cut::PawnPrivate));
         if corr_own || pawn_own {
+            // Each worker's private tables are its own, in its block; no search
+            // runs while the pool is (re)built.
             return plan
                 .system_nodes()
-                .map(|node| {
-                    SharedHistories::private_over(node_shared[&node].clone(), corr_own, pawn_own)
+                .enumerate()
+                .map(|(w, node)| {
+                    let worker = WorkerIndex::new(w).expect("a plan covers the build's workers");
+                    SharedHistories::private_over(
+                        node_shared[&node].clone(),
+                        worker,
+                        corr_own,
+                        pawn_own,
+                    )
                 })
                 .collect();
         }
@@ -5176,46 +5191,29 @@ mod tests {
         assert_eq!(c[&2], 3);
     }
 
-    /// A plan over the CPUs this process is allowed on, so the pin inside
-    /// `build_worker_shared` cannot hit a forbidden CPU.
-    fn allowed_plan(requested: usize) -> WorkerPlan {
-        WorkerPlan::of_allowed_cpus(requested)
-    }
-
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn build_worker_shared_shares_one_set_per_node() {
-        let ws = build_worker_shared(&allowed_plan(4), None);
-        assert_eq!(ws.len(), 4, "one handle per worker");
-        // The plan puts every worker on node 0, so all four share one set.
-        for i in 1..4 {
-            assert!(
-                ws[0].same_tables(&ws[i]),
-                "workers on one node point at one shared set"
-            );
-        }
-        // Sized to `next_power_of_two(pool size)`.
-        assert_eq!(ws[0].thread_count(), 4);
-    }
-
+    /// Each node's set is sized by the node's worker count rounded up to a
+    /// power of two, for the build's own plan and for a plan of one worker.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn build_worker_shared_rounds_thread_count_up() {
-        // 3 workers → next_power_of_two(3) == 4.
-        let ws = build_worker_shared(&allowed_plan(3), None);
-        assert_eq!(ws.len(), 3);
-        assert_eq!(ws[0].thread_count(), 4);
-        // Single worker → thread_count 1.
-        let ws1 = build_worker_shared(&allowed_plan(1), None);
-        assert_eq!(ws1.len(), 1);
-        assert_eq!(ws1[0].thread_count(), 1);
+        let _session = serial_session();
+        let claim = NodeClaim::claim().expect("no engine holds the region");
+        let nodes = config::WORKER_SYSTEM_NODES;
+        let plan = WorkerPlan::of(&[], nodes, config::THREADS as usize);
+        let ws = build_worker_shared(&plan, &claim);
+        assert_eq!(ws.len(), nodes.len(), "one handle per worker");
+        for (w, set) in ws.iter().enumerate() {
+            let on_node = nodes.iter().filter(|&&n| n == nodes[w]).count();
+            assert_eq!(set.thread_count(), on_node.next_power_of_two());
+        }
+        let one = build_worker_shared(&WorkerPlan::of(&[], nodes, 1), &claim);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].thread_count(), 1);
     }
 
     /// With the node region held, each worker's set lies in its node's block
     /// of static storage, and the workers of one node — only they — share it.
     /// Building the sets again writes every entry back to its initial value.
-    /// A plan larger than the build's, or an engine without the region, gets
-    /// heap tables.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_held_region_holds_each_nodes_set_in_its_block() {
@@ -5229,7 +5227,7 @@ mod tests {
             at >= addr && at + len <= addr + bytes
         };
         let plan = WorkerPlan::of(&[], nodes, config::THREADS as usize);
-        let ws = build_worker_shared(&plan, Some(&claim));
+        let ws = build_worker_shared(&plan, &claim);
         assert_eq!(ws.len(), nodes.len());
         for (w, set) in ws.iter().enumerate() {
             assert!(inside(set.correction_region(), nodes[w]));
@@ -5247,23 +5245,15 @@ mod tests {
         ws[0].pawn_update(5, pawn, to, 4000);
         assert_ne!(ws[0].correction_get(5, CorrChannel::Pawn), correction_init);
         assert_ne!(ws[0].pawn_get(5, pawn, to), pawn_init);
-        let again = build_worker_shared(&plan, Some(&claim));
+        let again = build_worker_shared(&plan, &claim);
         assert!(again[0].same_tables(&ws[0]));
         assert_eq!(ws[0].correction_get(5, CorrChannel::Pawn), correction_init);
         assert_eq!(ws[0].pawn_get(5, pawn, to), pawn_init);
-
-        let larger = WorkerPlan::of(&[], nodes, 2 * config::THREADS as usize);
-        let on_heap = build_worker_shared(&larger, Some(&claim));
-        assert!(!inside(on_heap[0].correction_region(), nodes[0]));
-        assert!(!inside(on_heap[0].pawn_region(), nodes[0]));
-        let unheld = build_worker_shared(&plan, None);
-        assert!(!inside(unheld[0].correction_region(), nodes[0]));
-        assert!(!inside(unheld[0].pawn_region(), nodes[0]));
     }
 
-    /// A node's set over its block takes nothing from the allocator: neither
-    /// table, nor a count to share them by. The same set on the heap takes a
-    /// block for each table and one for the count.
+    /// A node's set over its block takes nothing from the allocator, and
+    /// neither does a copy of its handle: no table and no count to share one
+    /// by.
     ///
     /// Every set is built on this thread, so the test counts this thread's
     /// blocks: the process-wide tally also holds whatever the other tests of the
@@ -5280,22 +5270,18 @@ mod tests {
             .block(node)
             .expect("worker 0's node has a block")
             .thread_count;
+        let correction = claim
+            .correction(node, thread_count)
+            .expect("a correction table");
+        let pawn = claim.pawn(node, thread_count).expect("a pawn table");
         take_thread_alloc_count();
-        let on_heap = SharedHistories::new(thread_count);
-        let heap_count = take_thread_alloc_count();
-        let in_block = SharedHistories::build(
-            thread_count,
-            claim.correction(node, thread_count),
-            claim.pawn(node, thread_count),
-        );
+        let in_block = SharedHistories::build(thread_count, correction, pawn);
         let block_count = take_thread_alloc_count();
         let copies: Vec<SharedHistories> = (0..4).map(|_| in_block.clone()).collect();
         let clone_count = take_thread_alloc_count() - 1;
-        eprintln!("allocations per set: heap {heap_count}, block {block_count}");
-        assert_eq!(heap_count, 3);
         assert_eq!(block_count, 0);
         assert_eq!(clone_count, 0, "only the vector of copies allocates");
-        drop((on_heap, copies));
+        drop(copies);
     }
 
     // --- NUMA memory placement --------------------------------------------

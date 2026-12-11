@@ -32,9 +32,9 @@
 //! safe; [`region`] is the one place a reference into the region is made.
 //!
 //! What a claim adds is that one engine at a time builds over the region: a
-//! second engine in the same process (a test binary that runs several) is
-//! refused it and keeps its tables on the heap, so two engines' searches do
-//! not write each other's tables.
+//! second engine in the same process is refused it, and panics as it would
+//! for worker 0's block, so two engines' searches never write each other's
+//! tables.
 //!
 //! Under miri, which can neither assemble the region nor take its address, the
 //! region is one zeroed heap allocation made on first use and never freed.

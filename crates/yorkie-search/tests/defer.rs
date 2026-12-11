@@ -127,7 +127,7 @@ fn one_worker_with_defer_on_matches_the_fixtures() {
 fn worker_histories(index: usize) -> yorkie_search::WorkerHistories {
     let worker = yorkie_search::worker_block::WorkerIndex::new(index)
         .expect("the build has a block for the worker");
-    yorkie_search::WorkerHistories::for_worker(worker, yorkie_search::SharedHistories::new(1))
+    yorkie_search::WorkerHistories::claim_own(worker).expect("the worker's block is free")
 }
 
 /// Which of the parallel-search switches the two workers turn on.

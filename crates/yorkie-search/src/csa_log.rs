@@ -8,8 +8,9 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-#[cfg(any(test, feature = "capture"))]
-use std::sync::Mutex;
+use std::mem::ManuallyDrop;
+use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use yorkie_state::TextWriter;
@@ -17,16 +18,28 @@ use yorkie_state::TextWriter;
 /// Room one log line is composed in. A line wider than this is cut short.
 pub const LOG_LINE_BYTES: usize = 4096;
 
-/// Where the log goes.
-pub enum Log {
-    Stderr,
-    File(File),
-    /// Kept in memory for a test to read back.
-    #[cfg(any(test, feature = "capture"))]
-    Memory(Mutex<Vec<u8>>),
-}
+/// The client's log. A process runs one client, so it has one log, and each
+/// writer names this static: the client's session and connection, and the
+/// search's PV sink. It writes to standard error until the client hands it a
+/// file ([`Log::to_file`]), before any thread logs.
+pub static LOG: Log = Log(AtomicI32::new(NO_FILE));
+
+/// Where the log goes: the descriptor of the file it writes to, or `NO_FILE`
+/// while it writes to standard error. The log owns the descriptor and never
+/// closes it: the file is the log's for the rest of the process.
+pub struct Log(AtomicI32);
+
+/// [`Log`]'s descriptor while the log has no file.
+const NO_FILE: i32 = -1;
 
 impl Log {
+    /// Write to `file` from now on; it stays open for the rest of the process.
+    /// The client hands its log one file, once, before anything is logged.
+    pub fn to_file(&self, file: File) {
+        let old = self.0.swap(file.into_raw_fd(), Ordering::Release);
+        debug_assert_eq!(old, NO_FILE, "the log is handed one file");
+    }
+
     /// One log line: the time, a tag saying what the line is (`<` received,
     /// `>` sent, `#` a note of the client's own) and the line.
     pub fn line(&self, tag: u8, parts: &[&[u8]]) {
@@ -48,15 +61,14 @@ impl Log {
         bytes[len] = b'\n';
         let line = &bytes[..=len];
         // One write per line, so lines the two threads log never interleave.
-        let _ = match self {
-            Self::Stderr => io::stderr().lock().write_all(line),
-            Self::File(f) => (&*f).write_all(line),
-            #[cfg(any(test, feature = "capture"))]
-            Self::Memory(m) => {
-                m.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(line);
-                Ok(())
+        let _ = match self.0.load(Ordering::Acquire) {
+            NO_FILE => io::stderr().lock().write_all(line),
+            raw => {
+                // SAFETY: `raw` is the descriptor `to_file` took over from its
+                // `File`, which nothing closes: the `File` made here is never
+                // dropped.
+                let file = ManuallyDrop::new(unsafe { File::from_raw_fd(raw) });
+                (&*file).write_all(line)
             }
         };
     }
@@ -74,15 +86,6 @@ impl Log {
             if !line.is_empty() {
                 self.note(&[line]);
             }
-        }
-    }
-
-    /// Everything logged so far.
-    #[cfg(any(test, feature = "capture"))]
-    pub fn bytes(&self) -> Vec<u8> {
-        match self {
-            Self::Memory(m) => m.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            _ => Vec::new(),
         }
     }
 }
@@ -123,6 +126,53 @@ fn civil_from_days(days: i64) -> (i64, u64, u64) {
     (y, m, d)
 }
 
+/// What this test binary's [`LOG`] writes, read back.
+///
+/// The first use hands the log a file, as the client does, and keeps a second
+/// handle on it to read with; the file's name is removed at once, so nothing is
+/// left behind. Every test of the binary writes to the one log, and under
+/// `cargo test` they run as threads of one process, so a test reads only what
+/// was written since its [`Tail::here`] and picks out its own lines. Miri's
+/// isolation has no files, so the tests that read the log do not run under it.
+#[cfg(test)]
+pub(crate) mod tail {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt as _;
+    use std::sync::OnceLock;
+
+    fn reader() -> &'static File {
+        static READER: OnceLock<File> = OnceLock::new();
+        READER.get_or_init(|| {
+            let path = std::env::temp_dir()
+                .join(format!("yorkie-search-csa-log-test-{}", std::process::id()));
+            let file = File::create(&path).expect("create the test log");
+            let reader = File::open(&path).expect("open the test log");
+            let _ = std::fs::remove_file(&path);
+            super::LOG.to_file(file);
+            reader
+        })
+    }
+
+    /// Where the log stood when the test started reading it.
+    pub(crate) struct Tail(u64);
+
+    impl Tail {
+        pub(crate) fn here() -> Self {
+            Self(reader().metadata().expect("test log size").len())
+        }
+
+        /// Every line written since [`Self::here`].
+        pub(crate) fn text(&self) -> String {
+            let file = reader();
+            let end = file.metadata().expect("test log size").len();
+            let mut buf = vec![0u8; (end - self.0) as usize];
+            file.read_exact_at(&mut buf, self.0)
+                .expect("read the test log");
+            String::from_utf8(buf).expect("ASCII")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,11 +189,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn a_line_is_stamped_tagged_and_ended() {
-        let log = Log::Memory(Mutex::new(Vec::new()));
-        log.note(&[b"engine ", b"ready"]);
-        let text = log.bytes();
-        assert_eq!(text.len(), 24 + " # engine ready\n".len());
-        assert!(text.ends_with(b"Z # engine ready\n"));
+        let tail = tail::Tail::here();
+        LOG.note(&[b"engine ", b"ready, ", b"stamped and tagged"]);
+        let text = tail.text();
+        let line = text
+            .split_inclusive('\n')
+            .find(|l| l.ends_with(" # engine ready, stamped and tagged\n"))
+            .expect("the note is logged");
+        assert_eq!(
+            line.len(),
+            24 + " # engine ready, stamped and tagged\n".len()
+        );
+        assert_eq!(&line[23..24], "Z");
     }
 }

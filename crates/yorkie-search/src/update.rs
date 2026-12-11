@@ -35,7 +35,7 @@ fn continuation_correction_init() -> i16 {
     params::CONT_CORRECTION_INIT.get() as i16
 }
 /// The pawn-history init is applied by the shared table
-/// ([`SharedHistories::new`]); the tests below assert the bundle exposes it.
+/// ([`SharedHistories::build`]); the tests below assert the bundle exposes it.
 #[cfg(test)]
 fn pawn_history_init() -> i16 {
     params::PAWN_HISTORY_INIT.get() as i16

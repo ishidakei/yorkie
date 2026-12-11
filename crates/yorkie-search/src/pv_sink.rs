@@ -22,8 +22,6 @@
 //! All of it exists only to produce those lines, so it is `verbose2` only.
 
 use std::io::{self, Write};
-#[cfg(not(feature = "csa"))]
-use std::marker::PhantomData;
 #[cfg(all(not(feature = "csa"), any(test, feature = "capture")))]
 use std::sync::{Arc, Mutex};
 
@@ -33,7 +31,7 @@ use yorkie_state::{MAX_USI_MOVE_LEN, TextWriter, write_usi_move};
 use yorkie_storage::Value;
 
 #[cfg(feature = "csa")]
-use crate::csa_log::Log;
+use crate::csa_log::LOG;
 use crate::qsearch::{PAWN_VALUE, PvBound, PvInfo, VALUE_MATE, VALUE_MATE_FLAT};
 
 /// Room a PV or book `info` body is composed in: the fixed fields, then a
@@ -55,40 +53,23 @@ pub enum PvOut {
     Memory(Arc<Mutex<Vec<u8>>>),
 }
 
-/// The main worker's PV-line destination for one search.
-///
-/// `'a` is the CSA client's log, which a `csa` build's sink borrows for the
-/// search; a USI engine's sink borrows nothing.
-pub struct PvSink<'a> {
+/// The main worker's PV-line destination for one search. A `csa` build's sink
+/// writes to the client's log, and is made with `PvSink::default()`.
+#[cfg_attr(feature = "csa", derive(Default))]
+pub struct PvSink {
     #[cfg(not(feature = "csa"))]
     out: PvOut,
-    #[cfg(not(feature = "csa"))]
-    borrows: PhantomData<&'a ()>,
-    #[cfg(feature = "csa")]
-    log: &'a Log,
     /// The score and moves of the last `multipv 1` line handed over, once
     /// there is one.
     #[cfg(feature = "csa")]
     first_line: Option<(Value, Vec<Move>)>,
 }
 
-impl<'a> PvSink<'a> {
+impl PvSink {
     /// A sink writing to `out`.
     #[cfg(not(feature = "csa"))]
     pub fn new(out: PvOut) -> Self {
-        Self {
-            out,
-            borrows: PhantomData,
-        }
-    }
-
-    /// A sink writing to `log`.
-    #[cfg(feature = "csa")]
-    pub fn new(log: &'a Log) -> Self {
-        Self {
-            log,
-            first_line: None,
-        }
+        Self { out }
     }
 
     /// Write one PV line. A failed write is dropped: the search goes on, and
@@ -119,7 +100,7 @@ impl<'a> PvSink<'a> {
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
-        self.log.notes(&bytes[..len]);
+        LOG.notes(&bytes[..len]);
     }
 
     /// The score and moves (the root move first) of the last `multipv 1` line
@@ -211,38 +192,31 @@ pub fn write_pv_info<W: Write + ?Sized>(w: &mut W, info: &PvInfo) -> io::Result<
     w.flush()
 }
 
-/// Where a test's sink writes, kept for the test to read back.
+/// Where a test's sink writes, kept for the test to read back. A `csa` build's
+/// sink writes to the client's log and keeps its first line itself, so there
+/// it keeps nothing.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Capture {
     #[cfg(not(feature = "csa"))]
     out: Arc<Mutex<Vec<u8>>>,
-    #[cfg(feature = "csa")]
-    log: Log,
-}
-
-#[cfg(all(test, feature = "csa"))]
-impl Default for Log {
-    fn default() -> Self {
-        Log::Memory(std::sync::Mutex::default())
-    }
 }
 
 #[cfg(test)]
 impl Capture {
     /// A sink writing here.
-    pub(crate) fn sink(&self) -> PvSink<'_> {
+    pub(crate) fn sink(&self) -> PvSink {
         #[cfg(not(feature = "csa"))]
         return PvSink::new(PvOut::Memory(Arc::clone(&self.out)));
         #[cfg(feature = "csa")]
-        return PvSink::new(&self.log);
+        return PvSink::default();
     }
 
     /// The first move of the last `multipv 1` line `sink` wrote, read in
     /// `root`.
     pub(crate) fn last_first_move(
         &self,
-        sink: &PvSink<'_>,
+        sink: &PvSink,
         root: &yorkie_state::Position,
     ) -> Option<yorkie_state::Move> {
         #[cfg(not(feature = "csa"))]
@@ -384,12 +358,14 @@ mod tests {
     }
 
     /// The CSA client's sink logs every line it is handed, and keeps the last
-    /// first line for the comment on the move.
+    /// first line for the comment on the move. Under Miri, which has no files
+    /// to read the log back from, only the line kept is checked.
     #[cfg(feature = "csa")]
     #[test]
     fn a_csa_sink_logs_each_line_and_keeps_the_last_first_line() {
-        let log = Log::Memory(std::sync::Mutex::default());
-        let mut sink = PvSink::new(&log);
+        #[cfg(not(miri))]
+        let tail = crate::csa_log::tail::Tail::here();
+        let mut sink = PvSink::default();
         assert!(sink.first_line().is_none());
         let mut first = pv_info_fixture(90, PvBound::Exact, &["7g7f", "3c3d"]);
         first.multipv = 1;
@@ -398,8 +374,17 @@ mod tests {
         sink.emit(&second);
         let (score, pv) = sink.first_line().expect("a first line");
         assert_eq!((score, pv), (90, first.pv.as_slice()));
-        let text = String::from_utf8(log.bytes()).expect("ASCII");
-        let notes: Vec<&str> = text.lines().map(|l| &l[25..]).collect();
+        // The other tests of this binary write to the same log, so this one
+        // picks out the lines carrying its fixture's node count.
+        #[cfg(not(miri))]
+        let text = tail.text();
+        #[cfg(not(miri))]
+        let notes: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(" nodes 1234567890 "))
+            .map(|l| &l[25..])
+            .collect();
+        #[cfg(not(miri))]
         assert_eq!(
             notes,
             [

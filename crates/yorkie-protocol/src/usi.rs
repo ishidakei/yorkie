@@ -10,9 +10,8 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead, StdoutLock, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 #[cfg(feature = "verbose3")]
 use std::time::Instant;
@@ -362,7 +361,7 @@ impl<O: UsiOutput> EngineSink for UsiSink<O> {
     /// The main worker's per-iteration / fail-high-low PV lines go straight to
     /// the shared USI output. Helpers are given no sink and emit nothing.
     #[cfg(feature = "verbose2")]
-    fn pv_sink(&self) -> PvSink<'_> {
+    fn pv_sink(&self) -> PvSink {
         PvSink::new(self.out.pv_out())
     }
 }
@@ -375,7 +374,7 @@ pub struct UsiEngine<R: BufRead, O: UsiOutput> {
     out: UsiSink<O>,
     /// The engine the commands drive.
     engine: Engine<UsiSink<O>>,
-    /// Poll interval of the `isready` keep-alive helper thread ([`KeepAlive`]),
+    /// Poll interval of the `isready` keep-alive helper thread ([`with_keep_alive`]),
     /// overridable via [`Self::with_keep_alive_poll`] so a test can drive the
     /// mechanism with a short interval.
     keep_alive_poll: Duration,
@@ -533,14 +532,12 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
         // file only to ignore what it says would be worse than not reading it.
 
         // Wrap the heavy initialisation in a keep-alive scope: a helper thread
-        // emits a bare newline every 5 s so a GUI does not time out. The guard's
-        // `Drop` stops and joins that helper whether the block returns normally
-        // or bails out early via `?`.
-        let outcome = {
-            let _keep_alive = KeepAlive::spawn(self.out.clone(), self.keep_alive_poll);
-            self.engine.ready()?
-            // `_keep_alive` dropped here: stop flag set, helper thread joined.
-        };
+        // emits a bare newline every 5 s so a GUI does not time out. The helper
+        // is stopped and joined before `with_keep_alive` returns, whatever the
+        // initialisation returned.
+        let outcome = with_keep_alive(self.out.clone(), self.keep_alive_poll, || {
+            self.engine.ready()
+        })?;
 
         match outcome {
             ReadyOutcome::Ready => {
@@ -1010,47 +1007,49 @@ fn read_command_line<R: BufRead>(reader: &mut R, buf: &mut [u8]) -> io::Result<L
     Ok(LineRead::Line(filled))
 }
 
-/// A running keep-alive: a helper thread that emits a bare newline every
-/// [`KEEP_ALIVE_TICKS_PER_NEWLINE`] polls so a GUI does not time out while the
-/// heavy `isready` initialisation runs — the reference's
-/// `Engine::run_heavy_job`. Dropping the guard stops and joins the thread, so
-/// the join runs whether the wrapped work returns normally or bails out early
-/// via `?`.
-struct KeepAlive {
-    /// Set on drop to stop the helper (`thread_end`).
-    stop: Arc<AtomicBool>,
-    /// `Some` until the guard is dropped; taken to join exactly once.
-    handle: Option<JoinHandle<()>>,
-}
+/// Run `job` on this thread under a keep-alive: a helper thread that emits a
+/// bare newline every [`KEEP_ALIVE_TICKS_PER_NEWLINE`] polls so a GUI does not
+/// time out while the heavy `isready` initialisation runs — the reference's
+/// `Engine::run_heavy_job`.
+///
+/// The helper is a scoped thread borrowing two flags on this function's stack,
+/// so the flags outlive it by construction. This function is the helper's one
+/// owner and ends it: when `job` returns, or unwinds, the stop flag is raised
+/// (the reference's `thread_end`), and the scope joins the helper before this
+/// function returns or the unwind leaves it.
+///
+/// The helper is spawned, and seen running, before `job` starts, so a
+/// CPU-bound job cannot delay its first tick; the reference spins on a
+/// `thread_started` flag for the same reason. The tick holds the shared output
+/// lock for the whole newline, so a keep-alive tick can never interleave
+/// mid-line with an `info string …` the heavy work emits concurrently.
+fn with_keep_alive<O: UsiOutput, R>(out: UsiSink<O>, poll: Duration, job: impl FnOnce() -> R) -> R {
+    /// Raises the stop flag when dropped, so an unwinding `job` stops the
+    /// helper too, and the scope's join does not wait on it forever.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
-impl KeepAlive {
-    /// Spawn the helper thread and block until it has actually started, then
-    /// return the guard. The heavy work must run *after* this returns so a
-    /// CPU-bound job cannot delay the helper's first tick; the reference spins
-    /// on a `thread_started` flag for the same reason.
-    ///
-    /// The tick holds the shared output lock for the whole newline, so a
-    /// keep-alive tick can never interleave mid-line with an `info string …` the
-    /// heavy work emits concurrently.
-    fn spawn<O: UsiOutput>(out: UsiSink<O>, poll: Duration) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(AtomicBool::new(false));
-        let handle = thread::spawn({
-            let stop = Arc::clone(&stop);
-            let started = Arc::clone(&started);
-            move || {
-                started.store(true, Ordering::Release);
-                let mut count: u32 = 0;
-                while !stop.load(Ordering::Acquire) {
-                    thread::sleep(poll);
-                    count += 1;
-                    if count >= KEEP_ALIVE_TICKS_PER_NEWLINE {
-                        count = 0;
-                        out.keep_alive_newline();
-                    }
+    let stop = AtomicBool::new(false);
+    let started = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (stop_flag, started_flag) = (&stop, &started);
+        scope.spawn(move || {
+            started_flag.store(true, Ordering::Release);
+            let mut count: u32 = 0;
+            while !stop_flag.load(Ordering::Acquire) {
+                thread::sleep(poll);
+                count += 1;
+                if count >= KEEP_ALIVE_TICKS_PER_NEWLINE {
+                    count = 0;
+                    out.keep_alive_newline();
                 }
             }
         });
+        let _stop = StopOnDrop(&stop);
         // Wait until the helper is running (reference `Tools::sleep` spin on
         // `thread_started`). We poll finer than the reference's 100 ms so
         // wrapping a *fast* `isready` adds no perceptible latency; the 5 s
@@ -1058,20 +1057,8 @@ impl KeepAlive {
         while !started.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(1));
         }
-        Self {
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for KeepAlive {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
+        job()
+    })
 }
 
 /// The fields every book `info` line ends with: the counters a book hit has no
@@ -1227,29 +1214,30 @@ mod tests {
         // newlines are emitted while the job runs and that none of them
         // interleaves mid-line with that output.
         let writer = Buffer::default();
-        {
-            // 1 ms poll → a bare newline every 50 polls (KEEP_ALIVE_TICKS_PER_NEWLINE).
-            let keep_alive =
-                KeepAlive::spawn(UsiSink::new(writer.clone()), Duration::from_millis(1));
-            // Heavy job, part one: run until the helper has ticked at least once.
-            wait_for_bare_newlines(&writer, 1);
-            // Then emit a real line partway through, to probe for interleaving.
-            // Straight through the shared writer, not through a gated sink: this
-            // test is about the keep-alive helper's interleaving, and must run in
-            // every build. Count under the same lock, so the count cannot miss a
-            // tick that lands between the write and the read.
-            let seen = {
-                let mut guard = writer.lock();
-                Formatter::new(&mut *guard)
-                    .info_string(b"busy")
-                    .expect("write to Vec cannot fail");
-                bare_newline_count(&String::from_utf8(guard.clone()).expect("utf-8"))
-            };
-            // Heavy job, part two: run until one *further* tick has landed, so the
-            // interleaving assertion has a keep-alive newline after that line too.
-            wait_for_bare_newlines(&writer, seen + 1);
-            drop(keep_alive); // stop flag set + helper joined here.
-        }
+        // 1 ms poll → a bare newline every 50 polls (KEEP_ALIVE_TICKS_PER_NEWLINE).
+        with_keep_alive(
+            UsiSink::new(writer.clone()),
+            Duration::from_millis(1),
+            || {
+                // Heavy job, part one: run until the helper has ticked at least once.
+                wait_for_bare_newlines(&writer, 1);
+                // Then emit a real line partway through, to probe for interleaving.
+                // Straight through the shared writer, not through a gated sink: this
+                // test is about the keep-alive helper's interleaving, and must run in
+                // every build. Count under the same lock, so the count cannot miss a
+                // tick that lands between the write and the read.
+                let seen = {
+                    let mut guard = writer.lock();
+                    Formatter::new(&mut *guard)
+                        .info_string(b"busy")
+                        .expect("write to Vec cannot fail");
+                    bare_newline_count(&String::from_utf8(guard.clone()).expect("utf-8"))
+                };
+                // Heavy job, part two: run until one *further* tick has landed, so the
+                // interleaving assertion has a keep-alive newline after that line too.
+                wait_for_bare_newlines(&writer, seen + 1);
+            },
+        ); // stop flag set + helper joined here.
         let out = writer_snapshot(&writer);
 
         assert!(
@@ -1271,8 +1259,8 @@ mod tests {
 
     #[test]
     fn keep_alive_stops_and_joins_when_job_finishes() {
-        // A short-lived scope with a short poll: the guard's Drop must set the
-        // stop flag and join the helper without hanging, and (the job being
+        // A short-lived job with a short poll: its end must set the stop flag
+        // and join the helper without hanging, and (the job being
         // near-instant) emit no bare newline. There is nothing to wait for here —
         // the assertion is that the helper has *not* ticked — so the bound comes
         // from measured wall time instead: the helper cannot have written before
@@ -1283,12 +1271,10 @@ mod tests {
         let writer = Buffer::default();
         let poll = Duration::from_millis(1);
         let start = Instant::now();
-        {
-            let _keep_alive = KeepAlive::spawn(UsiSink::new(writer.clone()), poll);
-            // No wait: the "job" finishes before the first newline tick.
-        }
-        // Returning from the scope at all is the stop-and-join property: a Drop
-        // that failed to set the stop flag would hang forever in the join.
+        // No wait: the "job" finishes before the first newline tick.
+        with_keep_alive(UsiSink::new(writer.clone()), poll, || {});
+        // Returning at all is the stop-and-join property: an end that failed
+        // to set the stop flag would hang forever in the join.
         let elapsed = start.elapsed();
         let out = writer_snapshot(&writer);
         let max_newlines =
