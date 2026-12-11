@@ -17,14 +17,6 @@ feature-depth = 1
 db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "all"
 yanked = "deny"
-ignore = [
-    # `serde_json` is a dev-dependency that only reads this repository's own
-    # test fixtures, so the untrusted-input cases of these advisories cannot
-    # occur.
-    "RUSTSEC-2026-0649",
-    "RUSTSEC-2026-0650",
-    "RUSTSEC-2026-0659",
-]
 
 # Yorkie is distributed under GPL-3.0, so the allowlist is restricted to licenses
 # that are GPL-3.0-compatible *and* actually present in the dependency tree;
