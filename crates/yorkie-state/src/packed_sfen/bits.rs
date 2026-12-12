@@ -87,6 +87,14 @@ mod tests {
         0x00ff_ff00_aaaa_5555,
     ];
 
+    /// Whether a mask length or an 8-bit code's offset `x` is checked: every
+    /// one natively, and under miri those that put a mask's end or a code
+    /// on, beside or across a word boundary, which are what the word
+    /// arithmetic tells apart.
+    fn tried(x: u32) -> bool {
+        !cfg!(miri) || x % 64 <= 1 || x % 64 >= 56
+    }
+
     fn check<B: Backend>() {
         for d in -8..=8 {
             let got = B::store(B::shift(B::load(&X), d));
@@ -99,13 +107,13 @@ mod tests {
                 assert_eq!(B::store(B::shr(B::load(&X), (-d) as u32)), got);
             }
         }
-        for n in 0..=256 {
+        for n in (0..=256).filter(|&n| tried(n)) {
             let m = B::store(B::below(n));
             for i in 0..256 {
                 assert_eq!(bit(&m, i), i < n as i32, "below {n} bit {i}");
             }
         }
-        for off in 0..=248 {
+        for off in (0..=248).filter(|&off| tried(off)) {
             let p = B::store(B::place(0xa5, off));
             for i in 0..256 {
                 let want = (off as i32..off as i32 + 8).contains(&i)

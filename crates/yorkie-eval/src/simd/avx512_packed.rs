@@ -307,7 +307,7 @@ pub fn sub_add_features_tee(
 mod tests {
     use super::*;
     use crate::simd::avx512::tests::{COLUMNS, list_lengths};
-    use crate::simd::scalar::tests::{DIFFS, Lanes};
+    use crate::simd::scalar::tests::{DIFFS, KERNEL_COLUMNS, Lanes, kernel_diffs};
     use crate::simd::scalar_packed;
     use crate::types::tests::PackedColumns;
 
@@ -326,9 +326,9 @@ mod tests {
     fn every_kernel_matches_the_scalar_packed_baseline() {
         require_avx512bw!();
         let mut rng = Lanes(0x5851_f42d_4c95_7f2d);
-        let columns = PackedColumns::from_wide(&rng.weights(8));
+        let columns = PackedColumns::from_wide(&rng.weights(KERNEL_COLUMNS));
         let packed = columns.view();
-        for &(added, removed) in DIFFS {
+        for &(added, removed) in kernel_diffs() {
             let src = rng.half();
 
             let mut expected = src;
@@ -388,7 +388,17 @@ mod tests {
         let wide = rng.weights(COLUMNS);
         let columns = PackedColumns::from_wide(&wide);
         let packed = columns.view();
+        // Under miri, the plain copy, one feature removed and one added, once
+        // each: a longer list is walked by the same loops, and lists on both
+        // sides go through these kernels in
+        // `every_kernel_matches_the_scalar_packed_baseline`.
+        let mut lengths = Vec::new();
         for (added, removed) in list_lengths(&mut rng) {
+            let pair = (added.len(), removed.len());
+            if cfg!(miri) && (pair.0 + pair.1 > 1 || lengths.contains(&pair)) {
+                continue;
+            }
+            lengths.push(pair);
             let src = rng.half();
             let mut expected = src;
             scalar_packed::sub_features(&mut expected, packed, &removed);

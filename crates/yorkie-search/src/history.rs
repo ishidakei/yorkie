@@ -1236,12 +1236,20 @@ mod shared_tests {
 
     impl TestSet {
         fn new(thread_count: usize) -> Self {
-            let correction = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(
-                SharedHistories::correction_len(thread_count.max(1)),
-            );
-            let pawn = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(
-                SharedHistories::pawn_len(thread_count.max(1)),
-            );
+            Self::over(
+                thread_count,
+                SharedHistories::correction_len(thread_count),
+                SharedHistories::pawn_len(thread_count),
+            )
+        }
+
+        /// A set of `thread_count` workers built over tables of the lengths
+        /// given, which a set the thread count is refused for need not match:
+        /// the refusal comes before either table is read.
+        fn over(thread_count: usize, correction_len: usize, pawn_len: usize) -> Self {
+            let correction =
+                yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(correction_len);
+            let pawn = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(pawn_len);
             // SAFETY: the boxes' entries do not move when the boxes do, and
             // they are dropped with the `TestSet`, after its last use in the
             // test; every handle a test clones out of it is gone by then.
@@ -1278,17 +1286,20 @@ mod shared_tests {
         }
     }
 
-    /// The `thread_count` power-of-two assert.
+    /// The `thread_count` power-of-two assert. The tables are eight entries
+    /// each, not the tens of millions a set of three would take: the assert
+    /// comes first, and the storage is allocated, handed over and freed
+    /// during the unwind whatever its length.
     #[test]
     #[should_panic(expected = "power of two")]
     fn rejects_non_power_of_two() {
-        let _ = TestSet::new(3);
+        let _ = TestSet::over(3, 8, 8);
     }
 
     #[test]
     #[should_panic(expected = "power of two")]
     fn rejects_zero_thread_count() {
-        let _ = TestSet::new(0);
+        let _ = TestSet::over(0, 8, 8);
     }
 
     /// Init values: pawn `-1292`, correction `-5`, across distinct slots.

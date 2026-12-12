@@ -17,17 +17,17 @@ fn assert_follows<B: Backend>(t: &Tracker<B>, pos: &Position) {
 
 /// Advance, check, walk on, then take the move back both ways and check that
 /// each lands on the value before the move.
-fn walk<B: Backend>(pos: &mut Position, t: &mut Tracker<B>, depth: u32) {
+fn walk<B: Backend>(pos: &mut Position, t: &mut Tracker<B>, depth: u32, kinds: &mut Vec<MoveKind>) {
     if depth == 0 {
         return;
     }
-    for m in legal_moves(pos) {
+    for m in walked_moves(pos, kinds) {
         let before = *t;
         let saved = t.advance(pos, m);
         assert_eq!(saved, before.words());
         let undo = pos.do_move(m);
         assert_follows(t, pos);
-        walk(pos, t, depth - 1);
+        walk(pos, t, depth - 1, kinds);
 
         let mut restored = *t;
         restored.restore(pos, m, undo.captured(), saved);
@@ -40,11 +40,12 @@ fn walk<B: Backend>(pos: &mut Position, t: &mut Tracker<B>, depth: u32) {
 
 fn perft_trees<B: Backend>() {
     let depth = if cfg!(miri) { 1 } else { 2 };
+    let mut kinds = Vec::new();
     for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
         let mut pos = parse_sfen(root).unwrap();
         let mut t = Tracker::<B>::new(&pos);
         assert_follows(&t, &pos);
-        walk(&mut pos, &mut t, depth);
+        walk(&mut pos, &mut t, depth, &mut kinds);
     }
 }
 
@@ -73,10 +74,14 @@ fn fixture_lines<B: Backend>() {
     }
 }
 
+/// Under miri, one move and its answer from each perft root: the fixture
+/// games walk longer lines both ways, and the perft walk takes White's moves
+/// from a handicap start.
 fn random_lines<B: Backend>() {
-    let (games, plies) = if cfg!(miri) { (1, 16) } else { (100, 256) };
+    let (games, plies) = if cfg!(miri) { (1, 2) } else { (100, 256) };
+    let handicaps: &[&str] = if cfg!(miri) { &[] } else { &HANDICAP_ROOTS };
     let mut rng = Rng::new(3);
-    for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
+    for root in PERFT_ROOTS.iter().chain(handicaps) {
         let root = parse_sfen(root).unwrap();
         for _ in 0..games {
             let line = random_game(&root, &mut rng, plies);

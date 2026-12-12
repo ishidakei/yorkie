@@ -2210,7 +2210,9 @@ mod tests {
             &[(path[0], vec![(m16(STARTPOS_B, "5g5f"), 0)], vec![])],
             &[],
         );
-        let n = 256;
+        // Every draw takes the same path through the entry, so under miri a
+        // few of them reach what all of them do.
+        let n = if cfg!(miri) { 16 } else { 256 };
         let counts = draw_counts(&book, n);
         assert_eq!(counts.get("5g5f"), Some(&n), "{counts:?}");
     }
@@ -2361,14 +2363,20 @@ mod tests {
         };
 
         // The shared entry: a 16-bit draw below 39,322 picks 7g7f, the rest
-        // 2g2f.
+        // 2g2f. Under miri, the first seed for each of the two: every seed
+        // that draws a move takes the path the first one did.
+        let mut drawn = Vec::new();
         for seed in 1..=64u64 {
-            let (root, path) = walk(STARTPOS_B, &[]);
             let expected = if Prng::new(seed).rand_u16() < 39_322 {
                 "7g7f"
             } else {
                 "2g2f"
             };
+            if cfg!(miri) && drawn.contains(&expected) {
+                continue;
+            }
+            drawn.push(expected);
+            let (root, path) = walk(STARTPOS_B, &[]);
             let mut prng = Prng::new(seed);
             let hit = probe_book(
                 Some(&yprobe(&book, &path)),
@@ -2382,6 +2390,10 @@ mod tests {
             .expect("shared hit");
             assert_eq!(usi(hit.best), expected, "seed {seed}");
         }
+        assert!(
+            drawn.contains(&"7g7f") && drawn.contains(&"2g2f"),
+            "the seeds draw both moves"
+        );
 
         assert_eq!(
             probe(&["2g2f", "3c3d", "7g7f"], STARTPOS_B).as_deref(),

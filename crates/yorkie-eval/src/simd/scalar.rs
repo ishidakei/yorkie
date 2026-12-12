@@ -320,6 +320,24 @@ pub(crate) mod tests {
         (&[6, 6, 2], &[3]),
     ];
 
+    /// The [`DIFFS`] a test that calls every kernel on each of them runs: all
+    /// of them natively, and under miri, which interprets every lane, the
+    /// three that call a different set of kernels — no change, one feature in
+    /// and one out, one in and two out — over [`KERNEL_COLUMNS`] columns. A
+    /// longer list is walked by the same loop as these, and any column is
+    /// addressed as the first four are.
+    pub(crate) fn kernel_diffs() -> &'static [(&'static [FeatureIndex], &'static [FeatureIndex])] {
+        if cfg!(miri) {
+            &[(&[], &[]), (&[1], &[3]), (&[2], &[0, 3])]
+        } else {
+            DIFFS
+        }
+    }
+
+    /// The columns [`kernel_diffs`] draws on: building and packing them is
+    /// most of such a test's cost under miri.
+    pub(crate) const KERNEL_COLUMNS: usize = if cfg!(miri) { 4 } else { 8 };
+
     #[test]
     fn from_kernels_match_copy_then_update_in_place() {
         let mut rng = Lanes(0x9e37_79b9_7f4a_7c15);

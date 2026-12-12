@@ -477,9 +477,37 @@ mod tests {
         assert!(pawn_in(&storage, &three, 8).is_none());
     }
 
+    /// A table carved twice out of a region is one table, which a write
+    /// through either handle on another thread reaches: the sharing every
+    /// hand-out of the region rests on, over a region of a few entries.
+    #[test]
+    fn a_table_carved_twice_is_one_table_on_any_thread() {
+        let storage = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(32);
+        let span = TableSpan { start: 8, len: 16 };
+        let first = carve(&storage, span);
+        let second = carve(&storage, span);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(first.as_ptr(), storage[span.start..].as_ptr());
+        let last = first.len() - 1;
+        std::thread::scope(|s| {
+            s.spawn(|| first[last].store(7, Ordering::Relaxed));
+        });
+        assert_eq!(second[last].load(Ordering::Relaxed), 7);
+        assert_eq!(storage[span.end() - 1].load(Ordering::Relaxed), 7);
+        assert_eq!(second[0].load(Ordering::Relaxed), 0);
+    }
+
     /// This build's region: one block per node a worker sits on, the region on
     /// a large-page boundary, each table inside its node's block, and one
     /// engine at a time holding it.
+    ///
+    /// `miri, ignore`: every reference to the region spans all of it, tens of
+    /// millions of entries even for one worker, and what miri does for each
+    /// such reference grows with the entries it spans, past the per-test
+    /// budget for any one of them; a run of this test takes about fourteen
+    /// minutes there. [`a_table_carved_twice_is_one_table_on_any_thread`]
+    /// keeps the sharing of a carved table under miri.
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn the_build_region_is_held_by_one_claim_at_a_time() {
         let _session = crate::serial_session();

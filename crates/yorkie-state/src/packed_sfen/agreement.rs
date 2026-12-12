@@ -80,9 +80,18 @@ const SEARCH_FIXTURES: [&str; 26] = [
 ];
 
 /// The fixture games: every search fixture's root followed by its moves and
-/// then its principal variation, as the root and the moves.
+/// then its principal variation, as the root and the moves. Under miri, the
+/// first six alone, one game from each position the fixtures are named for,
+/// each to at most its sixth move: the deeper searches from the same
+/// positions play more moves of the same kinds, and the one longer game, the
+/// sennichite one, walks both kings back and forth.
 pub(super) fn fixture_games() -> Vec<(Position, Vec<Move>)> {
-    SEARCH_FIXTURES
+    let (fixtures, plies) = if cfg!(miri) {
+        (&SEARCH_FIXTURES[..6], 6)
+    } else {
+        (&SEARCH_FIXTURES[..], usize::MAX)
+    };
+    fixtures
         .iter()
         .map(|text| {
             let json: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -91,7 +100,11 @@ pub(super) fn fixture_games() -> Vec<(Position, Vec<Move>)> {
             let mut line = Vec::new();
             let empty = Vec::new();
             let played = json["moves"].as_array().unwrap_or(&empty);
-            for usi in played.iter().chain(json["pv"].as_array().unwrap()) {
+            for usi in played
+                .iter()
+                .chain(json["pv"].as_array().unwrap())
+                .take(plies)
+            {
                 let m =
                     crate::move_::parse_usi_move(usi.as_str().unwrap().as_bytes(), &pos).unwrap();
                 pos.do_move(m);
@@ -108,21 +121,63 @@ pub(super) fn legal_moves(pos: &Position) -> Vec<Move> {
     out
 }
 
-/// Every position of a perft walk to `depth`, the root included.
-pub(super) fn perft_positions(root: &str, depth: u32) -> Vec<Position> {
-    fn walk(pos: &mut Position, depth: u32, out: &mut Vec<Position>) {
+/// What the encoders branch on in a move: whether it is a drop, whether the
+/// king moves, the side moving, whether it promotes, whether it captures and
+/// then whether the captured piece is promoted, and whether it moves towards
+/// the lower square index.
+pub(super) type MoveKind = (bool, bool, Color, bool, Option<bool>, bool);
+
+/// The legal moves a perft walk takes from `pos`: every one natively, and
+/// under miri each move of a kind not in `kinds` yet, which it adds. Moves of
+/// one kind differ only in the codes they edit and where those lie, so a walk
+/// that shares `kinds` across its roots takes every branch of the encoders
+/// the whole walk would.
+pub(super) fn walked_moves(pos: &Position, kinds: &mut Vec<MoveKind>) -> Vec<Move> {
+    let moves = legal_moves(pos);
+    if !cfg!(miri) {
+        return moves;
+    }
+    let mover = pos.side_to_move();
+    moves
+        .into_iter()
+        .filter(|&m| {
+            let kind = if m.is_drop() {
+                (true, false, mover, false, None, false)
+            } else {
+                (
+                    false,
+                    m.moved_piece_after().kind == PieceKind::King,
+                    mover,
+                    m.is_promote(),
+                    pos.board().get(m.to_sq()).map(|p| p.promoted),
+                    m.to_sq().index() < m.from_sq().index(),
+                )
+            };
+            let new = !kinds.contains(&kind);
+            if new {
+                kinds.push(kind);
+            }
+            new
+        })
+        .collect()
+}
+
+/// Every position of a perft walk to `depth`, the root included, along the
+/// moves [`walked_moves`] takes with `kinds`.
+pub(super) fn perft_positions(root: &str, depth: u32, kinds: &mut Vec<MoveKind>) -> Vec<Position> {
+    fn walk(pos: &mut Position, depth: u32, kinds: &mut Vec<MoveKind>, out: &mut Vec<Position>) {
         out.push(pos.clone());
         if depth == 0 {
             return;
         }
-        for m in legal_moves(pos) {
+        for m in walked_moves(pos, kinds) {
             let undo = pos.do_move(m);
-            walk(pos, depth - 1, out);
+            walk(pos, depth - 1, kinds, out);
             pos.undo_move(m, undo);
         }
     }
     let mut out = Vec::new();
-    walk(&mut parse_sfen(root).unwrap(), depth, &mut out);
+    walk(&mut parse_sfen(root).unwrap(), depth, kinds, &mut out);
     out
 }
 
@@ -216,8 +271,9 @@ fn assert_same(pos: &Position) {
 #[test]
 fn matches_the_bitwise_writer_on_perft_trees() {
     let depth = if cfg!(miri) { 1 } else { 2 };
+    let mut kinds = Vec::new();
     for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
-        for pos in perft_positions(root, depth) {
+        for pos in perft_positions(root, depth, &mut kinds) {
             assert_same(&pos);
             assert_eq!(sfen_pack(&pos), sfen_pack_bitwise(&pos).0);
         }

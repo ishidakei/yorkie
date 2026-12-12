@@ -1586,15 +1586,18 @@ mod static_table_tests {
     /// The first and last 4096 clusters: enough to show the storage was zero at
     /// process start, and that it really spans the clusters it was declared
     /// with — the far end of it is the part a byte count stated to the
-    /// assembler could get wrong. Short enough to finish under miri.
+    /// assembler could get wrong. Under miri, whose table is a plain static of
+    /// [`EXPECTED_CLUSTERS`] clusters, the first and last 512: every cluster
+    /// is read the same way, and the far end is still the last cluster.
     #[test]
     fn the_table_starts_empty_from_end_to_end() {
+        let edge = if cfg!(miri) { 512 } else { 4096 };
         let tt = TranspositionTable::shared();
         let edges = tt
             .clusters
             .iter()
-            .take(4096)
-            .chain(tt.clusters.iter().skip(CLUSTER_COUNT - 4096));
+            .take(edge)
+            .chain(tt.clusters.iter().skip(CLUSTER_COUNT - edge));
         for cluster in edges {
             for (slot, e) in cluster.entry.iter().enumerate() {
                 assert!(!e.is_occupied());

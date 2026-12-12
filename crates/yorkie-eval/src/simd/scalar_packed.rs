@@ -107,16 +107,16 @@ pub fn sub_add_features_tee(
 mod tests {
     use super::*;
     use crate::simd::scalar;
-    use crate::simd::scalar::tests::{DIFFS, Lanes};
+    use crate::simd::scalar::tests::{KERNEL_COLUMNS, Lanes, kernel_diffs};
     use crate::types::tests::PackedColumns;
 
     #[test]
     fn every_kernel_matches_the_16_bit_one_over_the_unpacked_weights() {
         let mut rng = Lanes(0x6a09_e667_f3bc_c908);
-        let wide = rng.weights(8);
+        let wide = rng.weights(KERNEL_COLUMNS);
         let columns = PackedColumns::from_wide(&wide);
         let packed = columns.view();
-        for &(added, removed) in DIFFS {
+        for &(added, removed) in kernel_diffs() {
             let src = rng.half();
             let mut expected = src;
             scalar::sub_features(&mut expected, &wide, removed);

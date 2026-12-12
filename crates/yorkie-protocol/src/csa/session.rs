@@ -812,8 +812,17 @@ END Game_Summary";
             ("#CHUDAN", "None, result: Chudan"),
             ("#SOMETHING_NEW\n#DRAW", "Some(Other), result: Draw"),
         ];
+        // Under miri, one case for each reason line and each result line: the
+        // rest pair a reason and a result two other cases read already.
+        let mut read = Vec::new();
+        let mut s = started();
         for (lines, want) in cases {
-            let mut s = started();
+            let mut ends = lines.lines().filter(|l| l.starts_with('#'));
+            let (reason, result) = (ends.next(), ends.next_back());
+            if cfg!(miri) && read.contains(&reason) && read.contains(&result) {
+                continue;
+            }
+            read.extend([reason, result]);
             run(&mut s, "+7776FU,T1");
             let steps = run(&mut s, lines);
             assert_eq!(
@@ -822,8 +831,11 @@ END Game_Summary";
                 "{lines}"
             );
             assert_eq!(s.phase(), Phase::Waiting, "{lines}");
-            // The next game is offered and read as usual.
+            // The next game is offered and read as usual, and is the one the
+            // next case ends.
             assert_eq!(run(&mut s, SUMMARY), [OFFERED], "{lines}");
+            s.agreed();
+            assert_eq!(run(&mut s, "START:test-game"), ["Started"], "{lines}");
         }
     }
 

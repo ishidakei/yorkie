@@ -2660,9 +2660,12 @@ mod tests {
                 RepetitionState::Draw,
             ),
         ];
+        // Under miri, the longest line is left out: each place is judged by
+        // the same walk, whose cost grows with the square of the line.
+        let places: &[usize] = if cfg!(miri) { &[0, 3] } else { &[0, 3, 12] };
         for (name, earlier, current, checks, verdict) in cases {
             // The earlier occurrence at the root, and further into the line.
-            for at in [0, 3, 12] {
+            for &at in places {
                 let len = at + 18;
                 let p = line_with(
                     len,
@@ -2842,14 +2845,20 @@ mod tests {
         let (mut p, moves) = twenty_ply_cycle();
         // Two laps: from the end of the first, every state recurs twenty plies
         // back, and the roots the check tries put that earlier occurrence on
-        // either side of the root in turn.
+        // either side of the root in turn. Under miri, the first lap and four
+        // plies of the second: the check of each state costs the square of
+        // the line, and the recurrences after the first four are found the
+        // same way.
+        let plies = if cfg!(miri) {
+            moves.len() + 4
+        } else {
+            2 * moves.len()
+        };
         let mut verdicts = Vec::new();
-        for _ in 0..2 {
-            for &m in &moves {
-                p.do_move(m);
-                assert_eq!(p.is_repetition(), RepetitionState::None);
-                verdicts.push(unlimited_verdict_for_every_root(&p));
-            }
+        for &m in moves.iter().cycle().take(plies) {
+            p.do_move(m);
+            assert_eq!(p.is_repetition(), RepetitionState::None);
+            verdicts.push(unlimited_verdict_for_every_root(&p));
         }
         assert!(
             verdicts[..19].iter().all(|&v| v == RepetitionState::None),

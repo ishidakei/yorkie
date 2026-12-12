@@ -1124,19 +1124,16 @@ mod tests {
             (with(b""), CsaError::MissingSideToMove),
             (b"PI55FU\n+\n".to_vec(), CsaError::PieceNotThere(*b"55")),
         ];
+        let start = Position::startpos();
         for (block, expected) in cases {
-            let mut pos = Position::startpos();
+            let mut pos = start.clone();
             assert_eq!(
                 parse_csa_position(&mut pos, &block),
                 Err(expected),
                 "{:?}",
                 String::from_utf8_lossy(&block)
             );
-            assert_eq!(
-                pos,
-                Position::startpos(),
-                "a refused block leaves pos alone"
-            );
+            assert_eq!(pos, start, "a refused block leaves pos alone");
             assert!(message(expected).starts_with(b"csa: "));
         }
     }
