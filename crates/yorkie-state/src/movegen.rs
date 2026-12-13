@@ -441,10 +441,9 @@ impl Position {
     pub(crate) fn legal_drop(&self, to: Square) -> bool {
         use crate::bitboard::{file_mask, king_attacks, pawn_attacks};
 
-        let board = self.board();
         let us = self.side_to_move();
         let them = us.flip();
-        let king = find_king(board, them);
+        let king = find_king(self.board(), them);
 
         debug_assert!(
             pawn_attacks(us, to).test(king),
@@ -452,11 +451,11 @@ impl Position {
         );
 
         // Undefended, so the king simply captures the pawn.
-        if !is_attacked_by(board, to, us) {
+        if !is_attacked_by(self.board(), to, us) {
             return true;
         }
 
-        let b = attackers_to_pawn(board, them, to);
+        let b = attackers_to_pawn(self.board(), them, to);
         let pinned = self.check_info().blockers(them);
 
         // A capture up the king's own file never leaves the pin ray, so an
@@ -467,11 +466,11 @@ impl Position {
 
         // The dropped pawn joins the occupancy, blocking rays that would
         // otherwise cover the king's escape ring.
-        let occ = board.occupied() ^ crate::bitboard::Bitboard::from_square(to);
-        let mut escape = king_attacks(them, king) & !board.pieces_color(them);
+        let occ = self.board().occupied() ^ crate::bitboard::Bitboard::from_square(to);
+        let mut escape = king_attacks(them, king) & !self.board().pieces_color(them);
         escape ^= crate::bitboard::Bitboard::from_square(to);
         for king_to in escape.squares() {
-            if attackers_bb_occ(board, king_to, us, occ).is_empty() {
+            if attackers_bb_occ(self.board(), king_to, us, occ).is_empty() {
                 return true;
             }
         }

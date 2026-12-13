@@ -440,24 +440,27 @@ impl Builder {
     }
 
     fn count(&mut self, kind: PieceKind, color: Color) -> Result<(), CsaError> {
-        let slot = if kind == PieceKind::King {
-            &mut self.kings[color.index()]
+        let placed = if kind == PieceKind::King {
+            self.kings[color.index()]
         } else {
-            &mut self.placed[kind.index()]
+            self.placed[kind.index()]
         };
-        if *slot >= SET[kind.index()] {
+        if placed >= SET[kind.index()] {
             return Err(CsaError::TooManyPieces);
         }
-        *slot += 1;
+        if kind == PieceKind::King {
+            self.kings[color.index()] += 1;
+        } else {
+            self.placed[kind.index()] += 1;
+        }
         Ok(())
     }
 
     fn place(&mut self, sq: Square, piece: Piece, field: [u8; 2]) -> Result<(), CsaError> {
-        let cell = &mut self.board[sq.index() as usize];
-        if cell.is_some() {
+        if self.board[sq.index() as usize].is_some() {
             return Err(CsaError::SquareOccupied(field));
         }
-        *cell = Some(piece);
+        self.board[sq.index() as usize] = Some(piece);
         self.count(piece.kind, piece.color)
     }
 
@@ -502,10 +505,9 @@ impl Builder {
             let sq = board_square(f, r).ok_or(CsaError::InvalidSquare(field))?;
             let code = [c0, c1];
             let (kind, promoted) = parse_piece_code(code).ok_or(CsaError::UnknownPiece(code))?;
-            let cell = &mut self.board[sq.index() as usize];
-            match *cell {
+            match self.board[sq.index() as usize] {
                 Some(p) if p.kind == kind && p.promoted == promoted => {
-                    *cell = None;
+                    self.board[sq.index() as usize] = None;
                     if kind == PieceKind::King {
                         self.kings[p.color.index()] -= 1;
                     } else {
@@ -589,7 +591,7 @@ impl Builder {
         pos.reset_empty();
         {
             let mut board = pos.board_mut();
-            for (i, &piece) in self.board.iter().enumerate() {
+            for (i, piece) in self.board.into_iter().enumerate() {
                 board.set(Square::from_index(i as u8).unwrap(), piece);
             }
         }

@@ -816,11 +816,10 @@ impl Position {
         injected_in_check: Option<bool>,
         injected_checkers: Option<Bitboard>,
     ) -> CheckInfo {
-        let board = self.board();
         let stm = self.side_to_move();
         let enemy = stm.flip();
-        let own_king = try_find_king(board, stm);
-        let enemy_king = try_find_king(board, enemy);
+        let own_king = try_find_king(self.board(), stm);
+        let enemy_king = try_find_king(self.board(), enemy);
 
         // checkSquares[pt]: an enemy-coloured `pt` piece placed on the enemy
         // king attacks exactly the squares from which a side-to-move `pt` piece
@@ -832,7 +831,7 @@ impl Position {
         // picker scores them before legality is tested; a ring here would give
         // such an illegal step the quiet score's check term and reorder the
         // partially sorted buffer away from the reference's.
-        let occ = board.occupied();
+        let occ = self.board().occupied();
         let mut check_squares = [Bitboard::EMPTY; CHECK_PATTERN_COUNT];
         if let Some(eks) = enemy_king {
             use crate::bitboard::{
@@ -862,8 +861,8 @@ impl Position {
 
         // `slider_blockers(c)` returns `(blockersForKing[c], pinners[~c])`, so
         // the pinners half from `slider_blockers(Black)` is `pinners[White]`.
-        let (blk_black, pin_white) = crate::see::slider_blockers(board, Color::Black);
-        let (blk_white, pin_black) = crate::see::slider_blockers(board, Color::White);
+        let (blk_black, pin_white) = crate::see::slider_blockers(self.board(), Color::Black);
+        let (blk_white, pin_black) = crate::see::slider_blockers(self.board(), Color::White);
         let mut blockers = [Bitboard::EMPTY; Color::COUNT];
         blockers[Color::Black.index()] = blk_black;
         blockers[Color::White.index()] = blk_white;
@@ -879,7 +878,7 @@ impl Position {
             Some(v) => {
                 #[cfg(debug_assertions)]
                 {
-                    let derived = own_king.is_some_and(|k| is_attacked_by(board, k, enemy));
+                    let derived = own_king.is_some_and(|k| is_attacked_by(self.board(), k, enemy));
                     debug_assert!(
                         !v || derived,
                         "injected in_check was set but the board shows no attacker \
@@ -888,7 +887,7 @@ impl Position {
                 }
                 v
             }
-            None => own_king.is_some_and(|k| is_attacked_by(board, k, enemy)),
+            None => own_king.is_some_and(|k| is_attacked_by(self.board(), k, enemy)),
         };
 
         // `checkersBB` is only meaningful when the side to move is in check.
@@ -897,7 +896,7 @@ impl Position {
             None => {
                 if in_check {
                     let oks = own_king.expect("in_check implies the side to move has a king");
-                    crate::movegen::attackers_bb(board, oks, enemy)
+                    crate::movegen::attackers_bb(self.board(), oks, enemy)
                 } else {
                     Bitboard::EMPTY
                 }
@@ -927,7 +926,6 @@ impl Position {
         mover: Color,
         parent: &CheckInfo,
     ) -> Bitboard {
-        let board = self.board();
         let to = m.to_sq();
 
         // Direct check: `{to}` iff the landed piece's type checks from `to`.
@@ -946,7 +944,7 @@ impl Position {
             && !aligned(eks, m.from_sq(), to)
         {
             let from = m.from_sq();
-            let occ = board.occupied();
+            let occ = self.board().occupied();
             let (df, dr) =
                 ray_dir(eks, from).expect("a blocker for the enemy king is aligned with it");
             // Orthogonal vs diagonal ray → rook- vs bishop-shaped slider.
@@ -955,7 +953,8 @@ impl Position {
             } else {
                 crate::bitboard::rook_attacks(eks, occ)
             };
-            checkers |= slider & crate::bitboard::ray_toward(eks, from) & board.pieces_color(mover);
+            checkers |=
+                slider & crate::bitboard::ray_toward(eks, from) & self.board().pieces_color(mover);
         }
 
         checkers
@@ -985,15 +984,14 @@ impl Position {
     /// probe move, never a real one — there is no king left to check and the
     /// result is `false`.
     pub fn gives_check(&self, m: Move) -> bool {
-        let ci = self.check_info();
         let to = m.to_sq();
 
-        if ci.enemy_king == Some(to) {
+        if self.check_info().enemy_king == Some(to) {
             return false;
         }
 
         // Direct check: a piece of the moved type, on `to`, attacks the king.
-        if ci.check_squares[check_pattern(m.moved_piece_after())].test(to) {
+        if self.check_info().check_squares[check_pattern(m.moved_piece_after())].test(to) {
             return true;
         }
 
@@ -1002,12 +1000,12 @@ impl Position {
         if m.is_drop() {
             return false;
         }
-        let Some(eks) = ci.enemy_king else {
+        let Some(eks) = self.check_info().enemy_king else {
             return false;
         };
         let from = m.from_sq();
         let enemy = self.side_to_move().flip();
-        ci.blockers[enemy.index()].test(from) && !aligned(eks, from, to)
+        self.check_info().blockers[enemy.index()].test(from) && !aligned(eks, from, to)
     }
 
     /// True iff `m` gives a **direct** check by the moved piece — the
@@ -1016,8 +1014,7 @@ impl Position {
     /// vacated from-square lay on the ray does not count, and discovered checks
     /// are not detected.
     pub fn gives_direct_check(&self, m: Move) -> bool {
-        let ci = self.check_info();
-        ci.check_squares[check_pattern(m.moved_piece_after())].test(m.to_sq())
+        self.check_info().check_squares[check_pattern(m.moved_piece_after())].test(m.to_sq())
     }
 
     /// Snapshot the cached `checkSquares` table by value into a
@@ -1053,15 +1050,11 @@ impl Position {
 
         // A board move exposes the king only by moving a sole slider-blocker
         // off its pin ray.
-        let (own_king, pinned) = {
-            let ci = self.check_info();
-            (ci.own_king, ci.blockers[us.index()])
-        };
         let from = m.from_sq();
-        let Some(oks) = own_king else {
+        let Some(oks) = self.check_info().own_king else {
             return false;
         };
-        !pinned.test(from) || aligned(oks, from, m.to_sq())
+        !self.check_info().blockers[us.index()].test(from) || aligned(oks, from, m.to_sq())
     }
 
     /// True iff playing `m` leaves the side to move's own king unattacked — a
@@ -1134,7 +1127,6 @@ impl Position {
         }
         let us = self.side_to_move();
         let to = m.to_sq();
-        let board = self.board();
 
         if m.is_drop() {
             let Some(pr) = m.dropped_piece_kind_checked() else {
@@ -1143,21 +1135,18 @@ impl Position {
             if m.moved_piece_after() != Piece::new(pr, us) {
                 return false;
             }
-            if board.get(to).is_some() || self.hand(us).count(pr) == 0 {
+            if self.board().get(to).is_some() || self.hand(us).count(pr) == 0 {
                 return false;
             }
             // In check: the drop must interpose on the single checker's ray;
             // double check rejects every drop.
-            let (in_check, checkers, own_king) = {
-                let ci = self.check_info();
-                (ci.in_check, ci.checkers, ci.own_king)
-            };
-            if in_check {
+            if self.check_info().in_check {
+                let checkers = self.check_info().checkers;
                 if checkers.popcount() != 1 {
                     return false;
                 }
                 let checksq = checkers.squares().next().unwrap();
-                let Some(oks) = own_king else {
+                let Some(oks) = self.check_info().own_king else {
                     return false;
                 };
                 if !between_set(checksq, oks).test(to) {
@@ -1170,14 +1159,14 @@ impl Position {
             return true;
         }
 
-        let pc = match board.get(m.from_sq()) {
+        let pc = match self.board().get(m.from_sq()) {
             Some(p) if p.color == us => p,
             _ => return false,
         };
-        if !attacks_bb(m.from_sq(), pc, board.occupied()).test(to) {
+        if !attacks_bb(m.from_sq(), pc, self.board().occupied()).test(to) {
             return false;
         }
-        if board.get(to).is_some_and(|t| t.color == us) {
+        if self.board().get(to).is_some_and(|t| t.color == us) {
             return false;
         }
 
@@ -1233,23 +1222,18 @@ impl Position {
         }
 
         // King moves fall through: their suicide check is [`Self::is_legal`]'s.
-        if pc.kind != PieceKind::King {
-            let (in_check, checkers, own_king) = {
-                let ci = self.check_info();
-                (ci.in_check, ci.checkers, ci.own_king)
+        if pc.kind != PieceKind::King && self.check_info().in_check {
+            let checkers = self.check_info().checkers;
+            if checkers.popcount() > 1 {
+                return false;
+            }
+            let checksq = checkers.squares().next().unwrap();
+            let Some(oks) = self.check_info().own_king else {
+                return false;
             };
-            if in_check {
-                if checkers.popcount() > 1 {
-                    return false;
-                }
-                let checksq = checkers.squares().next().unwrap();
-                let Some(oks) = own_king else {
-                    return false;
-                };
-                let target = between_set(checksq, oks) | Bitboard::from_square(checksq);
-                if !target.test(to) {
-                    return false;
-                }
+            let target = between_set(checksq, oks) | Bitboard::from_square(checksq);
+            if !target.test(to) {
+                return false;
             }
         }
 
@@ -1263,11 +1247,10 @@ impl Position {
     /// ([`Self::pawn_drop_is_uchifuzume`]), fired only when the dropped pawn
     /// would actually attack the enemy king.
     fn legal_pawn_drop(&self, us: Color, to: Square) -> bool {
-        let board = self.board();
         // Nifu: an own un-promoted pawn already stands on this file.
         for rank in 0..Square::RANKS {
             let sq = Square::new(to.file(), rank).unwrap();
-            if let Some(p) = board.get(sq)
+            if let Some(p) = self.board().get(sq)
                 && p.color == us
                 && p.kind == PieceKind::Pawn
                 && !p.promoted
@@ -1277,7 +1260,7 @@ impl Position {
         }
         // Uchifuzume: only possible when the dropped pawn checks the enemy king,
         // i.e. `to` is the unique square from which our pawn attacks that king.
-        if let Some(ek) = try_find_king(board, us.flip()) {
+        if let Some(ek) = try_find_king(self.board(), us.flip()) {
             // The range check is the whole bound, so the cast is cheaper here
             // than `checked_add_signed`'s overflow test.
             let dr: i16 = if us == Color::Black { 1 } else { -1 };
@@ -1296,14 +1279,13 @@ impl Position {
     /// (`generate_general<CAPTURES>`). No drops, and no non-capturing pawn
     /// promotion — that is `CAPTURES_PRO_PLUS`.
     pub fn generate_captures<const ALL: bool, S: MoveSink>(&self, out: &mut S) {
-        let board = self.board();
         let stm = self.side_to_move();
-        emit_group::<PawnG, ALL, _>(board, stm, Target::Captures, out);
-        emit_group::<LanceG, ALL, _>(board, stm, Target::Captures, out);
-        emit_group::<KnightG, ALL, _>(board, stm, Target::Captures, out);
-        emit_group::<SilverG, ALL, _>(board, stm, Target::Captures, out);
-        emit_group::<BishopRookG, ALL, _>(board, stm, Target::Captures, out);
-        emit_group::<GoldHdkG<true>, ALL, _>(board, stm, Target::Captures, out);
+        emit_group::<PawnG, ALL, _>(self.board(), stm, Target::Captures, out);
+        emit_group::<LanceG, ALL, _>(self.board(), stm, Target::Captures, out);
+        emit_group::<KnightG, ALL, _>(self.board(), stm, Target::Captures, out);
+        emit_group::<SilverG, ALL, _>(self.board(), stm, Target::Captures, out);
+        emit_group::<BishopRookG, ALL, _>(self.board(), stm, Target::Captures, out);
+        emit_group::<GoldHdkG<true>, ALL, _>(self.board(), stm, Target::Captures, out);
     }
 
     /// Append the pseudo-legal `QUIETS` candidates to `out`
@@ -1312,14 +1294,13 @@ impl Position {
     /// [`Position::generate_captures`], so the two generators partition the
     /// destinations with no overlap.
     pub fn generate_quiets<const ALL: bool, S: MoveSink>(&self, out: &mut S) {
-        let board = self.board();
         let stm = self.side_to_move();
-        emit_group::<PawnG, ALL, _>(board, stm, Target::Quiets, out);
-        emit_group::<LanceG, ALL, _>(board, stm, Target::Quiets, out);
-        emit_group::<KnightG, ALL, _>(board, stm, Target::Quiets, out);
-        emit_group::<SilverG, ALL, _>(board, stm, Target::Quiets, out);
-        emit_group::<BishopRookG, ALL, _>(board, stm, Target::Quiets, out);
-        emit_group::<GoldHdkG<true>, ALL, _>(board, stm, Target::Quiets, out);
+        emit_group::<PawnG, ALL, _>(self.board(), stm, Target::Quiets, out);
+        emit_group::<LanceG, ALL, _>(self.board(), stm, Target::Quiets, out);
+        emit_group::<KnightG, ALL, _>(self.board(), stm, Target::Quiets, out);
+        emit_group::<SilverG, ALL, _>(self.board(), stm, Target::Quiets, out);
+        emit_group::<BishopRookG, ALL, _>(self.board(), stm, Target::Quiets, out);
+        emit_group::<GoldHdkG<true>, ALL, _>(self.board(), stm, Target::Quiets, out);
         self.emit_drops(out);
     }
 
@@ -1330,21 +1311,17 @@ impl Position {
     ///
     /// **Entry contract:** the side to move is in check.
     pub fn generate_evasions<const ALL: bool, S: MoveSink>(&self, out: &mut S) {
-        let board = self.board();
         let stm = self.side_to_move();
 
-        let (ksq, checkers) = {
-            let ci = self.check_info();
-            debug_assert!(
-                ci.in_check,
-                "generate_evasions requires the side to move to be in check"
-            );
-            (ci.own_king, ci.checkers)
-        };
-        let Some(ksq) = ksq else {
+        debug_assert!(
+            self.check_info().in_check,
+            "generate_evasions requires the side to move to be in check"
+        );
+        let checkers = self.check_info().checkers;
+        let Some(ksq) = self.check_info().own_king else {
             return;
         };
-        let king = board.get(ksq).unwrap();
+        let king = self.board().get(ksq).unwrap();
 
         // sliderAttacks: the union of every checker's attack rays, so the king
         // cannot step onto a still-attacked square. Accumulated under the
@@ -1352,16 +1329,18 @@ impl Position {
         // ray stops at the king and the square directly behind it survives this
         // mask; that step is a suicide, which `is_legal` rejects anyway, leaving
         // both forms with the same legal king moves in the same order.
-        let occ = board.occupied();
+        let occ = self.board().occupied();
         let mut slider_attacks = Bitboard::empty();
         for checksq in checkers.squares() {
-            let cp = board
+            let cp = self
+                .board()
                 .get(checksq)
                 .expect("a checker square holds an enemy piece");
             slider_attacks |= attacks_bb(checksq, cp, occ);
         }
 
-        let king_targets = reachable(board, ksq, king, Target::BlockOrCapture) & !slider_attacks;
+        let king_targets =
+            reachable(self.board(), ksq, king, Target::BlockOrCapture) & !slider_attacks;
         for to in king_targets.squares() {
             push_plain(ksq, to, king, out);
         }
@@ -1379,13 +1358,37 @@ impl Position {
         let target2 = target1 | Bitboard::from_square(checksq); // + capture the checker
 
         // The gold group excludes the king, which was emitted above.
-        emit_group_masked::<PawnG, ALL, _>(board, stm, Target::BlockOrCapture, target2, out);
-        emit_group_masked::<LanceG, ALL, _>(board, stm, Target::BlockOrCapture, target2, out);
-        emit_group_masked::<KnightG, ALL, _>(board, stm, Target::BlockOrCapture, target2, out);
-        emit_group_masked::<SilverG, ALL, _>(board, stm, Target::BlockOrCapture, target2, out);
-        emit_group_masked::<BishopRookG, ALL, _>(board, stm, Target::BlockOrCapture, target2, out);
+        emit_group_masked::<PawnG, ALL, _>(self.board(), stm, Target::BlockOrCapture, target2, out);
+        emit_group_masked::<LanceG, ALL, _>(
+            self.board(),
+            stm,
+            Target::BlockOrCapture,
+            target2,
+            out,
+        );
+        emit_group_masked::<KnightG, ALL, _>(
+            self.board(),
+            stm,
+            Target::BlockOrCapture,
+            target2,
+            out,
+        );
+        emit_group_masked::<SilverG, ALL, _>(
+            self.board(),
+            stm,
+            Target::BlockOrCapture,
+            target2,
+            out,
+        );
+        emit_group_masked::<BishopRookG, ALL, _>(
+            self.board(),
+            stm,
+            Target::BlockOrCapture,
+            target2,
+            out,
+        );
         emit_group_masked::<GoldHdkG<false>, ALL, _>(
-            board,
+            self.board(),
             stm,
             Target::BlockOrCapture,
             target2,
@@ -1402,14 +1405,13 @@ impl Position {
     /// [`Position::generate_quiets`] would put every capture first and change
     /// which move the root search sees as its first legal one.
     pub fn generate_non_evasions<const ALL: bool, S: MoveSink>(&self, out: &mut S) {
-        let board = self.board();
         let stm = self.side_to_move();
-        emit_group::<PawnG, ALL, _>(board, stm, Target::BlockOrCapture, out);
-        emit_group::<LanceG, ALL, _>(board, stm, Target::BlockOrCapture, out);
-        emit_group::<KnightG, ALL, _>(board, stm, Target::BlockOrCapture, out);
-        emit_group::<SilverG, ALL, _>(board, stm, Target::BlockOrCapture, out);
-        emit_group::<BishopRookG, ALL, _>(board, stm, Target::BlockOrCapture, out);
-        emit_group::<GoldHdkG<true>, ALL, _>(board, stm, Target::BlockOrCapture, out);
+        emit_group::<PawnG, ALL, _>(self.board(), stm, Target::BlockOrCapture, out);
+        emit_group::<LanceG, ALL, _>(self.board(), stm, Target::BlockOrCapture, out);
+        emit_group::<KnightG, ALL, _>(self.board(), stm, Target::BlockOrCapture, out);
+        emit_group::<SilverG, ALL, _>(self.board(), stm, Target::BlockOrCapture, out);
+        emit_group::<BishopRookG, ALL, _>(self.board(), stm, Target::BlockOrCapture, out);
+        emit_group::<GoldHdkG<true>, ALL, _>(self.board(), stm, Target::BlockOrCapture, out);
         self.emit_drops(out);
     }
 
@@ -1456,28 +1458,26 @@ impl Position {
     fn emit_drops_masked<S: MoveSink>(&self, restrict: Bitboard, out: &mut S) {
         use crate::bitboard::rank_mask;
 
-        let board = self.board();
         let stm = self.side_to_move();
-        let hand = self.hand(stm);
 
-        let base = restrict & !board.occupied();
+        let base = restrict & !self.board().occupied();
 
         let (back_rank, second_rank): (u8, u8) = if stm == Color::Black { (0, 1) } else { (8, 7) };
 
         // Pawn drops: empty, not the last rank, not a nifu file, and not
         // uchifuzume. `is_legal` is uchifuzume-blind, so a pawn-drop-mate
         // emitted here would reach the caller as an illegal move.
-        if hand.count(PieceKind::Pawn) > 0 {
+        if self.hand(stm).count(PieceKind::Pawn) > 0 {
             // Nifu (二歩): a promoted pawn lives in the GOLD slot and does not
             // block its file.
-            let own_pawns = board.pieces_pattern(stm, crate::board::pat::PAWN);
+            let own_pawns = self.board().pieces_pattern(stm, crate::board::pat::PAWN);
             let mut pawn_target = base & crate::bitboard::pawn_drop_mask(stm, own_pawns);
 
             // A dropped pawn checks only the square directly ahead of it, so the
             // one square it could ever mate from is the one directly behind the
             // enemy king along our line of advance. Probing just that square
             // keeps uchifuzume at one mate probe per node.
-            let uchi_candidate = try_find_king(board, stm.flip()).and_then(|ek| {
+            let uchi_candidate = try_find_king(self.board(), stm.flip()).and_then(|ek| {
                 let dr: i16 = if stm == Color::Black { 1 } else { -1 };
                 let r = ek.rank() as i16 + dr;
                 if (0..Square::RANKS as i16).contains(&r) {
@@ -1506,7 +1506,7 @@ impl Position {
         let mut drops_buf = [PieceKind::Knight; DROP_ORDER.len()];
         let mut drops_len = 0usize;
         for &kind in &DROP_ORDER {
-            if hand.count(kind) > 0 {
+            if self.hand(stm).count(kind) > 0 {
                 drops_buf[drops_len] = kind;
                 drops_len += 1;
             }

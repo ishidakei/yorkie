@@ -292,7 +292,7 @@ impl<B: Backend> Tracker<B> {
     fn offset(&self, sq: u32) -> u32 {
         let m = bit(sq) - 1;
         let mut s = HEADER_BITS;
-        for (set, len) in self.len_sets.iter().zip(CLASS_LEN) {
+        for (set, len) in self.len_sets.into_iter().zip(CLASS_LEN) {
             s += (set & m).count_ones() * len;
         }
         s

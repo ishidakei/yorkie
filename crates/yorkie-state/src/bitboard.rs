@@ -1260,13 +1260,12 @@ fn ray_cut(o: [u64; 2], mask_lo: u64, mask_hi: u64) -> [u64; 2] {
     ))
 ))]
 fn bishop_attacks_64(s: usize, occ: Bitboard) -> Bitboard {
-    let m = &BISHOP_RAYS[s].p;
     let o = occ.p;
     let ro = cbyte_reverse(o);
-    let a = ray_cut(o, m[0], m[1]);
-    let b = ray_cut(o, m[2], m[3]);
-    let c = ray_cut(ro, m[4], m[5]);
-    let d = ray_cut(ro, m[6], m[7]);
+    let a = ray_cut(o, BISHOP_RAYS[s].p[0], BISHOP_RAYS[s].p[1]);
+    let b = ray_cut(o, BISHOP_RAYS[s].p[2], BISHOP_RAYS[s].p[3]);
+    let c = ray_cut(ro, BISHOP_RAYS[s].p[4], BISHOP_RAYS[s].p[5]);
+    let d = ray_cut(ro, BISHOP_RAYS[s].p[6], BISHOP_RAYS[s].p[7]);
     let down = cbyte_reverse([c[0] | d[0], c[1] | d[1]]);
     Bitboard {
         p: [a[0] | b[0] | down[0], a[1] | b[1] | down[1]],

@@ -217,13 +217,12 @@ impl Position {
     /// `m` need not be a capture, but SEE is only meaningful for one: a quiet
     /// move onto an empty square has victim value `0`.
     pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
-        let board = self.board();
         let drop = m.is_drop();
         let to = m.to_sq();
 
         // If the victim alone cannot reach the threshold even before any
         // recapture, fail fast.
-        let victim_value = match board.get(to) {
+        let victim_value = match self.board().get(to) {
             Some(p) => piece_value(p),
             None => 0,
         };
@@ -240,7 +239,7 @@ impl Position {
             piece_value(Piece::new(m.dropped_piece_kind(), mover))
         } else {
             piece_value(
-                board
+                self.board()
                     .get(m.from_sq())
                     .expect("see_ge: board move has no piece on `from`"),
             )
@@ -253,7 +252,7 @@ impl Position {
         // Clearing `from` reveals x-ray attackers behind the moving piece.
         // Clearing `to` follows the reference and changes nothing: a square
         // never blocks attacks to itself.
-        let mut occupied = board.occupied();
+        let mut occupied = self.board().occupied();
         occupied.clear(to);
         if !drop {
             occupied.clear(m.from_sq());
@@ -262,15 +261,10 @@ impl Position {
         // The cache stores exactly what `slider_blockers` computes:
         // `blockers(c) == slider_blockers(c).0` and
         // `pinners(~c) == slider_blockers(c).1`.
-        let (blockers_black, blockers_white, pinners_black, pinners_white) = {
-            let ci = self.check_info();
-            (
-                ci.blockers(Color::Black),
-                ci.blockers(Color::White),
-                ci.pinners(Color::Black),
-                ci.pinners(Color::White),
-            )
-        };
+        let blockers_black = self.check_info().blockers(Color::Black);
+        let blockers_white = self.check_info().blockers(Color::White);
+        let pinners_black = self.check_info().pinners(Color::Black);
+        let pinners_white = self.check_info().pinners(Color::White);
         let blockers_for_king = |c: Color| match c {
             Color::Black => blockers_black,
             Color::White => blockers_white,
@@ -284,7 +278,7 @@ impl Position {
         // Collected once, then maintained incrementally: `attackers &= occupied`
         // drops consumed pieces each iteration, and `reveal_sliders` adds the
         // sliders uncovered behind a consumed non-knight attacker.
-        let mut attackers = attackers_to_both(board, to, occupied);
+        let mut attackers = attackers_to_both(self.board(), to, occupied);
 
         let mut stm = mover;
         let mut res: i32 = 1;
@@ -292,7 +286,7 @@ impl Position {
         loop {
             stm = stm.flip();
             attackers &= occupied;
-            let mut stm_attackers = attackers & board.pieces_color(stm);
+            let mut stm_attackers = attackers & self.board().pieces_color(stm);
 
             // With no attacker left, stm cannot continue the exchange.
             if stm_attackers.is_empty() {
@@ -310,12 +304,12 @@ impl Position {
 
             res ^= 1;
 
-            let (bucket, lva_sq) = match least_valuable_attacker(board, stm_attackers, stm) {
+            let (bucket, lva_sq) = match least_valuable_attacker(self.board(), stm_attackers, stm) {
                 Some(c) => c,
                 None => {
                     // Only a king remains, and capturing with it loses the king
                     // if the opponent still attacks `to`.
-                    let opp_attackers = attackers & board.pieces_color(stm.flip());
+                    let opp_attackers = attackers & self.board().pieces_color(stm.flip());
                     let final_res = if !opp_attackers.is_empty() {
                         res ^ 1
                     } else {
@@ -333,7 +327,7 @@ impl Position {
             // Knights jump, so they uncover nothing.
             occupied.clear(lva_sq);
             if bucket != Bucket::Knight {
-                attackers |= reveal_sliders(board, to, lva_sq, occupied);
+                attackers |= reveal_sliders(self.board(), to, lva_sq, occupied);
             }
         }
 

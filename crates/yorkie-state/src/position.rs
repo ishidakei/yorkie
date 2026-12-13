@@ -805,9 +805,9 @@ impl Position {
         let mut count = 1;
         let mut dist: usize = 2;
         while dist.saturating_add(first) <= len
-            && let Some(state) = self.state_back(dist)
+            && let Some(matches) = self.state_back_matches(dist)
         {
-            if self.matches_current_state(state) {
+            if matches {
                 count += 1;
             }
             dist += 2;
@@ -836,15 +836,44 @@ impl Position {
         self.history[start..len].iter()
     }
 
-    /// The state exactly `dist` plies back from the current position, or `None`
-    /// if that reaches past the recorded root. The timeline is
+    /// Whether the state exactly `dist` plies back from the current position
+    /// is the current position ([`Self::matches_current_state`]), or `None` if
+    /// that reaches past the recorded root. The timeline is
     /// `[root, history[0], …, history[len - 1] == current]`.
-    fn state_back(&self, dist: usize) -> Option<&StateInfo> {
+    fn state_back_matches(&self, dist: usize) -> Option<bool> {
         let len = self.history.len();
         match len.cmp(&dist) {
             std::cmp::Ordering::Less => None,
-            std::cmp::Ordering::Equal => self.root.as_ref(),
-            std::cmp::Ordering::Greater => Some(&self.history[len - 1 - dist]),
+            std::cmp::Ordering::Equal => self.root.as_ref().map(|s| self.matches_current_state(s)),
+            std::cmp::Ordering::Greater => {
+                Some(self.matches_current_state(&self.history[len - 1 - dist]))
+            }
+        }
+    }
+
+    /// Whether the state exactly `dist` plies back, on the timeline of
+    /// [`Self::state_back_matches`], has the current board key; `false` past
+    /// the recorded root.
+    fn board_key_back_is_current(&self, dist: usize) -> bool {
+        let len = self.history.len();
+        match len.cmp(&dist) {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self
+                .root
+                .as_ref()
+                .is_some_and(|s| s.board_key == self.board_key),
+            std::cmp::Ordering::Greater => self.history[len - 1 - dist].board_key == self.board_key,
+        }
+    }
+
+    /// The hands of the state exactly `dist` plies back, on the timeline of
+    /// [`Self::state_back_matches`], or `None` past the recorded root.
+    fn hands_back(&self, dist: usize) -> Option<[Hand; Color::COUNT]> {
+        let len = self.history.len();
+        match len.cmp(&dist) {
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Equal => self.root.as_ref().map(|s| s.hands),
+            std::cmp::Ordering::Greater => Some(self.history[len - 1 - dist].hands),
         }
     }
 
@@ -910,10 +939,10 @@ impl Position {
             // No board copy is stored, so a `board_key` hit is trusted directly
             // and the stored hands then decide draw vs superior/inferior. This
             // inherits the reference's accepted hash-collision risk.
-            if let Some(prev) = self.state_back(i as usize)
-                && prev.board_key == self.board_key
+            if self.board_key_back_is_current(i as usize)
+                && let Some(prev_hands) = self.hands_back(i as usize)
             {
-                if prev.hands == self.hands {
+                if prev_hands == self.hands {
                     return if i <= cc_stm {
                         RepetitionState::Lose
                     } else if i <= cc_opp {
@@ -926,12 +955,12 @@ impl Position {
                 // alone: by piece conservation the opponent's hand moves
                 // oppositely. Neither dominating is a coincidental board match,
                 // and the walk goes on.
-                let cur_hand = &self.hands[stm.index()];
-                let prev_hand = &prev.hands[stm.index()];
-                if hand_is_equal_or_superior(cur_hand, prev_hand) {
+                if hand_is_equal_or_superior(&self.hands[stm.index()], &prev_hands[stm.index()]) {
                     return RepetitionState::Superior;
                 }
-                if INFERIOR && hand_is_equal_or_superior(prev_hand, cur_hand) {
+                if INFERIOR
+                    && hand_is_equal_or_superior(&prev_hands[stm.index()], &self.hands[stm.index()])
+                {
                     return RepetitionState::Inferior;
                 }
             }
@@ -1018,10 +1047,10 @@ impl Position {
 
         let mut i = 4i32;
         while i <= walk_end {
-            if let Some(prev) = self.state_back(i as usize)
-                && prev.board_key == self.board_key
+            if self.board_key_back_is_current(i as usize)
+                && let Some(prev_hands) = self.hands_back(i as usize)
             {
-                let verdict = self.classify_recurrence::<INFERIOR>(&prev.hands, i, cc_stm, cc_opp);
+                let verdict = self.classify_recurrence::<INFERIOR>(&prev_hands, i, cc_stm, cc_opp);
                 if verdict != RepetitionState::None {
                     return verdict;
                 }
@@ -1042,7 +1071,7 @@ impl Position {
                 if dist < 4 || dist % 2 != 0 {
                     continue;
                 }
-                let verdict = self.classify_recurrence::<INFERIOR>(hands, dist, cc_stm, cc_opp);
+                let verdict = self.classify_recurrence::<INFERIOR>(&hands, dist, cc_stm, cc_opp);
                 if verdict != RepetitionState::None {
                     return verdict;
                 }
@@ -1091,8 +1120,8 @@ impl Position {
         let mut dist = 0usize;
         // Every state the walk visits has the current side to move, the only
         // ones that can match: each move, null or not, flips it.
-        while let Some(state) = self.state_back(dist) {
-            if self.matches_current_state(state) {
+        while let Some(matches) = self.state_back_matches(dist) {
+            if matches {
                 occurrences += 1;
                 if occurrences == OCCURRENCES_TO_END {
                     let stm = self.side_to_move;
@@ -1157,9 +1186,9 @@ impl Position {
         let cc_opp = self.current_continuous_check(stm.flip());
         let mut i = 4i32;
         while i <= end {
-            if let Some(prev) = self.state_back(i as usize)
-                && prev.board_key == self.board_key
-                && match self.classify_recurrence::<true>(&prev.hands, i, cc_stm, cc_opp) {
+            if self.board_key_back_is_current(i as usize)
+                && let Some(prev_hands) = self.hands_back(i as usize)
+                && match self.classify_recurrence::<true>(&prev_hands, i, cc_stm, cc_opp) {
                     RepetitionState::None => false,
                     RepetitionState::Inferior => inferior,
                     _ => true,
@@ -1175,16 +1204,15 @@ impl Position {
     /// The board key and the hands of the state at `at` on the timeline
     /// `[root, history[0], …, history[len - 1]]`, the root being the current
     /// position itself before any move.
-    fn timeline_state(&self, at: usize) -> Option<(u64, &[Hand; Color::COUNT])> {
+    fn timeline_state(&self, at: usize) -> Option<(u64, [Hand; Color::COUNT])> {
         if self.history.is_empty() {
-            return (at == 0).then_some((self.board_key, &self.hands));
+            return (at == 0).then_some((self.board_key, self.hands));
         }
-        let state = if at == 0 {
-            self.root.as_ref()?
+        if at == 0 {
+            self.root.as_ref().map(|s| (s.board_key, s.hands))
         } else {
-            self.history.get(at - 1)?
-        };
-        Some((state.board_key, &state.hands))
+            self.history.get(at - 1).map(|s| (s.board_key, s.hands))
+        }
     }
 
     /// The verdict on an earlier state `dist` plies back whose board key is the
@@ -1209,12 +1237,11 @@ impl Position {
             };
         }
         let stm = self.side_to_move;
-        let cur_hand = &self.hands[stm.index()];
-        let prev_hand = &prev_hands[stm.index()];
-        if hand_is_equal_or_superior(cur_hand, prev_hand) {
+        if hand_is_equal_or_superior(&self.hands[stm.index()], &prev_hands[stm.index()]) {
             return RepetitionState::Superior;
         }
-        if INFERIOR && hand_is_equal_or_superior(prev_hand, cur_hand) {
+        if INFERIOR && hand_is_equal_or_superior(&prev_hands[stm.index()], &self.hands[stm.index()])
+        {
             return RepetitionState::Inferior;
         }
         RepetitionState::None
@@ -1285,7 +1312,7 @@ impl HistoryIndex {
             let slot = self.slot_of(key);
             let (_, newest) = self.slots[slot];
             self.states.push(IndexedState {
-                hands: *hands,
+                hands,
                 at: at as u32,
                 older: newest,
             });
@@ -1317,7 +1344,7 @@ impl HistoryIndex {
 
     /// The indexed states on `key`, newest first: each one's place on the
     /// timeline and its hands.
-    fn occurrences(&self, key: u64) -> impl Iterator<Item = (usize, &[Hand; Color::COUNT])> + '_ {
+    fn occurrences(&self, key: u64) -> impl Iterator<Item = (usize, [Hand; Color::COUNT])> + '_ {
         let mut next = if self.slots.is_empty() {
             0
         } else {
@@ -1325,9 +1352,11 @@ impl HistoryIndex {
             if k == key { newest } else { 0 }
         };
         std::iter::from_fn(move || {
-            let state = self.states.get(next.checked_sub(1)? as usize)?;
-            next = state.older;
-            Some((state.at as usize, &state.hands))
+            // Every link was pushed before the state that names it, so `at`
+            // indexes a state the index holds.
+            let at = next.checked_sub(1)? as usize;
+            next = self.states[at].older;
+            Some((self.states[at].at as usize, self.states[at].hands))
         })
     }
 }
