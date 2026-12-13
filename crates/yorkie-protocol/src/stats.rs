@@ -29,10 +29,6 @@
 //! nothing on this path reaches the heap.
 
 use std::io::Write;
-#[cfg(feature = "dupstats")]
-use std::sync::Mutex;
-#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use yorkie_search::WorkerResult;
@@ -281,15 +277,39 @@ impl Spread {
         spread
     }
 
-    fn add(&mut self, other: &Self) {
-        self.searches += other.searches;
-        self.workers += other.workers;
-        self.behind += other.behind;
-        for (mine, theirs) in self.behind_hist.iter_mut().zip(other.behind_hist) {
-            *mine += theirs;
-        }
-        self.stopped += other.stopped;
-        self.root_moves += other.root_moves;
+    /// How many counts a value holds.
+    const WORDS: usize = 9;
+
+    /// Every count, in the order [`Self::words_mut`] gives them in.
+    fn words(&self) -> [u64; Self::WORDS] {
+        let [h0, h1, h2, h3] = self.behind_hist;
+        [
+            self.searches,
+            self.workers,
+            self.behind,
+            h0,
+            h1,
+            h2,
+            h3,
+            self.stopped,
+            self.root_moves,
+        ]
+    }
+
+    /// Every count, writable, in the order [`Self::words`] reads them in.
+    fn words_mut(&mut self) -> [&mut u64; Self::WORDS] {
+        let [h0, h1, h2, h3] = &mut self.behind_hist;
+        [
+            &mut self.searches,
+            &mut self.workers,
+            &mut self.behind,
+            h0,
+            h1,
+            h2,
+            h3,
+            &mut self.stopped,
+            &mut self.root_moves,
+        ]
     }
 
     /// The items the statistics line writes after the duplication counts, in
@@ -303,13 +323,6 @@ impl Spread {
             self.root_moves,
         ]
     }
-}
-
-/// The duplication counts and the spread of an interval, as they stand.
-#[cfg(feature = "dupstats")]
-struct DupTally {
-    dup: DupCounts,
-    spread: Spread,
 }
 
 /// [`SearchCounts`] as they stand, one sum per item.
@@ -332,10 +345,13 @@ struct Tally {
     defer_tt_cuts: AtomicU64,
     #[cfg(lazy_smp_defer)]
     defer_entries: AtomicU64,
-    /// Too many counts for one atomic each, and added once per worker per
-    /// search, so a lock costs nothing that matters.
+    /// [`DupCounts`], one atomic to each of its counts, in [`DupCounts::words`]
+    /// order.
     #[cfg(feature = "dupstats")]
-    dup: Mutex<DupTally>,
+    dup: [AtomicU64; DupCounts::WORDS],
+    /// [`Spread`], one atomic to each of its counts, in `Spread::words` order.
+    #[cfg(feature = "dupstats")]
+    spread: [AtomicU64; Spread::WORDS],
 }
 
 impl Tally {
@@ -359,17 +375,9 @@ impl Tally {
             #[cfg(lazy_smp_defer)]
             defer_entries: AtomicU64::new(0),
             #[cfg(feature = "dupstats")]
-            dup: Mutex::new(DupTally {
-                dup: DupCounts::ZERO,
-                spread: Spread {
-                    searches: 0,
-                    workers: 0,
-                    behind: 0,
-                    behind_hist: [0; 4],
-                    stopped: 0,
-                    root_moves: 0,
-                },
-            }),
+            dup: [const { AtomicU64::new(0) }; DupCounts::WORDS],
+            #[cfg(feature = "dupstats")]
+            spread: [const { AtomicU64::new(0) }; Spread::WORDS],
         }
     }
 
@@ -397,27 +405,30 @@ impl Tally {
                 .fetch_add(r.defer.entries, Ordering::Relaxed);
         }
         #[cfg(feature = "dupstats")]
-        self.dup_tally().dup.add(&r.dup);
-    }
-
-    #[cfg(feature = "dupstats")]
-    fn dup_tally(&self) -> std::sync::MutexGuard<'_, DupTally> {
-        self.dup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        for (sum, n) in self.dup.iter().zip(r.dup.words()) {
+            sum.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     #[cfg(feature = "dupstats")]
     fn add_spread(&self, spread: &Spread) {
-        self.dup_tally().spread.add(spread);
+        for (sum, n) in self.spread.iter().zip(spread.words()) {
+            sum.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     fn take(&self) -> SearchCounts {
         #[cfg(feature = "dupstats")]
         let (dup, spread) = {
-            let mut tally = self.dup_tally();
-            let dup = std::mem::take(&mut tally.dup);
-            (dup, std::mem::take(&mut tally.spread))
+            let mut dup = DupCounts::ZERO;
+            for (n, sum) in dup.words_mut().zip(&self.dup) {
+                *n = sum.swap(0, Ordering::Relaxed);
+            }
+            let mut spread = Spread::default();
+            for (n, sum) in spread.words_mut().into_iter().zip(&self.spread) {
+                *n = sum.swap(0, Ordering::Relaxed);
+            }
+            (dup, spread)
         };
         SearchCounts {
             nodes: self.nodes.swap(0, Ordering::Relaxed),
@@ -491,55 +502,6 @@ pub(crate) fn add_spread(results: &[WorkerResult]) {
 pub(crate) struct BenchWorker {
     pub(crate) timeline: Box<Timeline>,
     pub(crate) node_hist: Box<NodeHist>,
-}
-
-/// The timelines and node histograms of every worker of every search of the
-/// `bench` run in progress, in the order the searches ended; `None` while no
-/// run is.
-#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-static BENCH_TIMELINES: Mutex<Option<Vec<BenchWorker>>> = Mutex::new(None);
-
-/// Keep the timelines and node histograms of the workers of one finished
-/// search, `results` holding every one of them, when a `bench` run is in
-/// progress.
-#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-pub(crate) fn add_timelines(results: &[WorkerResult]) {
-    let mut held = BENCH_TIMELINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(kept) = held.as_mut() {
-        kept.extend(results.iter().map(|r| BenchWorker {
-            timeline: r.timeline.clone(),
-            node_hist: r.node_hist.clone(),
-        }));
-    }
-}
-
-/// Start keeping the timelines of a `bench` run's searches.
-#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-pub(crate) fn start_bench_timelines() {
-    *BENCH_TIMELINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
-}
-
-/// The workers kept since the run started or since the last take.
-#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-pub(crate) fn take_bench_timelines() -> Vec<BenchWorker> {
-    BENCH_TIMELINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_mut()
-        .map(std::mem::take)
-        .unwrap_or_default()
-}
-
-/// Stop keeping timelines: the `bench` run is over.
-#[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-pub(crate) fn stop_bench_timelines() {
-    *BENCH_TIMELINES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// The widest `iter` line body: the lead, every key and a 20-digit value for

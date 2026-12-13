@@ -123,11 +123,19 @@ impl UsiOutput for Transcript {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The PV lines the main worker writes while it searches go into the same
-    /// transcript, in the order they are written.
+    /// The main worker keeps the PV lines it writes while it searches in a
+    /// buffer of its own; they join the transcript when its search is over,
+    /// before the lines that end the search.
     #[cfg(feature = "verbose2")]
     fn pv_out(&self) -> yorkie_search::PvOut {
-        yorkie_search::PvOut::Memory(Arc::clone(&self.0))
+        yorkie_search::PvOut::Memory(Vec::new())
+    }
+
+    #[cfg(feature = "verbose2")]
+    fn pv_written(&self, out: yorkie_search::PvOut) {
+        if let yorkie_search::PvOut::Memory(kept) = out {
+            self.lock().extend_from_slice(&kept);
+        }
     }
 }
 

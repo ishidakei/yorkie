@@ -158,6 +158,13 @@ fn stores(dup: &DupCounts) -> u64 {
     StoreKind::ALL.iter().map(|k| dup.stores_of(*k)).sum()
 }
 
+/// Add `dup` into `total`, count by count.
+fn add(total: &mut DupCounts, dup: &DupCounts) {
+    for (n, w) in total.words_mut().zip(dup.words()) {
+        *n += w;
+    }
+}
+
 /// Check the timeline of a worker that completed `completed` iterations and,
 /// when `stopped`, was stopped inside the next one: one completed record per
 /// depth from 1, then the stopped one marked not completed, at times that never
@@ -244,7 +251,7 @@ fn one_worker_matches_the_fixtures_and_sees_no_other_worker() {
         );
         assert_eq!(other_worker_counts(&result.dup), [0; 7], "{name}");
         check_sums(&result.dup, name);
-        total.add(&result.dup);
+        add(&mut total, &result.dup);
         assert_eq!(result.stopped_on, None, "{name}: ran to its depth");
         check_timeline(&result, fixture.depth, false, name);
         for it in result.timeline.iterations() {
@@ -317,7 +324,7 @@ fn two_workers_finish_the_fixtures_and_find_each_others_work() {
         let results = two_workers(net, &pos, fixture.depth, SearchControl::default);
         for r in &results {
             assert_eq!(r.completed_depth, fixture.depth, "{name}");
-            total.add(&r.dup);
+            add(&mut total, &r.dup);
             check_sums(&r.dup, name);
             check_timeline(r, fixture.depth, false, name);
         }

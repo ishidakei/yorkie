@@ -109,13 +109,13 @@ yorkie-eval = { path = "../yorkie-eval", features = ["source-network"] }
 # and keeps the last first line for the comment on the client's move. Off by
 # default.
 #
-# `capture` adds the in-memory variants of those two destinations, which the
-# tests of this crate's dependents read back: a USI session's PV lines kept
-# with the rest of its transcript, and the CSA client's log. Those tests turn
-# it on through their dev-dependencies; nothing a release build compiles turns
-# it on, and a build that has it still writes where the protocol says unless a
-# test hands the sink a buffer. This crate's own tests reach the same variants
-# without it. Off by default.
+# `capture` adds a USI sink that keeps its PV lines in memory rather than
+# writing them, and hands them back once the search is over, so that the tests
+# of this crate's dependents can put them in a session's transcript with the
+# rest of its lines. Those tests turn it on through their dev-dependencies;
+# nothing a release build compiles turns it on, and a build that has it still
+# writes where the protocol says unless a test asks the sink to keep its lines.
+# This crate's own tests reach the same sink without it. Off by default.
 [features]
 capture = []
 csa = []

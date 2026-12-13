@@ -19,6 +19,7 @@ pub mod csa;
 pub mod engine;
 #[cfg(not(feature = "csa"))]
 pub mod formatter;
+pub(crate) mod futex;
 pub(crate) mod node_block;
 #[cfg(not(feature = "csa"))]
 pub mod parser;
@@ -110,10 +111,18 @@ impl UsiOutput for Buffer {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The PV lines go into the same buffer, in the order they are written.
+    /// The main worker keeps its PV lines in a buffer of its own while it
+    /// searches; they join this one when the search is over.
     #[cfg(feature = "verbose2")]
     fn pv_out(&self) -> yorkie_search::PvOut {
-        yorkie_search::PvOut::Memory(std::sync::Arc::clone(&self.0))
+        yorkie_search::PvOut::Memory(Vec::new())
+    }
+
+    #[cfg(feature = "verbose2")]
+    fn pv_written(&self, out: yorkie_search::PvOut) {
+        if let yorkie_search::PvOut::Memory(kept) = out {
+            self.lock().extend_from_slice(&kept);
+        }
     }
 }
 

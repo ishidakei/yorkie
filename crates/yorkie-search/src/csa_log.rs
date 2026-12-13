@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
-use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,17 +60,19 @@ impl Log {
         let len = out.len().min(LOG_LINE_BYTES - 1);
         bytes[len] = b'\n';
         let line = &bytes[..=len];
-        // One write per line, so lines the two threads log never interleave.
-        let _ = match self.0.load(Ordering::Acquire) {
-            NO_FILE => io::stderr().lock().write_all(line),
-            raw => {
-                // SAFETY: `raw` is the descriptor `to_file` took over from its
-                // `File`, which nothing closes: the `File` made here is never
-                // dropped.
-                let file = ManuallyDrop::new(unsafe { File::from_raw_fd(raw) });
-                (&*file).write_all(line)
-            }
+        // One write per line, straight to the descriptor, so lines the two
+        // threads log never interleave and neither waits for the other: a
+        // line fits in what the kernel writes whole to a file opened for
+        // appending, or to a pipe.
+        let raw = match self.0.load(Ordering::Acquire) {
+            NO_FILE => io::stderr().as_raw_fd(),
+            raw => raw,
         };
+        // SAFETY: `raw` is standard error, or the descriptor `to_file` took
+        // over from its `File`; nothing closes either, and the `File` made here
+        // is never dropped.
+        let file = ManuallyDrop::new(unsafe { File::from_raw_fd(raw) });
+        let _ = (&*file).write_all(line);
     }
 
     /// A note of the client's own.

@@ -16,19 +16,19 @@
 //! the type is known when the binary is, every call is a direct one, and nothing
 //! on the game path is dispatched through a pointer.
 
+use std::cell::UnsafeCell;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
+use std::mem::MaybeUninit;
 #[cfg(feature = "verbose2")]
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(low_priority_worker)]
-use std::sync::TryLockError;
-#[cfg(low_priority_worker)]
 use std::sync::atomic::AtomicI32;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 // The engine waits on a clock in two places: the hold of a `go infinite` reply,
 // a clause that arrives with `verbose2`, and the bounded wait for a
@@ -69,6 +69,7 @@ use yorkie_storage::{Book, TranspositionTable, Value, YorkieBook, YorkieBookErro
 use yorkie_storage::clear_alloc_count;
 
 use crate::config::{self, with_eval_network};
+use crate::futex;
 use crate::node_block::NodeClaim;
 use crate::settings::PONDER_ROOT_WIDTH;
 #[cfg(feature = "random")]
@@ -510,12 +511,6 @@ static LOW_STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(low_priority_worker)]
 const LATE_HELPER_WAIT: Duration = Duration::from_millis(5);
 
-/// How often a coordinator looks at the low-priority helper's slot while it
-/// waits for it. It polls rather than blocks, so that a helper descheduled
-/// while it holds its slot's lock cannot hold the coordinator with it.
-#[cfg(low_priority_worker)]
-const LATE_HELPER_POLL: Duration = Duration::from_micros(100);
-
 /// What the low-priority helper made of lowering its own priority: still
 /// [`LOWERING_PENDING`], [`LOWERED`], or the `errno` of the refusal (`-1` when
 /// the platform has no per-thread priority).
@@ -846,9 +841,11 @@ pub trait EngineSink: Clone + Send + 'static {
 
     /// The main worker's search is over, and `sink` holds what it wrote. The
     /// CSA client takes from it the line the comment on its move is composed
-    /// from; it is called before [`Self::pv_block`] and [`Self::reply`].
-    #[cfg(all(feature = "verbose2", feature = "csa"))]
-    fn searched(&self, sink: &PvSink);
+    /// from, and the USI engine hands back to its output whatever the sink
+    /// kept rather than wrote; it is called before [`Self::pv_block`] and
+    /// [`Self::reply`].
+    #[cfg(feature = "verbose2")]
+    fn searched(&self, sink: PvSink);
 }
 
 /// The engine: the position, the pool, the search and everything they need,
@@ -2397,12 +2394,15 @@ impl<P: EngineSink> Engine<P> {
     ///
     /// `stop_first`, in a `dupstats` build, ends each search when the first of
     /// its workers finishes rather than when the main one does, and reports
-    /// that worker's result.
+    /// that worker's result. A `dupstats` build also appends to `timelines`
+    /// what each worker of the search kept of it: when it finished each
+    /// iteration, and where its nodes were.
     #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-    pub fn bench_run_one(
+    pub(crate) fn bench_run_one(
         &mut self,
         params: GoParams,
         #[cfg(feature = "dupstats")] stop_first: bool,
+        #[cfg(feature = "dupstats")] timelines: &mut Vec<crate::stats::BenchWorker>,
     ) -> Option<u64> {
         // The measurement command is `verbose3`, so the PV interval it disables
         // always exists. A measurement position is answered and left: a search
@@ -2415,6 +2415,15 @@ impl<P: EngineSink> Engine<P> {
         // Return the session state the job borrowed (the async path reclaims
         // this on join; here we hand it straight back). Bench uses fixed
         // depth / nodes / movetime, so `time_state` is irrelevant to it.
+        #[cfg(feature = "dupstats")]
+        if outcome.searched {
+            timelines.extend(outcome.vote_buffers.results.iter().map(|r| {
+                crate::stats::BenchWorker {
+                    timeline: r.timeline.clone(),
+                    node_hist: r.node_hist.clone(),
+                }
+            }));
+        }
         self.histories = Some(outcome.histories);
         self.vote_buffers = Some(outcome.vote_buffers);
         Some(outcome.nodes)
@@ -2732,42 +2741,69 @@ struct HelperJob {
     first_finish: bool,
 }
 
-/// The state of one helper's coordination slot. The coordinator drives
-/// `Parked → Assigned` (dispatch) and `Finished → Parked` (collect); the helper
-/// thread drives `Assigned → Running → Finished`. The pool sets `Exit` (only
-/// ever over `Parked`, since every teardown path first joins the coordinator,
-/// which returns every helper to `Parked`).
-///
-/// `Finished` holds the result inline: a slot is written once per helper per
-/// search, and boxing the result would put a heap allocation on that path in
-/// every build. Only a build carrying the most per-worker counts makes the
-/// variant large enough for the lint, so it is allowed rather than expected.
-#[cfg_attr(lazy_smp_defer, allow(clippy::large_enum_variant))]
-enum SlotState {
-    /// Idle, waiting for a job.
-    Parked,
-    /// A job the coordinator posted, not yet picked up. Boxed: a `HelperJob` is
-    /// large (a full root position), so keeping it behind a pointer keeps every
-    /// other `SlotState` variant small.
-    Assigned(Box<HelperJob>),
-    /// The helper took the job and is searching.
-    Running,
-    /// The helper finished; the coordinator has not yet collected the result.
-    Finished(WorkerResult),
-    /// The pool asked the helper thread to exit.
-    Exit,
-}
+/// A helper slot's state: idle, waiting for a job. Zero, so that the slots
+/// start in it and lie in zeroed static storage.
+const SLOT_PARKED: u32 = 0;
+/// A job the coordinator posted, not yet picked up.
+const SLOT_ASSIGNED: u32 = 1;
+/// The helper took the job and is searching.
+const SLOT_RUNNING: u32 = 2;
+/// The helper finished; the coordinator has not yet collected the result.
+const SLOT_FINISHED: u32 = 3;
+/// The pool asked the helper thread to exit.
+const SLOT_EXIT: u32 = 4;
 
-/// One persistent helper's coordination slot: a [`SlotState`] behind a mutex and
-/// a condvar both the coordinator and the helper wait on.
+/// One persistent helper's coordination slot: a state word, and the job and
+/// the result the two sides hand each other through it.
+///
+/// Two threads share a slot: the helper parked on it, and the coordinator —
+/// the thread running a search's main worker, and between searches the
+/// session's thread, the two handing that role to each other by the search
+/// thread's spawn and join. Which of them owns the two cells is said by the
+/// state alone, and each transition is made by one side, after it has written
+/// what it hands over:
+///
+/// - `PARKED → ASSIGNED`, by the coordinator, once it has written `job`: the
+///   job becomes the helper's.
+/// - `ASSIGNED → RUNNING`, by the helper, a compare-and-swap after which it
+///   moves the job out of `job`.
+/// - `ASSIGNED → PARKED`, by the coordinator, a compare-and-swap after which
+///   it drops the job (`low_priority_worker` only: a job the helper did not
+///   pick up in time is taken back). Of the two compare-and-swaps out of
+///   `ASSIGNED` exactly one succeeds, so the job is taken once.
+/// - `RUNNING → FINISHED`, by the helper, once it has written `result`: the
+///   result becomes the coordinator's.
+/// - `FINISHED → PARKED`, by the coordinator, once it has moved the result
+///   out (or dropped it, when nobody is waiting for it any more).
+/// - `PARKED → EXIT`, by the coordinator when the pool is torn down.
+///
+/// So `job` holds a value exactly while the state is `ASSIGNED`, and `result`
+/// exactly while it is `FINISHED`. The store that hands a cell over is a
+/// release and the load or compare-and-swap that takes it an acquire, so the
+/// cell's contents are seen whole. The pool sets `EXIT` only over `PARKED`:
+/// every teardown path first joins the coordinator, which collects every
+/// full-priority helper, and settles the low-priority one.
+///
+/// Waiting is on the state word itself, through the futex: the helper sleeps
+/// while the word is `PARKED` or `FINISHED`, the coordinator while it is
+/// `ASSIGNED` or `RUNNING`, and every transition the other side sleeps on is
+/// followed by a wake of the word. A wait names the value its caller saw and
+/// sleeps only while the word still holds it, so no wake can be lost between
+/// a look and a sleep.
 ///
 /// The slots are the session's, like its flags: [`HELPER_SLOTS`] holds one per
 /// helper a pool can have, and a pool of `n` workers runs its helpers on the
 /// first `n − 1`.
 struct HelperSlot {
-    state: Mutex<SlotState>,
-    cv: Condvar,
+    state: AtomicU32,
+    job: UnsafeCell<MaybeUninit<HelperJob>>,
+    result: UnsafeCell<MaybeUninit<WorkerResult>>,
 }
+
+// SAFETY: the two cells are only ever touched by the side the state word gives
+// them to, as `HelperSlot` sets out, and what they hold (`HelperJob`,
+// `WorkerResult`) may be moved between threads.
+unsafe impl Sync for HelperSlot {}
 
 /// The helper slots of every pool this process builds, worker `h + 1` parked on
 /// slot `h`.
@@ -2777,31 +2813,20 @@ static HELPER_SLOTS: [HelperSlot; POOL_CAPACITY - 1] =
 impl HelperSlot {
     const fn new() -> Self {
         HelperSlot {
-            state: Mutex::new(SlotState::Parked),
-            cv: Condvar::new(),
+            state: AtomicU32::new(SLOT_PARKED),
+            job: UnsafeCell::new(MaybeUninit::uninit()),
+            result: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, SlotState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The slot's lock if it is free right now, without waiting for it: the
-    /// helper holds it only for a moment, but a helper the scheduler takes off
-    /// its CPU in that moment holds it until it runs again.
-    #[cfg(low_priority_worker)]
-    fn try_lock(&self) -> Option<MutexGuard<'_, SlotState>> {
-        match self.state.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// Post a search job to a parked helper and wake it.
+    /// Post a search job to a helper whose slot the coordinator holds (parked,
+    /// or finished with a result already taken or dropped) and wake it.
     fn assign(&self, job: HelperJob) {
-        *self.lock() = SlotState::Assigned(Box::new(job));
-        self.cv.notify_all();
+        // SAFETY: the state is `PARKED` or `FINISHED` and its result gone, so
+        // `job` is the coordinator's and empty.
+        unsafe { (*self.job.get()).write(job) };
+        self.state.store(SLOT_ASSIGNED, Ordering::Release);
+        futex::wake_all(&self.state);
     }
 
     /// Post the job `job` builds if the helper is free to take one now, without
@@ -2809,25 +2834,25 @@ impl HelperSlot {
     ///
     /// A helper is free when it is parked, or finished with a job whose result
     /// nobody collected — a search that has already replied without it, whose
-    /// result is dropped here. A helper still searching, or whose slot is
-    /// locked, is left out of the search this job is for, and `job` is not
-    /// called.
+    /// result is dropped here. A helper still searching is left out of the
+    /// search this job is for, and `job` is not called.
     #[cfg(low_priority_worker)]
     fn try_assign(&self, job: impl FnOnce() -> HelperJob) -> bool {
-        let Some(mut st) = self.try_lock() else {
-            return false;
-        };
-        if !matches!(&*st, SlotState::Parked | SlotState::Finished(_)) {
-            return false;
+        match self.state.load(Ordering::Acquire) {
+            SLOT_PARKED => {}
+            SLOT_FINISHED => {
+                // SAFETY: `FINISHED`: the helper wrote `result` before the
+                // store this load saw, and only the coordinator leaves the state.
+                unsafe { (*self.result.get()).assume_init_drop() };
+            }
+            _ => return false,
         }
-        *st = SlotState::Assigned(Box::new(job()));
-        drop(st);
-        self.cv.notify_all();
+        self.assign(job());
         true
     }
 
     /// Take the helper's result if it arrives by `deadline`, and return the slot
-    /// to `Parked`; `None` if it does not.
+    /// to `PARKED`; `None` if it does not.
     ///
     /// A late helper's slot is left as it is, to be settled by whoever next
     /// needs it ([`Self::try_assign`], [`Self::settle`]). The one exception is a
@@ -2836,64 +2861,140 @@ impl HelperSlot {
     #[cfg(low_priority_worker)]
     fn collect_by(&self, deadline: Instant) -> Option<WorkerResult> {
         loop {
-            let now = Instant::now();
-            if let Some(mut st) = self.try_lock() {
-                match &*st {
-                    SlotState::Finished(_) => {
-                        let SlotState::Finished(r) = std::mem::replace(&mut *st, SlotState::Parked)
-                        else {
-                            unreachable!("the slot was just seen Finished");
-                        };
-                        return Some(r);
-                    }
-                    SlotState::Assigned(_) if now >= deadline => {
-                        *st = SlotState::Parked;
-                        return None;
-                    }
-                    _ => {}
-                }
+            let seen = self.state.load(Ordering::Acquire);
+            if seen == SLOT_FINISHED {
+                return Some(self.take_result());
             }
+            let now = Instant::now();
             if now >= deadline {
+                if seen == SLOT_ASSIGNED {
+                    self.take_back();
+                }
                 return None;
             }
-            std::thread::sleep(LATE_HELPER_POLL.min(deadline - now));
+            futex::wait_for(&self.state, seen, deadline - now);
         }
     }
 
+    /// Take back a job the helper has not picked up, if it still has not, and
+    /// drop it.
+    #[cfg(low_priority_worker)]
+    fn take_back(&self) -> bool {
+        let taken = self
+            .state
+            .compare_exchange(
+                SLOT_ASSIGNED,
+                SLOT_PARKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if taken {
+            // SAFETY: this compare-and-swap, not the helper's, left `ASSIGNED`,
+            // so the job the coordinator wrote is still in `job`, and nobody
+            // else will take it.
+            unsafe { (*self.job.get()).assume_init_drop() };
+        }
+        taken
+    }
+
     /// Wait for as long as it takes until the helper is searching nothing, drop
-    /// whatever result it left, and leave the slot `Parked` (or `Exit`, if it
-    /// is already that).
+    /// whatever job or result it left, and leave the slot `PARKED` (or `EXIT`,
+    /// if it is already that).
     ///
     /// What a new game's table clear and a pool teardown need: no helper still
     /// running. Only the low-priority helper can be running here, finishing a
     /// search that already replied, with its stop flag raised.
     #[cfg(low_priority_worker)]
     fn settle(&self) {
-        let mut st = self.lock();
         loop {
-            match &*st {
-                SlotState::Running => st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
-                SlotState::Exit => return,
-                _ => break,
+            let seen = self.state.load(Ordering::Acquire);
+            match seen {
+                SLOT_PARKED | SLOT_EXIT => return,
+                SLOT_FINISHED => {
+                    drop(self.take_result());
+                    return;
+                }
+                SLOT_ASSIGNED => {
+                    if self.take_back() {
+                        return;
+                    }
+                }
+                _ => futex::wait(&self.state, seen),
             }
         }
-        *st = SlotState::Parked;
     }
 
     /// Block until the helper has finished, then take its result and return the
-    /// slot to `Parked`.
+    /// slot to `PARKED`.
     fn collect(&self) -> WorkerResult {
-        let mut st = self.lock();
         loop {
-            if matches!(&*st, SlotState::Finished(_)) {
-                break;
+            let seen = self.state.load(Ordering::Acquire);
+            if seen == SLOT_FINISHED {
+                return self.take_result();
             }
-            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            futex::wait(&self.state, seen);
         }
-        match std::mem::replace(&mut *st, SlotState::Parked) {
-            SlotState::Finished(r) => r,
-            _ => unreachable!("slot must be Finished after the wait loop"),
+    }
+
+    /// The helper's side: sleep until a job is posted and take it, or `None`
+    /// when the pool asks the helper to exit.
+    fn take_job(&self) -> Option<HelperJob> {
+        loop {
+            let seen = self.state.load(Ordering::Relaxed);
+            match seen {
+                SLOT_ASSIGNED => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            SLOT_ASSIGNED,
+                            SLOT_RUNNING,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        // SAFETY: this compare-and-swap left `ASSIGNED`, whose
+                        // job the coordinator wrote before its release store.
+                        return Some(unsafe { (*self.job.get()).assume_init_read() });
+                    }
+                }
+                SLOT_EXIT => return None,
+                _ => futex::wait(&self.state, seen),
+            }
         }
+    }
+
+    /// The helper's side: hand `result` back and wake the coordinator.
+    fn finish(&self, result: WorkerResult) {
+        // SAFETY: `RUNNING`: the slot's cells are the helper's, and `result`
+        // is empty — the coordinator moved the last one out before it posted
+        // this job.
+        unsafe { (*self.result.get()).write(result) };
+        self.state.store(SLOT_FINISHED, Ordering::Release);
+        futex::wake_all(&self.state);
+    }
+
+    /// Ask the parked helper to exit.
+    fn exit(&self) {
+        debug_assert!(
+            matches!(self.state.load(Ordering::Relaxed), SLOT_PARKED | SLOT_EXIT),
+            "a pool is torn down with every helper parked"
+        );
+        self.state.store(SLOT_EXIT, Ordering::Relaxed);
+        futex::wake_all(&self.state);
+    }
+
+    /// Move the result out of a slot seen `FINISHED` and return the slot to
+    /// `PARKED`. The helper sleeps through `FINISHED` and `PARKED` alike, so
+    /// the store wakes nobody.
+    fn take_result(&self) -> WorkerResult {
+        // SAFETY: the caller saw `FINISHED` with an acquire load, so the
+        // helper's write of `result` is visible, and only the coordinator
+        // leaves `FINISHED`.
+        let result = unsafe { (*self.result.get()).assume_init_read() };
+        self.state.store(SLOT_PARKED, Ordering::Relaxed);
+        result
     }
 }
 
@@ -2980,19 +3081,8 @@ fn helper_loop<N: NetworkParams>(
     let mut histories: Option<WorkerHistories> = None;
     loop {
         // Park until the coordinator assigns a job or the pool asks us to exit.
-        let job = {
-            let mut st = slot.lock();
-            loop {
-                match &*st {
-                    SlotState::Assigned(_) => break,
-                    SlotState::Exit => return,
-                    _ => st = slot.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
-                }
-            }
-            match std::mem::replace(&mut *st, SlotState::Running) {
-                SlotState::Assigned(job) => *job,
-                _ => unreachable!("slot must be Assigned to break the wait loop"),
-            }
+        let Some(job) = slot.take_job() else {
+            return;
         };
 
         // Run with the persistent histories, built on the first job. A helper's
@@ -3045,8 +3135,7 @@ fn helper_loop<N: NetworkParams>(
         };
         histories = Some(reclaimed);
 
-        *slot.lock() = SlotState::Finished(result);
-        slot.cv.notify_all();
+        slot.finish(result);
     }
 }
 
@@ -3133,8 +3222,9 @@ impl ThreadPool {
         }
         for ((worker_id, worker), slot) in (1..size).zip(WorkerIndex::helpers()).zip(&HELPER_SLOTS)
         {
-            // The slot is left `Exit` by the pool that used it last.
-            *slot.lock() = SlotState::Parked;
+            // The slot is left `EXIT` by the pool that used it last, with both
+            // of its cells empty, and no thread of that pool is left.
+            slot.state.store(SLOT_PARKED, Ordering::Relaxed);
             let shared = shared.get(worker_id).cloned();
             #[cfg(low_priority_worker)]
             let lowered = low == Some(worker_id);
@@ -3197,8 +3287,7 @@ impl ThreadPool {
         for slot in self.helper_slots() {
             #[cfg(low_priority_worker)]
             slot.settle();
-            *slot.lock() = SlotState::Exit;
-            slot.cv.notify_all();
+            slot.exit();
         }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
@@ -3946,6 +4035,11 @@ struct CoordinatedOutcome {
     /// neither a build below that feature nor the CSA client carries the total.
     #[cfg(all(feature = "verbose3", not(feature = "csa")))]
     nodes: u64,
+    /// Whether [`Self::vote_buffers`] holds this search's own workers' results:
+    /// not for a search that never started its workers, whose buffers still
+    /// hold the last search's. `bench` reads the timelines off them.
+    #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
+    searched: bool,
     time_state: Option<(Value, Value, Option<f64>)>,
     /// What the search past the reply left, if one ran.
     ponder: Option<PonderRecord>,
@@ -4049,6 +4143,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             vote_buffers,
             #[cfg(all(feature = "verbose3", not(feature = "csa")))]
             nodes: 0,
+            #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
+            searched: false,
             time_state: skip_search_carry(-MATE_IN_ONE),
             ponder: None,
         };
@@ -4081,6 +4177,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             vote_buffers,
             #[cfg(all(feature = "verbose3", not(feature = "csa")))]
             nodes: 0,
+            #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
+            searched: false,
             time_state: skip_search_carry(MATE_IN_ONE),
             ponder: None,
         };
@@ -4157,6 +4255,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 vote_buffers,
                 #[cfg(all(feature = "verbose3", not(feature = "csa")))]
                 nodes: 0,
+                #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
+                searched: false,
                 time_state: skip_search_carry(book_value(hit.value)),
                 ponder,
             };
@@ -4239,8 +4339,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     let main_result = {
         let mut pv_sink = sink.pv_sink();
         let result = qs.run_worker_with_pv(&pos, root_moves, depth, &mut pv_sink);
-        #[cfg(feature = "csa")]
-        sink.searched(&pv_sink);
+        sink.searched(pv_sink);
         result
     };
     #[cfg(not(feature = "verbose2"))]
@@ -4277,8 +4376,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     crate::stats::add_search(&results);
     #[cfg(feature = "dupstats")]
     crate::stats::add_spread(&results);
-    #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-    crate::stats::add_timelines(&results);
 
     // Aggregated node count for the `info` line and for `bench` — every worker's
     // exact final count (the reference `threads.nodes_searched()`). Both readers
@@ -4392,6 +4489,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         vote_buffers: VoteBuffers { results, votes },
         #[cfg(all(feature = "verbose3", not(feature = "csa")))]
         nodes: total_nodes,
+        #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
+        searched: true,
         time_state: Some((
             out_best_previous_score,
             out_best_previous_average_score,
@@ -5072,6 +5171,97 @@ mod tests {
         assert_eq!(rendered(4, &four), b"Using 4 threads on CPUs 0-2,8");
     }
 
+    /// A job for helper 1 of a two-worker search, which no test searches.
+    fn idle_job() -> HelperJob {
+        let pos = Position::startpos();
+        HelperJob {
+            entering_king: EnteringKingConfig::new(&pos),
+            pos,
+            root_moves: Vec::new(),
+            #[cfg(feature = "verbose2")]
+            limit_depth: SEARCH_MAX_DEPTH,
+            stop: &STOP,
+            thinking_ahead: false,
+            pool_workers: 2,
+            #[cfg(feature = "verbose2")]
+            mate_mode: false,
+            #[cfg(feature = "random")]
+            random_seed: 0,
+            #[cfg(feature = "verbose2")]
+            multi_pv: 1,
+            root_width: RootWidth::SINGLE_LINE,
+            #[cfg(feature = "dupstats")]
+            search_start: Instant::now(),
+            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+            first_finish: false,
+        }
+    }
+
+    /// A helper's result carrying nothing but `nodes`.
+    fn result_of(nodes: u64) -> WorkerResult {
+        let pos = Position::startpos();
+        WorkerResult {
+            best: generate_root_moves(&pos).swap_remove(0),
+            score_proved: true,
+            completed_depth: 1,
+            nodes,
+            #[cfg(feature = "verbose1")]
+            tt_updates: 0,
+            #[cfg(feature = "verbose1")]
+            eval_dups: 0,
+            #[cfg(feature = "verbose1")]
+            evals: 0,
+            #[cfg(feature = "verbose1")]
+            eval_tt_hits: 0,
+            #[cfg(feature = "dupstats")]
+            dup: Box::new(yorkie_search::dupstats::DupCounts::ZERO),
+            #[cfg(feature = "dupstats")]
+            stopped_on: None,
+            #[cfg(feature = "dupstats")]
+            timeline: Box::default(),
+            #[cfg(feature = "dupstats")]
+            node_hist: Box::default(),
+            #[cfg(all(lazy_smp_spread, feature = "verbose1"))]
+            spread: yorkie_search::spread::SpreadCounts::default(),
+            #[cfg(all(lazy_smp_defer, feature = "verbose1"))]
+            defer: yorkie_search::defer::DeferCounts::default(),
+            #[cfg(feature = "verbose2")]
+            uci_pv_sent: false,
+            #[cfg(feature = "verbose2")]
+            pv_lines: Vec::new(),
+            time_reduction: 1.0,
+        }
+    }
+
+    /// A coordinator and a helper hand a slot's job and result back and forth
+    /// many times, each waiting on the state word for the other: a lost
+    /// wake-up would leave one asleep and the test hung, and a cell read before
+    /// it was handed over is a data race Miri reports.
+    #[test]
+    fn a_slot_hands_every_job_and_result_over_once() {
+        static SLOT: HelperSlot = HelperSlot::new();
+        // Under Miri a few rounds: each builds a position and its moves, and
+        // every round crosses the same hand-overs.
+        let rounds: u64 = if cfg!(miri) { 6 } else { 2000 };
+        let helper = std::thread::spawn(|| {
+            let mut taken = 0;
+            while let Some(job) = SLOT.take_job() {
+                SLOT.finish(result_of(job.pool_workers as u64));
+                taken += 1;
+            }
+            taken
+        });
+        for round in 0..rounds {
+            SLOT.assign(HelperJob {
+                pool_workers: round as usize,
+                ..idle_job()
+            });
+            assert_eq!(SLOT.collect().nodes, round, "each result is its own job's");
+        }
+        SLOT.exit();
+        assert_eq!(helper.join().expect("the helper runs"), rounds);
+    }
+
     #[test]
     fn thread_pool_new_sizes_to_main_plus_helpers() {
         let _session = serial_session();
@@ -5746,8 +5936,6 @@ mod tests {
     mod low_priority {
         use super::*;
 
-        use std::sync::mpsc;
-
         /// Scheduling noise a timing assertion allows on top of the bound it
         /// checks: the test machine runs other tests beside this one.
         const SLACK: Duration = Duration::from_millis(50);
@@ -5776,32 +5964,6 @@ mod tests {
         fn own_nice() -> i32 {
             yorkie_numa::thread_nice(yorkie_numa::current_thread_id())
                 .expect("the kernel reports this thread's priority")
-        }
-
-        /// A job for helper 1 of a two-worker search that no helper will run.
-        fn idle_job() -> HelperJob {
-            let pos = Position::startpos();
-            HelperJob {
-                entering_king: EnteringKingConfig::new(&pos),
-                pos,
-                root_moves: Vec::new(),
-                #[cfg(feature = "verbose2")]
-                limit_depth: SEARCH_MAX_DEPTH,
-                stop: &STOP,
-                thinking_ahead: false,
-                pool_workers: 2,
-                #[cfg(feature = "verbose2")]
-                mate_mode: false,
-                #[cfg(feature = "random")]
-                random_seed: 0,
-                #[cfg(feature = "verbose2")]
-                multi_pv: 1,
-                root_width: RootWidth::SINGLE_LINE,
-                #[cfg(feature = "dupstats")]
-                search_start: Instant::now(),
-                #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-                first_finish: false,
-            }
         }
 
         /// The first helper slot, seen as the low-priority helper of a
@@ -5910,7 +6072,7 @@ mod tests {
             }
             let slot = first_helper_slot();
             // Dispatched, and then kept off its CPU: it never finishes.
-            *slot.lock() = SlotState::Running;
+            slot.state.store(SLOT_RUNNING, Ordering::Relaxed);
             LOW_STOP.store(false, Ordering::Relaxed);
             let start = Instant::now();
             let mut taken = 0;
@@ -5920,42 +6082,11 @@ mod tests {
             assert!(waited >= LATE_HELPER_WAIT, "waited {waited:?}");
             assert!(waited < LATE_HELPER_WAIT + SLACK, "waited {waited:?}");
             assert!(LOW_STOP.load(Ordering::Relaxed), "it is told to stop");
-            assert!(matches!(*slot.lock(), SlotState::Running));
+            assert_eq!(slot.state.load(Ordering::Relaxed), SLOT_RUNNING);
             // The next search neither waits for it nor hands it a job.
             assert!(!lone_low_helper().dispatch(|_| unreachable!("no job is built")));
             assert!(LOW_STOP.load(Ordering::Relaxed), "its flag stays raised");
-            *slot.lock() = SlotState::Parked;
-        }
-
-        #[cfg_attr(miri, ignore)]
-        #[test]
-        fn a_helper_holding_its_lock_does_not_hold_the_reply() {
-            let _session = serial_session();
-            if !build_runs(2) {
-                return;
-            }
-            let slot = first_helper_slot();
-            *slot.lock() = SlotState::Running;
-            // A helper descheduled inside its slot's critical section.
-            let (held_tx, held_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel::<()>();
-            let holder = std::thread::spawn(move || {
-                let _guard = slot.lock();
-                held_tx.send(()).expect("the test waits for this");
-                let _ = release_rx.recv();
-            });
-            held_rx.recv().expect("the holder takes the lock");
-            let start = Instant::now();
-            assert!(slot.collect_by(start + LATE_HELPER_WAIT).is_none());
-            let waited = start.elapsed();
-            assert!(waited < LATE_HELPER_WAIT + SLACK, "waited {waited:?}");
-            assert!(
-                !slot.try_assign(|| unreachable!("no job is built")),
-                "dispatch does not wait on the lock either"
-            );
-            release_tx.send(()).expect("the holder waits for this");
-            holder.join().expect("the holder runs");
-            *slot.lock() = SlotState::Parked;
+            slot.state.store(SLOT_PARKED, Ordering::Relaxed);
         }
 
         #[cfg_attr(miri, ignore)]
@@ -5966,7 +6097,7 @@ mod tests {
                 return;
             }
             let slot = first_helper_slot();
-            *slot.lock() = SlotState::Parked;
+            slot.state.store(SLOT_PARKED, Ordering::Relaxed);
             LOW_STOP.store(true, Ordering::Relaxed);
             // No thread parks on the slot, so nothing picks the job up.
             assert!(lone_low_helper().dispatch(|_| idle_job()));
@@ -5974,19 +6105,22 @@ mod tests {
                 !LOW_STOP.load(Ordering::Relaxed),
                 "a dispatched helper may search"
             );
-            match &*slot.lock() {
-                SlotState::Assigned(job) => {
-                    assert!(std::ptr::eq(job.stop, &LOW_STOP), "it polls its own flag");
-                }
-                _ => panic!("the job is posted"),
-            }
+            assert_eq!(
+                slot.state.load(Ordering::Acquire),
+                SLOT_ASSIGNED,
+                "the job is posted"
+            );
+            // SAFETY: `ASSIGNED`, and no helper thread runs to take the job.
+            let stop = unsafe { (*slot.job.get()).assume_init_ref() }.stop;
+            assert!(std::ptr::eq(stop, &LOW_STOP), "it polls its own flag");
             let start = Instant::now();
             let mut taken = 0;
             lone_low_helper().collect(true, |_| taken += 1);
             assert!(start.elapsed() < LATE_HELPER_WAIT + SLACK);
             assert_eq!(taken, 0);
-            assert!(
-                matches!(*slot.lock(), SlotState::Parked),
+            assert_eq!(
+                slot.state.load(Ordering::Relaxed),
+                SLOT_PARKED,
                 "the job is taken back, so it never starts a search that has ended"
             );
         }
@@ -5999,18 +6133,18 @@ mod tests {
                 return;
             }
             let slot = first_helper_slot();
-            *slot.lock() = SlotState::Running;
+            slot.state.store(SLOT_RUNNING, Ordering::Relaxed);
             let finisher = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));
                 // What the helper's loop does once its search returns, less
                 // the result.
-                *slot.lock() = SlotState::Parked;
-                slot.cv.notify_all();
+                slot.state.store(SLOT_PARKED, Ordering::Release);
+                futex::wake_all(&slot.state);
             });
             let start = Instant::now();
             slot.settle();
             assert!(start.elapsed() >= Duration::from_millis(20));
-            assert!(matches!(*slot.lock(), SlotState::Parked));
+            assert_eq!(slot.state.load(Ordering::Relaxed), SLOT_PARKED);
             finisher.join().expect("the finisher runs");
         }
     }

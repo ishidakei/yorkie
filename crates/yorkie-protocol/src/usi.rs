@@ -106,6 +106,11 @@ pub trait UsiOutput: Clone + Send + 'static {
     /// writes its lines there while it searches.
     #[cfg(feature = "verbose2")]
     fn pv_out(&self) -> PvOut;
+
+    /// The main worker's search is over; `out` is what [`Self::pv_out`] gave
+    /// it, with whatever it kept rather than wrote.
+    #[cfg(feature = "verbose2")]
+    fn pv_written(&self, out: PvOut);
 }
 
 /// The process's standard output, which is what a session played over USI
@@ -147,6 +152,10 @@ impl UsiOutput for Stdout {
     fn pv_out(&self) -> PvOut {
         PvOut::Stdout
     }
+
+    /// The lines went straight to standard output, and nothing was kept.
+    #[cfg(feature = "verbose2")]
+    fn pv_written(&self, _: PvOut) {}
 }
 
 /// The USI renderer: every line this engine writes is composed here.
@@ -363,6 +372,11 @@ impl<O: UsiOutput> EngineSink for UsiSink<O> {
     #[cfg(feature = "verbose2")]
     fn pv_sink(&self) -> PvSink {
         PvSink::new(self.out.pv_out())
+    }
+
+    #[cfg(feature = "verbose2")]
+    fn searched(&self, sink: PvSink) {
+        self.out.pv_written(sink.into_out());
     }
 }
 
@@ -789,8 +803,6 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
         // excludes the clear itself.
         let start = Instant::now();
         crate::stats::clear_bench_counts();
-        #[cfg(feature = "dupstats")]
-        crate::stats::start_bench_timelines();
         // Each searched position's index in the list, with its workers'
         // timelines and node histograms.
         #[cfg(feature = "dupstats")]
@@ -824,10 +836,14 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
             let position_start = Instant::now();
             #[cfg(feature = "dupstats")]
             let nodes_before = total_nodes;
+            #[cfg(feature = "dupstats")]
+            let mut workers = Vec::new();
             total_nodes += match self.engine.bench_run_one(
                 config.limits.clone(),
                 #[cfg(feature = "dupstats")]
                 config.stop_first,
+                #[cfg(feature = "dupstats")]
+                &mut workers,
             ) {
                 Some(nodes) => nodes,
                 // A position with no network loaded resigns and contributes no
@@ -846,11 +862,9 @@ impl<R: BufRead, O: UsiOutput> UsiEngine<R, O> {
                     total_nodes - nodes_before,
                     crate::stats::take_position_counts(),
                 ));
-                timelines.push((index, crate::stats::take_bench_timelines()));
+                timelines.push((index, workers));
             }
         }
-        #[cfg(feature = "dupstats")]
-        crate::stats::stop_bench_timelines();
 
         // `+1` mirrors the reference's divide-by-zero guard.
         //

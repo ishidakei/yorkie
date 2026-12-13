@@ -17,9 +17,11 @@ yorkie-numa = { path = "../yorkie-numa" }
 yorkie-search = { path = "../yorkie-search" }
 yorkie-state = { path = "../yorkie-state" }
 yorkie-storage = { path = "../yorkie-storage" }
-# The CSA client's `SIGTERM` handler: the standard library has no way to catch a
-# signal, and the handler only raises a flag the session reads between lines.
-libc = { version = "0.2", optional = true }
+# The futex a helper and its coordinator wait on (the standard library has no
+# wait on an atomic word), and the CSA client's `SIGTERM` handler (it has no way
+# to catch a signal either; the handler only raises a flag the session reads
+# between lines).
+libc = "0.2"
 
 # The build script reads the building machine's NUMA layout and L3 domains with
 # the same code the engine would have read them with, and compiles the result in.
@@ -35,9 +37,9 @@ yorkie-numa = { path = "../yorkie-numa" }
 libc = "0.2"
 serde = { version = "~1.0", features = ["derive"] }
 serde_json = "~1.0"
-# The tests read back what a session wrote, PV lines included, and the CSA
-# client's log: the search's sink writes to an in-memory buffer only with
-# `capture`, which no release build has.
+# The tests read back what a session wrote, PV lines included: the search's
+# sink keeps its lines in memory only with `capture`, which no release build
+# has.
 yorkie-search = { path = "../yorkie-search", features = ["capture"] }
 
 # One axis decides how much of the USI surface a build reads and prints. Each
@@ -138,7 +140,7 @@ yorkie-search = { path = "../yorkie-search", features = ["capture"] }
 # Orthogonal to the verbosity axis, which decides what that client writes to its
 # log beside the protocol lines. Off by default.
 [features]
-csa = ["dep:libc", "yorkie-search/csa"]
+csa = ["yorkie-search/csa"]
 lazy-smp-defer = ["yorkie-search/lazy-smp-defer"]
 lazy-smp-spread = ["yorkie-search/lazy-smp-spread"]
 low-priority-worker = []

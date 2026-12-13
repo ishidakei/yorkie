@@ -7681,7 +7681,7 @@ mod tests {
                 start_time: Instant::now(),
             });
             q.first_checkpoint = Some(checkpoint);
-            let capture = crate::pv_sink::Capture::default();
+            let capture = crate::pv_sink::Capture;
             let mut sink = capture.sink();
             let out = q.run_worker_with_pv(&p, generate_root_moves(&p), MAX_PLY, &mut sink);
             if out.completed_depth == 0 {

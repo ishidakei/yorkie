@@ -377,7 +377,7 @@ impl EngineSink for CsaSink {
     }
 
     #[cfg(feature = "verbose2")]
-    fn searched(&self, sink: &PvSink) {
+    fn searched(&self, sink: PvSink) {
         if let Some((score, pv)) = sink.first_line() {
             WIRE.report_line(score, pv);
         }
@@ -970,6 +970,11 @@ impl CsaEngine {
         if !game.our_move() {
             return;
         }
+        // The last search replied before this move came to be owed, and at
+        // most thinks past that reply now; ending it here, as the new
+        // position would, leaves the wire's commentary and connection this
+        // thread's own until the search below starts.
+        engine.finish_search_join();
         let sfen = match game.start_fields() {
             None => PositionSfen::StartPos,
             Some(fields) => PositionSfen::Sfen(fields),

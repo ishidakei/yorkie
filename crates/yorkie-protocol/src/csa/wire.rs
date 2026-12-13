@@ -2,10 +2,11 @@
 //!
 //! [`Wire`] is the one place a line is sent from, by the session's thread and
 //! by the search thread replying with a move alike. Every line goes out whole
-//! in one write while the wire's lock is held, so a keep-alive can never land
-//! inside a move. A move is sent only while one is owed ([`Wire::arm`]): a
-//! search stopped because its game ended still replies, and that reply must
-//! not reach a server that has moved on.
+//! in one write by the one thread that holds the connection at the time, so a
+//! keep-alive can never land inside a move; neither thread ever waits for the
+//! other to let go of it (the `Wire` type says how). A move is sent only while
+//! one is owed ([`Wire::arm`]): a search stopped because its game ended still
+//! replies, and that reply must not reach a server that has moved on.
 //!
 //! In a `verbose2` build a move the search chose carries the search's
 //! evaluation and principal variation as a comment on the same line (the
@@ -18,8 +19,9 @@
 //! the search crate's, because in a `verbose2` build the search writes its PV
 //! lines to it as well.
 
+use std::cell::UnsafeCell;
 use std::io::{self, Write};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) use yorkie_search::csa_log::{LOG, LOG_LINE_BYTES};
@@ -59,110 +61,269 @@ const _: () = assert!(SEND_LINE_BYTES + 64 <= LOG_LINE_BYTES);
 /// The longest login name or password accepted.
 pub(crate) const MAX_CREDENTIAL_BYTES: usize = 256;
 
-struct WireState<W> {
+/// [`Wire::state`]: a move is owed, and the next reply the engine gives is sent.
+const OWED: u32 = 1;
+/// [`Wire::state`]: the session's thread holds the connection, to send a
+/// keep-alive.
+const KEEP_ALIVE: u32 = 2;
+/// [`Wire::state`]: the sender of the owed reply holds the connection.
+const REPLY: u32 = 4;
+/// [`Wire::state`]: the owed reply is in [`Wire::mail`], left there for the
+/// keep-alive's sender to send.
+const MAILED: u32 = 8;
+/// [`Wire::state`]: a write to the connection failed, and it is taken as lost.
+const BROKEN: u32 = 16;
+
+/// What the thread holding the connection owns.
+struct Conn<W> {
     /// The connection, once there is one.
     out: Option<W>,
-    /// A move is owed: the next reply the engine gives is sent.
-    armed: bool,
     /// When the last line went out, or the connection was attached; `None`
     /// before the first connection.
     last_sent: Option<Instant>,
-    /// A write to the connection failed: it is taken as lost.
-    broken: bool,
+}
+
+impl<W: Write> Conn<W> {
+    /// Write `bytes`, a whole line, in one write.
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let result = match self.out.as_mut() {
+            Some(w) => w.write_all(bytes).and_then(|()| w.flush()),
+            None => Err(io::Error::from(io::ErrorKind::NotConnected)),
+        };
+        self.last_sent = Some(Instant::now());
+        result
+    }
+}
+
+/// A line and its line feed, composed for one write.
+struct Line {
+    bytes: [u8; SEND_LINE_BYTES],
+    /// The bytes in use, the line feed included.
+    len: usize,
+}
+
+impl Line {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; SEND_LINE_BYTES],
+            len: 0,
+        }
+    }
+
+    /// Compose `text` and its line feed; `false` when they do not fit.
+    fn compose(&mut self, text: &[u8]) -> bool {
+        let mut out = TextWriter::new(&mut self.bytes);
+        out.bytes(text).byte(b'\n');
+        self.len = out.len();
+        !out.overflowed()
+    }
+
+    /// What is sent.
+    fn sent(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// What is logged: the line without its line feed.
+    fn text(&self) -> &[u8] {
+        &self.bytes[..self.len - 1]
+    }
+}
+
+/// How a reply was sent.
+enum Sent {
+    /// No move was owed, and nothing was sent.
+    NotOwed,
+    /// Its sender wrote it, with this outcome.
+    Written(io::Result<()>),
+    /// The keep-alive's sender held the connection, and sends it before it lets
+    /// go.
+    Mailed,
 }
 
 /// The sending half of the connection, shared by the session and the search.
+///
+/// Who owns what, and when:
+///
+/// - The connection and when a line last went out (`conn`) are held by one
+///   thread at a time. The session's thread holds them whenever no search
+///   thread exists — which is when it attaches and detaches a connection,
+///   logs in and out, agrees to or refuses a game and resigns on its own: each
+///   of those comes after the last search thread was joined, or before the
+///   next is started — and, while a search thread may exist, only under
+///   `KEEP_ALIVE`. The sender of the owed reply holds them under `REPLY`.
+///   Either bit is taken by a compare-and-swap that succeeds only while
+///   neither is set, so at most one thread holds the connection.
+/// - Neither thread waits for the other to let go of it. A keep-alive that
+///   finds `REPLY` set is not sent: a line is going out anyway. A reply that
+///   finds `KEEP_ALIVE` set is left in `mail`, and the compare-and-swap that
+///   settles the debt also sets `MAILED`; the session's thread sends whatever
+///   it finds mailed before it clears `KEEP_ALIVE`, and the clear is a
+///   compare-and-swap that fails while `MAILED` is set, so a mailed reply is
+///   never left behind.
+/// - `mail` is the reply's sender's until it sets `MAILED`, and the session's
+///   until it clears it; the next reply's sender writes it only after the next
+///   [`Self::arm`], which the session's thread makes after that clear.
+/// - The commentary is the session's while no search runs (it begins the
+///   comment before it starts the search), and the search thread's from its
+///   start until it has sent its reply. The session touches it again only
+///   after it has joined that thread.
+///
+/// Each bit that hands something over is set with a release and read with an
+/// acquire, so what was written before is seen whole.
 pub(crate) struct Wire<W> {
-    state: Mutex<WireState<W>>,
+    /// `OWED`, `KEEP_ALIVE`, `REPLY`, `MAILED` and `BROKEN`.
+    state: AtomicU32,
+    conn: UnsafeCell<Conn<W>>,
+    /// A reply left for the keep-alive's sender.
+    mail: UnsafeCell<Line>,
     /// What the comment on the owed move is composed from.
     #[cfg(feature = "verbose2")]
-    commentary: Mutex<Commentary>,
+    commentary: UnsafeCell<Commentary>,
 }
+
+// SAFETY: the cells are touched only by the thread `Wire` gives them to at the
+// time, and the connection may be moved between threads.
+unsafe impl<W: Send> Sync for Wire<W> {}
 
 impl<W: Write> Wire<W> {
     /// A wire with nothing to send to yet. A constant, so the client's wire
     /// can be a `static`.
     pub(crate) const fn new() -> Self {
         Self {
-            state: Mutex::new(WireState {
+            state: AtomicU32::new(0),
+            conn: UnsafeCell::new(Conn {
                 out: None,
-                armed: false,
                 last_sent: None,
-                broken: false,
             }),
+            mail: UnsafeCell::new(Line::new()),
             #[cfg(feature = "verbose2")]
-            commentary: Mutex::new(Commentary::new()),
+            commentary: UnsafeCell::new(Commentary::new()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, WireState<W>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// The connection, for the session's thread while no search thread exists.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the session's thread, and no search thread exists.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn session_conn(&self) -> &mut Conn<W> {
+        debug_assert_eq!(
+            self.state.load(Ordering::Relaxed) & (KEEP_ALIVE | REPLY),
+            0,
+            "nobody else holds the connection"
+        );
+        // SAFETY: the caller's promise: nobody else can hold it.
+        unsafe { &mut *self.conn.get() }
     }
 
     /// Send to `out` from now on.
     pub(crate) fn attach(&self, out: W) {
-        let mut s = self.lock();
-        s.out = Some(out);
-        s.last_sent = Some(Instant::now());
-        s.broken = false;
+        // SAFETY: the client attaches a connection between searches.
+        let conn = unsafe { self.session_conn() };
+        conn.out = Some(out);
+        conn.last_sent = Some(Instant::now());
+        self.state.fetch_and(!BROKEN, Ordering::Relaxed);
     }
 
     /// Stop sending to the connection, which is lost, and hand it back to be
     /// closed. No move is owed across the gap: a reply the engine gives before
     /// the next connection is attached and a move is owed again is dropped.
     pub(crate) fn detach(&self) -> Option<W> {
-        let mut s = self.lock();
-        s.armed = false;
-        s.broken = false;
-        s.out.take()
+        self.state.fetch_and(!(OWED | BROKEN), Ordering::Relaxed);
+        // SAFETY: the client detaches the connection once it has joined the
+        // search.
+        unsafe { self.session_conn() }.out.take()
     }
 
     /// Whether a write to the connection has failed since it was attached.
     pub(crate) fn is_broken(&self) -> bool {
-        self.lock().broken
+        self.state.load(Ordering::Relaxed) & BROKEN != 0
     }
 
-    /// Write `line` and its line feed in one write, if `when` holds once the
-    /// wire's lock is taken; `None` when it does not, and nothing is written.
-    fn write(&self, line: &[u8], when: When) -> Option<io::Result<()>> {
-        let mut bytes = [0u8; SEND_LINE_BYTES];
-        let mut out = TextWriter::new(&mut bytes);
-        out.bytes(line).byte(b'\n');
-        let overflowed = out.overflowed();
-        let len = out.len();
-        let mut s = self.lock();
-        match when {
-            When::Now => {}
-            When::Owed => {
-                if !s.armed {
-                    return None;
-                }
-                s.armed = false;
-            }
-            When::IdleFor(idle) => {
-                if s.out.is_none() || s.last_sent.is_some_and(|t| t.elapsed() < idle) {
-                    return None;
-                }
-            }
-        }
-        if overflowed {
-            return Some(Err(io::Error::from(io::ErrorKind::InvalidInput)));
-        }
-        let result = match s.out.as_mut() {
-            Some(w) => w.write_all(&bytes[..len]).and_then(|()| w.flush()),
-            None => Err(io::Error::from(io::ErrorKind::NotConnected)),
+    /// Send one line of the session's own, at once.
+    ///
+    /// The session's thread sends such lines only while no search thread
+    /// exists, so the connection is its own.
+    fn write_now(&self, text: &[u8]) -> io::Result<()> {
+        let mut line = Line::new();
+        let result = if line.compose(text) {
+            // SAFETY: as above.
+            unsafe { self.session_conn() }.send(line.sent())
+        } else {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
         };
-        bytes.fill(0);
-        s.last_sent = Some(Instant::now());
+        line.bytes.fill(0);
+        std::hint::black_box(&line.bytes);
         if result.is_err() {
-            s.broken = true;
+            self.state.fetch_or(BROKEN, Ordering::Relaxed);
         }
-        Some(result)
+        result
+    }
+
+    /// Send the owed reply `text`, or leave it for the keep-alive's sender,
+    /// and settle the debt; or do nothing, when no move is owed.
+    fn write_owed(&self, text: &[u8]) -> Sent {
+        let mut line = Line::new();
+        let fits = line.compose(text);
+        let mut seen = self.state.load(Ordering::Acquire);
+        loop {
+            if seen & OWED == 0 {
+                return Sent::NotOwed;
+            }
+            let settled = seen & !OWED;
+            if !fits {
+                match self.state.compare_exchange(
+                    seen,
+                    settled,
+                    Ordering::Relaxed,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return Sent::Written(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+                    }
+                    Err(now) => seen = now,
+                }
+            } else if seen & KEEP_ALIVE != 0 {
+                // SAFETY: `mail` is the reply's sender's until it sets
+                // `MAILED`, and nobody reads it before.
+                unsafe { (*self.mail.get()).bytes = line.bytes };
+                // SAFETY: as above.
+                unsafe { (*self.mail.get()).len = line.len };
+                match self.state.compare_exchange(
+                    seen,
+                    settled | MAILED,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Sent::Mailed,
+                    Err(now) => seen = now,
+                }
+            } else {
+                match self.state.compare_exchange(
+                    seen,
+                    settled | REPLY,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: `REPLY` is held, so the connection is ours.
+                        let result = unsafe { (*self.conn.get()).send(line.sent()) };
+                        if result.is_err() {
+                            self.state.fetch_or(BROKEN, Ordering::Relaxed);
+                        }
+                        self.state.fetch_and(!REPLY, Ordering::Release);
+                        return Sent::Written(result);
+                    }
+                    Err(now) => seen = now,
+                }
+            }
+        }
     }
 
     /// Send one line, and log it.
     pub(crate) fn send(&self, line: &[u8]) -> io::Result<()> {
-        let result = self.write(line, When::Now).unwrap_or(Ok(()));
+        let result = self.write_now(line);
         LOG.line(b'>', &[line]);
         result
     }
@@ -177,7 +338,7 @@ impl<W: Write> Wire<W> {
         let result = if overflowed {
             Err(io::Error::from(io::ErrorKind::InvalidInput))
         } else {
-            self.write(&bytes[..len], When::Now).unwrap_or(Ok(()))
+            self.write_now(&bytes[..len])
         };
         bytes.fill(0);
         std::hint::black_box(&bytes);
@@ -187,37 +348,38 @@ impl<W: Write> Wire<W> {
 
     /// A move is owed: the engine's next reply goes out.
     pub(crate) fn arm(&self) {
-        self.lock().armed = true;
+        self.state.fetch_or(OWED, Ordering::Release);
     }
 
     /// No move is owed any more; a reply that arrives now is dropped.
     pub(crate) fn disarm(&self) {
-        self.lock().armed = false;
-    }
-
-    #[cfg(feature = "verbose2")]
-    fn commentary(&self) -> MutexGuard<'_, Commentary> {
-        self.commentary.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.fetch_and(!OWED, Ordering::Relaxed);
     }
 
     /// The owed move is played from `root`; the lines the search reports from
-    /// now on are what its comment is made of.
+    /// now on are what its comment is made of. The session's thread calls
+    /// this before it starts the search.
     #[cfg(feature = "verbose2")]
     pub(crate) fn comment_from(&self, root: &Position) {
-        self.commentary().begin(root);
+        // SAFETY: no search runs, so the commentary is the session's.
+        unsafe { (*self.commentary.get()).begin(root) };
     }
 
     /// The search reported its first line: `score` from the side to move at
-    /// the root, and the variation, the root move first.
+    /// the root, and the variation, the root move first. The search thread
+    /// calls this before its reply.
     #[cfg(feature = "verbose2")]
     pub(crate) fn report_line(&self, score: Value, pv: &[Move]) {
-        self.commentary().report(score, pv);
+        // SAFETY: the commentary is the search thread's until its reply.
+        unsafe { (*self.commentary.get()).report(score, pv) };
     }
 
     /// The reply about to be sent was not searched, and carries no comment.
+    /// The search thread calls this before its reply.
     #[cfg(feature = "verbose2")]
     pub(crate) fn forget_line(&self) {
-        self.commentary().forget();
+        // SAFETY: as for `report_line`.
+        unsafe { (*self.commentary.get()).forget() };
     }
 
     /// `text`, the reply's own, followed by the comment the reply carries,
@@ -234,8 +396,11 @@ impl<W: Write> Wire<W> {
         };
         let mut out = TextWriter::new(line);
         out.bytes(text);
-        // The line feed `write` adds needs its byte.
-        self.commentary().write(mv, &mut out, SEND_LINE_BYTES - 1);
+        // The line feed the send adds needs its byte.
+        // SAFETY: the reply is composed by the thread the commentary is given
+        // to: the search thread before its reply, or the session's thread when
+        // no search runs.
+        unsafe { (*self.commentary.get()).write(mv, &mut out, SEND_LINE_BYTES - 1) };
         let len = out.len();
         &line[..len]
     }
@@ -252,35 +417,76 @@ impl<W: Write> Wire<W> {
         let mut line = [0u8; SEND_LINE_BYTES];
         #[cfg(feature = "verbose2")]
         let text = self.commented(reply, text, &mut line);
-        let Some(result) = self.write(text, When::Owed) else {
-            LOG.note(&[b"reply ", text, b" dropped: no move is owed"]);
-            return;
-        };
-        LOG.line(b'>', &[text]);
-        if let Err(e) = result {
-            write_io_error(b"sending the move failed", &e);
+        match self.write_owed(text) {
+            Sent::NotOwed => LOG.note(&[b"reply ", text, b" dropped: no move is owed"]),
+            Sent::Written(result) => {
+                LOG.line(b'>', &[text]);
+                if let Err(e) = result {
+                    write_io_error(b"sending the move failed", &e);
+                }
+            }
+            // The keep-alive's sender sends it, and logs it.
+            Sent::Mailed => {}
         }
     }
 
-    /// Send a bare line feed if nothing has been sent for `idle`.
+    /// Send a bare line feed if nothing has been sent for `idle`. The session's
+    /// thread calls this between the lines it reads, a search running or not.
     pub(crate) fn keep_alive(&self, idle: Duration) -> io::Result<()> {
-        let Some(result) = self.write(b"", When::IdleFor(idle)) else {
+        // A reply holding the connection is a line going out: no keep-alive is
+        // needed beside it.
+        if self
+            .state
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |s| {
+                (s & REPLY == 0).then_some(s | KEEP_ALIVE)
+            })
+            .is_err()
+        {
             return Ok(());
-        };
-        LOG.line(b'>', &[b"(keep-alive)"]);
-        result
+        }
+        // SAFETY: `KEEP_ALIVE` is held, so the connection is this thread's.
+        let conn = unsafe { &mut *self.conn.get() };
+        let due = conn.out.is_some() && !conn.last_sent.is_some_and(|t| t.elapsed() < idle);
+        let result = due.then(|| conn.send(b"\n"));
+        let mut failed = matches!(result, Some(Err(_)));
+        let mut mailed = Line::new();
+        let mut mail_result = None;
+        let mut seen = self.state.load(Ordering::Acquire);
+        loop {
+            if seen & MAILED != 0 {
+                // SAFETY: `MAILED` is set, so the reply's sender has handed
+                // `mail` over, whole.
+                let mail = unsafe { &*self.mail.get() };
+                let sent = conn.send(mail.sent());
+                failed |= sent.is_err();
+                mailed.bytes = mail.bytes;
+                mailed.len = mail.len;
+                mail_result = Some(sent);
+                seen = self.state.fetch_and(!MAILED, Ordering::Relaxed) & !MAILED;
+            }
+            let released = (seen & !KEEP_ALIVE) | if failed { BROKEN } else { 0 };
+            match self
+                .state
+                .compare_exchange(seen, released, Ordering::Release, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+        if let Some(sent) = mail_result {
+            LOG.line(b'>', &[mailed.text()]);
+            if let Err(e) = sent {
+                write_io_error(b"sending the move failed", &e);
+            }
+        }
+        match result {
+            Some(result) => {
+                LOG.line(b'>', &[b"(keep-alive)"]);
+                result
+            }
+            None => Ok(()),
+        }
     }
-}
-
-/// When [`Wire::write`] sends its line.
-#[derive(Clone, Copy)]
-enum When {
-    /// Always.
-    Now,
-    /// Only while a move is owed; sending it settles the debt.
-    Owed,
-    /// Only on a connection nothing has gone out on for this long.
-    IdleFor(Duration),
 }
 
 /// Log an I/O failure, naming its errno when it has one.
@@ -313,7 +519,7 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::os::unix::fs::FileExt as _;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use yorkie_state::{Position, parse_usi_move};
 
@@ -386,7 +592,8 @@ mod tests {
     }
 
     fn sent(w: &Wire<Vec<u8>>) -> Vec<u8> {
-        w.lock().out.clone().unwrap()
+        // SAFETY: the test's thread is the only one using `w`.
+        unsafe { w.session_conn() }.out.clone().unwrap()
     }
 
     #[test]
@@ -533,6 +740,53 @@ mod tests {
         w.arm();
         w.send_reply(Reply::Resign);
         assert_eq!(sent(&w), b"+7776FU\n%TORYO\n");
+    }
+
+    #[test]
+    fn a_reply_that_finds_a_keep_alive_sending_is_sent_by_it() {
+        let (_turn, w) = wire();
+        let pos = Position::startpos();
+        let mv = parse_usi_move(b"7g7f", &pos).unwrap();
+        w.arm();
+        // The session's thread is inside a keep-alive.
+        w.state.fetch_or(KEEP_ALIVE, Ordering::Relaxed);
+        w.send_reply(Reply::BestMove { mv });
+        assert_eq!(w.state.load(Ordering::Relaxed) & (OWED | MAILED), MAILED);
+        w.state.fetch_and(!KEEP_ALIVE, Ordering::Relaxed);
+        assert_eq!(sent(&w), b"", "the reply waits in the mailbox");
+        // Not idle long enough for a line feed of its own, but the mailed
+        // reply goes out before the keep-alive lets go of the connection.
+        w.keep_alive(std::time::Duration::from_secs(3600)).unwrap();
+        assert_eq!(sent(&w), b"+7776FU\n");
+        assert_eq!(w.state.load(Ordering::Relaxed), 0);
+    }
+
+    /// The session's thread sending keep-alives as fast as it can while the
+    /// search thread replies: every reply goes out exactly once and whole,
+    /// either by its own sender or through the mailbox, and nothing lands
+    /// inside one.
+    #[test]
+    fn replies_and_keep_alives_racing_never_interleave() {
+        let (_turn, w) = wire();
+        let pos = Position::startpos();
+        let mv = parse_usi_move(b"7g7f", &pos).unwrap();
+        let rounds = if cfg!(miri) { 4 } else { 500 };
+        for _ in 0..rounds {
+            w.arm();
+            std::thread::scope(|s| {
+                let reply = s.spawn(|| w.send_reply(Reply::BestMove { mv }));
+                while !reply.is_finished() {
+                    w.keep_alive(std::time::Duration::ZERO).unwrap();
+                }
+            });
+            // Whatever the race left in the mailbox goes out here.
+            w.keep_alive(std::time::Duration::ZERO).unwrap();
+            assert_eq!(w.state.load(Ordering::Relaxed), 0, "nothing held or owed");
+        }
+        let out = sent(&w);
+        let lines: Vec<&[u8]> = out.split(|&b| b == b'\n').collect();
+        assert!(lines.iter().all(|l| l.is_empty() || *l == b"+7776FU"));
+        assert_eq!(lines.iter().filter(|l| !l.is_empty()).count(), rounds);
     }
 
     #[test]

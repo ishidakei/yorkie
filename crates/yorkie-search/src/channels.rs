@@ -413,22 +413,25 @@ impl Record {
             )
             .expect("a Vec takes every write");
         }
-        let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Every worker appends its record when its own search ends, so several
+        // can append at once. Each record goes out in one `write` to a file
+        // opened for appending, which the kernel places at the end of the file
+        // whole, so no two records interleave and none needs to wait for
+        // another.
         // SAFETY: written only before any thread exists (`read_env`).
-        unsafe { (*LOG.0.get()).as_ref() }
+        let written = unsafe { (*LOG.0.get()).as_ref() }
             .map(|path| {
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)
-                    .and_then(|mut f| f.write_all(&out))
+                    .and_then(|mut f| f.write(&out))
             })
             .expect("checked at the top")
             .expect("the record file can be appended to");
+        assert_eq!(written, out.len(), "a record is appended in one write");
     }
 }
-
-static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The file the records are appended to (`YORKIE_DUPSTATS_LOG`).
 static LOG: StartUp<Option<PathBuf>> = StartUp(UnsafeCell::new(None));

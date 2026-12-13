@@ -22,8 +22,6 @@
 //! All of it exists only to produce those lines, so it is `verbose2` only.
 
 use std::io::{self, Write};
-#[cfg(all(not(feature = "csa"), any(test, feature = "capture")))]
-use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "csa")]
 use yorkie_state::Move;
@@ -47,10 +45,12 @@ pub const VALUE_DECISIVE: Value = yorkie_storage::tt::VALUE_DECISIVE;
 pub enum PvOut {
     /// The process's standard output, which is what a USI session writes to.
     Stdout,
-    /// A session's output kept in memory for a test to read back: the buffer
-    /// the rest of that session's lines are written to.
+    /// The lines kept in memory rather than written anywhere, for a test to
+    /// read back: the sink is the main worker's alone while it searches, and
+    /// goes back whole to whoever made it once the search is over
+    /// ([`PvSink::into_out`]).
     #[cfg(any(test, feature = "capture"))]
-    Memory(Arc<Mutex<Vec<u8>>>),
+    Memory(Vec<u8>),
 }
 
 /// The main worker's PV-line destination for one search. A `csa` build's sink
@@ -76,15 +76,21 @@ impl PvSink {
     /// the reply that follows is what the host waits for.
     #[cfg(not(feature = "csa"))]
     pub(crate) fn emit(&mut self, info: &PvInfo) {
-        match &self.out {
+        match &mut self.out {
             PvOut::Stdout => {
                 let _ = write_pv_info(&mut io::stdout().lock(), info);
             }
             #[cfg(any(test, feature = "capture"))]
-            PvOut::Memory(m) => {
-                let _ = write_pv_info(&mut *m.lock().unwrap_or_else(|e| e.into_inner()), info);
+            PvOut::Memory(kept) => {
+                let _ = write_pv_info(kept, info);
             }
         }
+    }
+
+    /// Where the sink wrote, with whatever it kept.
+    #[cfg(not(feature = "csa"))]
+    pub fn into_out(self) -> PvOut {
+        self.out
     }
 
     /// Log one PV line, and keep it when it is the first line.
@@ -192,22 +198,18 @@ pub fn write_pv_info<W: Write + ?Sized>(w: &mut W, info: &PvInfo) -> io::Result<
     w.flush()
 }
 
-/// Where a test's sink writes, kept for the test to read back. A `csa` build's
-/// sink writes to the client's log and keeps its first line itself, so there
-/// it keeps nothing.
+/// How a test reads back what a sink wrote: a USI build's test sink keeps its
+/// lines in memory, and a `csa` build's sink writes to the client's log and
+/// keeps its first line itself.
 #[cfg(test)]
-#[derive(Default)]
-pub(crate) struct Capture {
-    #[cfg(not(feature = "csa"))]
-    out: Arc<Mutex<Vec<u8>>>,
-}
+pub(crate) struct Capture;
 
 #[cfg(test)]
 impl Capture {
-    /// A sink writing here.
+    /// A sink whose lines this reads back.
     pub(crate) fn sink(&self) -> PvSink {
         #[cfg(not(feature = "csa"))]
-        return PvSink::new(PvOut::Memory(Arc::clone(&self.out)));
+        return PvSink::new(PvOut::Memory(Vec::new()));
         #[cfg(feature = "csa")]
         return PvSink::default();
     }
@@ -221,9 +223,10 @@ impl Capture {
     ) -> Option<yorkie_state::Move> {
         #[cfg(not(feature = "csa"))]
         {
-            let _ = sink;
-            let text =
-                String::from_utf8(self.out.lock().expect("capture lock").clone()).expect("ASCII");
+            let PvOut::Memory(kept) = &sink.out else {
+                panic!("a test sink keeps its lines");
+            };
+            let text = String::from_utf8(kept.clone()).expect("ASCII");
             let line = text.lines().rev().find(|l| l.contains(" multipv 1 "))?;
             let first = line.split(" pv ").nth(1)?.split(' ').next()?;
             yorkie_state::parse_usi_move(first.as_bytes(), root).ok()

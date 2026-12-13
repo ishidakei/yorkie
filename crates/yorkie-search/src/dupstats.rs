@@ -522,28 +522,37 @@ impl DupCounts {
         at.record(&mut self.presence[kind.index()]);
     }
 
-    /// Add `other` into these counts.
-    pub fn add(&mut self, other: &Self) {
-        let pairs = self
-            .stores
+    /// How many counts a value holds: every cell of every histogram, then the
+    /// depths lost, then the two lone counts.
+    pub const WORDS: usize =
+        (StoreKind::COUNT + PresenceKind::COUNT + Event::COUNT) * DIMS * BUCKETS
+            + 3 * LOST_BUCKETS
+            + 2;
+
+    /// Every count, in the order [`Self::words_mut`] gives them in: for a sum
+    /// kept one count to an atomic.
+    pub fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.stores
+            .iter()
+            .chain(&self.presence)
+            .chain(&self.events)
+            .flatten()
+            .flatten()
+            .chain(self.ow_lost.iter().flatten())
+            .copied()
+            .chain([self.dup_nodes, self.writer_replaced])
+    }
+
+    /// Every count, writable, in the order [`Self::words`] reads them in.
+    pub fn words_mut(&mut self) -> impl Iterator<Item = &mut u64> + '_ {
+        self.stores
             .iter_mut()
-            .zip(&other.stores)
-            .chain(self.presence.iter_mut().zip(&other.presence))
-            .chain(self.events.iter_mut().zip(&other.events));
-        for (mine, theirs) in pairs {
-            for (row, other_row) in mine.iter_mut().zip(theirs) {
-                for (cell, n) in row.iter_mut().zip(other_row) {
-                    *cell += n;
-                }
-            }
-        }
-        for (row, other_row) in self.ow_lost.iter_mut().zip(&other.ow_lost) {
-            for (cell, n) in row.iter_mut().zip(other_row) {
-                *cell += n;
-            }
-        }
-        self.dup_nodes += other.dup_nodes;
-        self.writer_replaced += other.writer_replaced;
+            .chain(&mut self.presence)
+            .chain(&mut self.events)
+            .flatten()
+            .flatten()
+            .chain(self.ow_lost.iter_mut().flatten())
+            .chain([&mut self.dup_nodes, &mut self.writer_replaced])
     }
 
     /// The total of the store outcome `kind`.
@@ -1091,8 +1100,9 @@ mod tests {
         assert_eq!(counts.events_of(Event::OwKept), 1);
         assert_eq!(counts.ow_lost, [[0, 1, 0, 0], [1, 0, 1, 1], [0; 4]]);
         let mut sum = DupCounts::ZERO;
-        sum.add(&counts);
-        sum.add(&counts);
+        for (n, w) in sum.words_mut().zip(counts.words()) {
+            *n += 2 * w;
+        }
         assert_eq!(sum.ow_lost[1], [2, 0, 2, 2]);
         assert_eq!(sum.events_of(Event::OwKept), 2);
     }
@@ -1221,8 +1231,10 @@ mod tests {
         assert_eq!(h[3], [1, 0, 1, 1, 0]);
         assert_eq!(counts.stores_of(StoreKind::New), 3);
         let mut sum = DupCounts::ZERO;
-        sum.add(&counts);
-        sum.add(&counts);
+        for (n, w) in sum.words_mut().zip(counts.words()) {
+            *n += 2 * w;
+        }
         assert_eq!(sum.stores_of(StoreKind::New), 6);
+        assert_eq!(counts.words().count(), DupCounts::WORDS);
     }
 }
