@@ -37,6 +37,7 @@
 //! stands for the whole 65,536.
 
 use std::cmp::Ordering;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 /// The header's leading magic.
@@ -326,16 +327,17 @@ impl YorkieBook {
     /// well-formed move set and support count, and follows its predecessor in
     /// key order.
     fn validate_section(&self, pathdep: bool, body_end: usize) -> Result<(), YorkieBookError> {
-        let mut previous: Option<&[u8; 32]> = None;
+        // The offset of the previous entry, whose key leads it. An entry lies
+        // past the header, so its offset is never zero.
+        let mut previous: Option<NonZeroUsize> = None;
         for i in 0..self.count(pathdep) {
             let off = self.entry_off(pathdep, i);
             let header_end = off
                 .checked_add(ENTRY_PREFIX_LEN)
                 .filter(|&end| off >= HEADER_LEN && end <= body_end)
                 .ok_or(YorkieBookError::OffsetOutOfRange)?;
-            let h = &self.data[off..header_end];
-            let n_moves = usize::from(u16_at(h, N_MOVES_AT));
-            let n_support = usize::from(u16_at(h, N_SUPPORT_AT));
+            let n_moves = usize::from(u16_at(&self.data, off + N_MOVES_AT));
+            let n_support = usize::from(u16_at(&self.data, off + N_SUPPORT_AT));
             let end = header_end + n_moves * MOVE_LEN + n_support * KEY_LEN;
             if end > body_end {
                 return Err(YorkieBookError::OffsetOutOfRange);
@@ -343,23 +345,27 @@ impl YorkieBook {
             if n_moves == 0 || (n_support == 0) == pathdep {
                 return Err(YorkieBookError::MalformedEntry);
             }
-            let moves = &self.data[header_end..header_end + n_moves * MOVE_LEN];
-            if !weights_well_formed(moves.as_chunks::<MOVE_LEN>().0) {
+            if !weights_well_formed(
+                self.data[header_end..header_end + n_moves * MOVE_LEN]
+                    .as_chunks::<MOVE_LEN>()
+                    .0,
+            ) {
                 return Err(YorkieBookError::MalformedEntry);
             }
 
-            let key = self.key(pathdep, i);
             if let Some(prev) = previous {
-                let in_order = match prev.cmp(key) {
-                    Ordering::Less => true,
-                    Ordering::Equal => pathdep,
-                    Ordering::Greater => false,
-                };
+                let prev = prev.get();
+                let in_order =
+                    match self.data[prev..prev + KEY_LEN].cmp(&self.data[off..off + KEY_LEN]) {
+                        Ordering::Less => true,
+                        Ordering::Equal => pathdep,
+                        Ordering::Greater => false,
+                    };
                 if !in_order {
                     return Err(YorkieBookError::KeysOutOfOrder);
                 }
             }
-            previous = Some(key);
+            previous = NonZeroUsize::new(off);
         }
         Ok(())
     }

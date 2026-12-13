@@ -627,12 +627,19 @@ impl Cluster {
 
     /// Empty every stored key.
     #[inline]
+    #[cfg_attr(
+        feature = "tt-entry16",
+        expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named where it is read, not held by an iterator over the cluster"
+        )
+    )]
     fn reset_keys(&self) {
         #[cfg(not(feature = "tt-entry16"))]
         self.keys.store(0, REL);
         #[cfg(feature = "tt-entry16")]
-        for key in &self.keys {
-            key.store(0, REL);
+        for slot in 0..CLUSTER_SIZE {
+            self.keys[slot].store(0, REL);
         }
     }
 
@@ -647,6 +654,13 @@ impl Cluster {
     /// above it, which a probe reaches only when the lowest match is rejected,
     /// are compared one by one.
     #[inline]
+    #[cfg_attr(
+        feature = "tt-entry16",
+        expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named where it is read, not held by an iterator over the cluster"
+        )
+    )]
     fn matches(&self, k: TteKey) -> u32 {
         #[cfg(not(feature = "tt-entry16"))]
         {
@@ -670,8 +684,8 @@ impl Cluster {
         #[cfg(feature = "tt-entry16")]
         {
             let mut set = 0;
-            for (slot, key) in self.keys.iter().enumerate() {
-                if key_matches(key.load(REL), k) {
+            for slot in 0..CLUSTER_SIZE {
+                if key_matches(self.keys[slot].load(REL), k) {
                     set |= 1 << slot;
                 }
             }
@@ -744,10 +758,14 @@ impl<'a> ClusterRef<'a> {
 
     /// Zero every entry, and with it every mark.
     #[inline]
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each slot is named where it is read, not held by an iterator over the cluster"
+    )]
     fn reset(self) {
         self.cluster.reset_keys();
-        for entry in &self.cluster.entry {
-            entry.reset();
+        for slot in 0..CLUSTER_SIZE {
+            self.cluster.entry[slot].reset();
         }
         #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
         self.marks.0.store(0, REL);
@@ -850,20 +868,21 @@ impl<'a> ClusterRef<'a> {
         #[cfg(all(feature = "verbose3", feature = "tt-entry16"))]
         let k = k | (marks.bits() as TteKey) << MARK_SHIFT;
 
-        let entry = &self.cluster.entry[slot];
+        // The entry is indexed before the key is read: the index's check bounds
+        // `slot`, so the key's shift by `KEY_BITS · slot` needs no mask.
+        let old_depth8 = self.cluster.entry[slot].depth8.load(REL);
         let old_key = self.cluster.key(slot);
-        let old_depth8 = entry.depth8.load(REL);
-        let old_gen_bound8 = entry.gen_bound8.load(REL);
-        let old_move16 = entry.move16.load(REL);
-        let old_value16 = entry.value16.load(REL);
-        let old_eval16 = entry.eval16.load(REL);
+        let old_gen_bound8 = self.cluster.entry[slot].gen_bound8.load(REL);
+        let old_move16 = self.cluster.entry[slot].move16.load(REL);
+        let old_value16 = self.cluster.entry[slot].value16.load(REL);
+        let old_eval16 = self.cluster.entry[slot].eval16.load(REL);
         #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
         let old_marks = self.marks(slot);
 
         // Preserve the old move if we don't have a new one for this position.
         let new_move16 = m.map_or(0, NonZeroU16::get);
         if (m.is_some() || !key_matches(old_key, k)) && new_move16 != old_move16 {
-            entry.move16.store(new_move16, REL);
+            self.cluster.entry[slot].move16.store(new_move16, REL);
         }
 
         // The depth comparison is in `i32` to match the reference's `int`
@@ -890,10 +909,10 @@ impl<'a> ClusterRef<'a> {
                 if old_key != k {
                     self.cluster.set_key(slot, k);
                 }
-                entry.depth8.store(depth8, REL);
-                entry.gen_bound8.store(gen_bound8, REL);
-                entry.value16.store(v as i16, REL);
-                entry.eval16.store(ev as i16, REL);
+                self.cluster.entry[slot].depth8.store(depth8, REL);
+                self.cluster.entry[slot].gen_bound8.store(gen_bound8, REL);
+                self.cluster.entry[slot].value16.store(v as i16, REL);
+                self.cluster.entry[slot].eval16.store(ev as i16, REL);
                 #[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
                 self.marks.set(slot, marks);
             }
@@ -905,7 +924,7 @@ impl<'a> ClusterRef<'a> {
             && Bound::from_u8((old_gen_bound8 & BOUND_MASK) >> BOUND_SHIFT) != Bound::Exact
             && is_decisive_score(old_value16 as Value)
         {
-            entry.depth8.store(old_depth8 - 1, REL);
+            self.cluster.entry[slot].depth8.store(old_depth8 - 1, REL);
         }
     }
 
@@ -913,9 +932,8 @@ impl<'a> ClusterRef<'a> {
     /// (`TTWriter::penalize`).
     #[inline]
     fn penalize(self, slot: usize, penalty: Depth) {
-        let entry = &self.cluster.entry[slot];
-        let depth8 = (entry.depth8.load(REL) as Depth - penalty).max(0);
-        entry.depth8.store(depth8 as u8, REL);
+        let depth8 = (self.cluster.entry[slot].depth8.load(REL) as Depth - penalty).max(0);
+        self.cluster.entry[slot].depth8.store(depth8 as u8, REL);
     }
 }
 
@@ -932,8 +950,7 @@ impl Cluster {
     /// holds another position or nothing.
     #[inline]
     fn depth_of(&self, slot: usize, k: TteKey) -> Option<Depth> {
-        let entry = &self.entry[slot];
-        let depth8 = entry.depth8.load(REL);
+        let depth8 = self.entry[slot].depth8.load(REL);
         (depth8 != 0 && key_matches(self.key(slot), k)).then_some(depth8 as Depth + DEPTH_NONE)
     }
 
@@ -947,9 +964,8 @@ impl Cluster {
         k: TteKey,
         curr_generation: u8,
     ) -> Option<(Depth, bool)> {
-        let entry = &self.entry[slot];
-        let depth8 = entry.depth8.load(REL);
-        let current = relative_age(entry.gen_bound8.load(REL), curr_generation) == 0;
+        let depth8 = self.entry[slot].depth8.load(REL);
+        let current = relative_age(self.entry[slot].gen_bound8.load(REL), curr_generation) == 0;
         (depth8 != 0 && key_matches(self.key(slot), k))
             .then_some((depth8 as Depth + DEPTH_NONE, current))
     }
@@ -1275,13 +1291,20 @@ impl TranspositionTable {
     /// Its only consumer is the search `info` line's `hashfull` field, so it is
     /// compiled only into a build that prints one.
     #[cfg(feature = "verbose2")]
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each cluster and slot is named where it is read, not held by an iterator"
+    )]
     pub fn hashfull(&self, max_age: u8) -> u32 {
         let generation = GENERATION8.load(REL);
         let mut cnt = 0u32;
-        for cluster in self.clusters.iter().take(1000) {
-            for entry in &cluster.entry {
-                if entry.is_occupied()
-                    && relative_age(entry.gen_bound8.load(REL), generation) <= max_age
+        for ci in 0..1000 {
+            for slot in 0..CLUSTER_SIZE {
+                if self.clusters[ci].entry[slot].is_occupied()
+                    && relative_age(
+                        self.clusters[ci].entry[slot].gen_bound8.load(REL),
+                        generation,
+                    ) <= max_age
                 {
                     cnt += 1;
                 }

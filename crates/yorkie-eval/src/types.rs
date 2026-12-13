@@ -478,12 +478,17 @@ impl OwnedNetwork {
 
     /// A typed mutable view of `span` in the block being filled.
     fn slice_mut<T>(&mut self, span: Span) -> &mut [T] {
-        let bytes = &mut self.bytes[span.offset..span.offset + span.count * size_of::<T>()];
         // SAFETY: the span starts on a 64-byte boundary inside the block, so
         // the pointer is aligned for `T`, and it covers exactly `span.count`
         // elements of zeroed — hence valid — bytes. The borrow is tied to
         // `&mut self`, so no other view of the block is live.
-        unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut T, span.count) }
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.bytes[span.offset..span.offset + span.count * size_of::<T>()].as_mut_ptr()
+                    as *mut T,
+                span.count,
+            )
+        }
     }
 }
 
