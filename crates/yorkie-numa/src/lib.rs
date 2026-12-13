@@ -24,7 +24,6 @@ mod text;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use text::{Decimal, atoi_usize, path_segment};
 
@@ -414,19 +413,15 @@ pub fn system_threads() -> CpuIndex {
         .max(1)
 }
 
-/// The set of CPUs the process was allowed to run on **at startup**, captured
-/// once.
+/// The set of CPUs the calling thread may run on, read from the kernel on every
+/// call.
 ///
-/// A deliberate startup snapshot, so a check does not change its answer as the
-/// live affinity changes over time. On non-Linux targets it degrades to all
-/// system threads.
-pub fn startup_affinity() -> &'static BTreeSet<CpuIndex> {
-    static STARTUP: OnceLock<BTreeSet<CpuIndex>> = OnceLock::new();
-    STARTUP.get_or_init(capture_process_affinity)
-}
-
+/// Read on the thread that starts the engine, before anything narrows that
+/// thread's affinity, it is the set the process was started with. The caller
+/// keeps that snapshot, so a check does not change its answer as the live
+/// affinity changes later. On non-Linux targets it is all system threads.
 #[cfg(target_os = "linux")]
-fn capture_process_affinity() -> BTreeSet<CpuIndex> {
+pub fn process_affinity() -> BTreeSet<CpuIndex> {
     // A fixed 1024-CPU `cpu_set_t`. A machine that exceeds it fails loud at pin
     // time rather than silently mis-pinning.
     let mut cpus = BTreeSet::new();
@@ -449,7 +444,7 @@ fn capture_process_affinity() -> BTreeSet<CpuIndex> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn capture_process_affinity() -> BTreeSet<CpuIndex> {
+pub fn process_affinity() -> BTreeSet<CpuIndex> {
     (0..system_threads()).collect()
 }
 

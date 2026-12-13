@@ -23,6 +23,8 @@ mod config;
 pub mod cut;
 pub mod large_page;
 pub mod mapped;
+#[cfg(feature = "dupstats")]
+pub mod startup;
 pub mod tt;
 pub mod yorkie_book;
 

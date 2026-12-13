@@ -21,6 +21,11 @@ usage:
 const MESSAGE_BYTES: usize = 8 * 1024;
 
 fn main() -> ExitCode {
+    // SAFETY: the process's first thread is the only one.
+    #[cfg(feature = "dupstats")]
+    unsafe {
+        yorkie_protocol::read_dupstats_env()
+    };
     // The arguments arrive as the bytes the operating system holds them as:
     // this engine's own text is ASCII, and anything else is quoted back rather
     // than decoded.

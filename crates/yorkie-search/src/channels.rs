@@ -17,7 +17,8 @@
 //!   its place in the move loop, the window it was searched with, its value,
 //!   its nodes and whether it became the best move.
 //!
-//! Three environment variables steer it, each read once: `YORKIE_DUPSTATS_LOG`
+//! Three environment variables steer it, read once at start-up
+//! ([`read_env`]): `YORKIE_DUPSTATS_LOG`
 //! names the file the records are appended to (nothing is written without
 //! it); `YORKIE_DUPSTATS_REF_OUT` names a file the main worker writes, for
 //! every interior position it visited in each iteration, the move its first
@@ -25,13 +26,15 @@
 //! against. The module exists only in a `dupstats` build, and nothing in it is
 //! read by the search.
 
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::{Mutex, OnceLock};
+use std::path::PathBuf;
 
 use yorkie_state::text::{atoi_u16, atoi_u64};
 use yorkie_state::{Move, TextWriter, write_usi_move};
 use yorkie_storage::cut::{Cut, on_main};
+use yorkie_storage::startup::StartUp;
 use yorkie_storage::{Bound, TTData, VALUE_NONE, Value};
 
 use crate::dupstats::WriterId;
@@ -176,7 +179,9 @@ impl TtUse {
     pub fn reset(&mut self, worker: u8) {
         self.counts.iter_mut().for_each(|r| r.fill(0));
         self.refs.iter_mut().for_each(|r| r.fill(0));
-        self.recording = (worker == 0 && env().ref_out.is_some()).then(HashMap::new);
+        // SAFETY: written only before any thread exists (`read_env`).
+        let ref_out = unsafe { (*REF_OUT.0.get()).is_some() };
+        self.recording = (worker == 0 && ref_out).then(HashMap::new);
     }
 
     /// Count one use of an entry.
@@ -214,11 +219,17 @@ impl TtUse {
         if !hit {
             return;
         }
-        if let Some(lone) = reference() {
-            let kind = match lone.get(&(it, key)) {
+        // SAFETY: written only before any thread exists (`read_env`).
+        let lone = unsafe {
+            (*REFERENCE.0.get())
+                .as_ref()
+                .map(|lone| lone.get(&(it, key)).copied())
+        };
+        if let Some(lone) = lone {
+            let kind = match lone {
                 None => 0,
                 Some(0) if move16 == 0 => 1,
-                Some(&m) if m == move16 => 2,
+                Some(m) if m == move16 => 2,
                 Some(0) => 4,
                 Some(_) if move16 == 0 => 5,
                 Some(_) => 3,
@@ -326,17 +337,22 @@ impl Record {
     /// write the reference file, if this worker records one. `nodes` is the
     /// worker's node count for the whole search.
     pub fn flush(&mut self, worker: u8, nodes: u64) {
-        let env = env();
-        if let (Some(path), Some(rec)) = (&env.ref_out, self.tt.recording.take()) {
+        // A recording is made only when a reference file is named (`reset`).
+        if let Some(rec) = self.tt.recording.take() {
             let mut text = Vec::with_capacity(rec.len() * 24);
             for ((it, key), m) in rec {
                 writeln!(text, "{it}\t{key:x}\t{m}").expect("a Vec takes every write");
             }
-            std::fs::write(path, text).expect("the reference file can be written");
+            // SAFETY: written only before any thread exists (`read_env`).
+            unsafe { (*REF_OUT.0.get()).as_ref() }
+                .map(|path| std::fs::write(path, text))
+                .expect("a recording is made only when a reference file is named")
+                .expect("the reference file can be written");
         }
-        let Some(path) = &env.log else {
+        // SAFETY: as above.
+        if unsafe { (*LOG.0.get()).is_none() } {
             return;
-        };
+        }
         let mut out = Vec::new();
         let w = worker;
         writeln!(out, "worker\t{w}\t{nodes}").expect("a Vec takes every write");
@@ -398,54 +414,60 @@ impl Record {
             .expect("a Vec takes every write");
         }
         let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| f.write_all(&out))
+        // SAFETY: written only before any thread exists (`read_env`).
+        unsafe { (*LOG.0.get()).as_ref() }
+            .map(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut f| f.write_all(&out))
+            })
+            .expect("checked at the top")
             .expect("the record file can be appended to");
     }
 }
 
-static LOG_LOCK: Mutex<()> = Mutex::new(());
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct Env {
-    log: Option<std::path::PathBuf>,
-    ref_out: Option<std::path::PathBuf>,
-    ref_in: Option<std::path::PathBuf>,
-}
+/// The file the records are appended to (`YORKIE_DUPSTATS_LOG`).
+static LOG: StartUp<Option<PathBuf>> = StartUp(UnsafeCell::new(None));
 
-fn env() -> &'static Env {
-    static ENV: OnceLock<Env> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let path = |name| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(Into::into)
-        };
-        Env {
-            log: path("YORKIE_DUPSTATS_LOG"),
-            ref_out: path("YORKIE_DUPSTATS_REF_OUT"),
-            ref_in: path("YORKIE_DUPSTATS_REF_IN"),
-        }
-    })
-}
+/// The reference file the main worker writes (`YORKIE_DUPSTATS_REF_OUT`).
+static REF_OUT: StartUp<Option<PathBuf>> = StartUp(UnsafeCell::new(None));
 
 /// The lone search's record, when `YORKIE_DUPSTATS_REF_IN` names one.
-fn reference() -> Option<&'static HashMap<(u8, u64), u16>> {
-    static REF: OnceLock<Option<HashMap<(u8, u64), u16>>> = OnceLock::new();
-    REF.get_or_init(|| {
-        let path = env().ref_in.as_ref()?;
-        let text = std::fs::read(path).expect("the reference file can be read");
-        Some(
-            text.split(|&b| b == b'\n')
-                .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-                .filter(|line| !line.is_empty())
-                .map(parse_ref_line)
-                .collect(),
-        )
-    })
-    .as_ref()
+static REFERENCE: StartUp<Option<HashMap<(u8, u64), u16>>> = StartUp(UnsafeCell::new(None));
+
+/// Read the three environment variables and load the reference file the third
+/// names. Panics when that file cannot be read.
+///
+/// # Safety
+///
+/// No other thread of the process exists: the binary calls this at start-up,
+/// before it builds an engine.
+pub unsafe fn read_env() {
+    let path = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let reference = path("YORKIE_DUPSTATS_REF_IN").map(|path| {
+        std::fs::read(path)
+            .expect("the reference file can be read")
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter(|line| !line.is_empty())
+            .map(parse_ref_line)
+            .collect()
+    });
+    // SAFETY: no other thread exists to read or write these (the caller's
+    // promise).
+    unsafe {
+        *LOG.0.get() = path("YORKIE_DUPSTATS_LOG");
+        *REF_OUT.0.get() = path("YORKIE_DUPSTATS_REF_OUT");
+        *REFERENCE.0.get() = reference;
+    }
 }
 
 fn parse_ref_line(line: &[u8]) -> ((u8, u64), u16) {

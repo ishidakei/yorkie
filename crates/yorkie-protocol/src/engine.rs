@@ -1022,6 +1022,10 @@ impl<P: EngineSink> Engine<P> {
     /// ([`Self::new`]) delegates here with [`Prng::random_seed`]; tests inject a
     /// fixed seed for deterministic book / `rtime` behaviour.
     pub fn with_book_seed(sink: P, book_seed: u64) -> Self {
+        // Read first, on the thread that will read commands and before that
+        // thread is pinned to the shared CPU ([`Self::pin_to_shared_cpu`]), so
+        // it is the set the process was started with.
+        let startup_affinity = yorkie_numa::process_affinity();
         let settings = Settings::new();
         let threads = settings.threads();
         // Rebuild the machine's NUMA layout and the worker → CPU assignment from
@@ -1105,7 +1109,7 @@ impl<P: EngineSink> Engine<P> {
             vote_buffers: Some(VoteBuffers::for_pool(workers)),
             eval_root: network_file::executable_directory(),
             sysfs_root: PathBuf::from(SYSFS_ROOT),
-            startup_affinity: yorkie_numa::startup_affinity().clone(),
+            startup_affinity,
             #[cfg(low_priority_worker)]
             low_priority_refusal_reported: false,
         }
@@ -3301,10 +3305,12 @@ impl WorkerPlan {
     /// pin themselves somewhere the test runner permits.
     #[cfg(all(test, not(feature = "csa")))]
     fn of_allowed_cpus(requested: usize) -> Self {
+        // A plan borrows its lists for the life of the process, so the test's
+        // are kept in a static: leaked instead, they would be a leak to miri.
         static ALLOWED: std::sync::OnceLock<(Vec<usize>, Vec<NumaIndex>)> =
             std::sync::OnceLock::new();
         let (cpus, nodes) = ALLOWED.get_or_init(|| {
-            let cpus: Vec<usize> = yorkie_numa::startup_affinity().iter().copied().collect();
+            let cpus: Vec<usize> = yorkie_numa::process_affinity().into_iter().collect();
             // The node has to be one this binary declares a region for, since a
             // spawned helper selects its network from it.
             let nodes = vec![config::EVAL_REGION_NODES[0]; cpus.len().max(1)];

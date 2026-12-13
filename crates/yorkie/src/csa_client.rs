@@ -24,6 +24,11 @@ build it without that feature for the USI engine.
 ";
 
 pub(crate) fn main() -> ExitCode {
+    // SAFETY: the process's first thread is the only one.
+    #[cfg(feature = "dupstats")]
+    unsafe {
+        yorkie_protocol::read_dupstats_env()
+    };
     let mut bytes = [0u8; 1024];
     let mut message = TextWriter::new(&mut bytes);
     let code = run(&mut message);

@@ -1,8 +1,11 @@
 //! Switches that cut one channel between the workers of a parallel search, for
 //! measuring which shared state changes the main worker's tree.
 //!
-//! The switches are read once, from the `YORKIE_DUPSTATS_CUT` environment
-//! variable: a comma-separated list of [`Cut`] names. With the variable unset
+//! The switches are read once, at start-up ([`read_env`]), from the
+//! `YORKIE_DUPSTATS_CUT` environment variable: a comma-separated list of
+//! [`Cut`] names. They do not change after that, so they are held as a plain
+//! value in a [`StartUp`] cell, written before any thread exists and read at
+//! each place of use. With the variable unset
 //! or empty every switch is off and a `dupstats` build searches as a build
 //! without the feature does. The module exists only in a `dupstats` build.
 //!
@@ -11,8 +14,9 @@
 //! search, whose one worker is the main one), so a measurement compares a
 //! many-worker search with a one-worker search under the same switches.
 
-use std::cell::Cell;
-use std::sync::OnceLock;
+use std::cell::{Cell, UnsafeCell};
+
+use crate::startup::StartUp;
 
 /// One channel cut, or one restriction on what the main worker takes from a
 /// table entry.
@@ -80,7 +84,24 @@ impl Cut {
 /// per worker; a worker past the last takes its index modulo this.
 pub const REGIONS: usize = 64;
 
-static CUTS: OnceLock<u32> = OnceLock::new();
+/// The switches that are on, as a bit set: none until [`read_env`] writes what
+/// the environment names, which the binary does at start-up, before it starts
+/// any thread. Never written after that.
+static CUTS: StartUp<u32> = StartUp(UnsafeCell::new(0));
+
+/// Read `YORKIE_DUPSTATS_CUT` and turn on the switches it names. A switch read
+/// before it is off.
+///
+/// # Safety
+///
+/// No other thread of the process exists: the binary calls this at start-up,
+/// before it builds an engine.
+pub unsafe fn read_env() {
+    let cuts = parse(&std::env::var("YORKIE_DUPSTATS_CUT").unwrap_or_default());
+    // SAFETY: no other thread exists to read or write it (the caller's
+    // promise).
+    unsafe { *CUTS.0.get() = cuts };
+}
 
 /// The switches `spec` names, as a bit set. Panics on a name that is not one,
 /// so a misspelt switch cannot pass for a measurement with it off.
@@ -96,14 +117,11 @@ pub fn parse(spec: &str) -> u32 {
         .fold(0, |a, b| a | b)
 }
 
-fn cuts() -> u32 {
-    *CUTS.get_or_init(|| parse(&std::env::var("YORKIE_DUPSTATS_CUT").unwrap_or_default()))
-}
-
 /// Whether switch `cut` is on.
 #[inline]
 pub fn on(cut: Cut) -> bool {
-    cuts() & cut.bit() != 0
+    // SAFETY: written only before any thread exists (`read_env`).
+    (unsafe { *CUTS.0.get() }) & cut.bit() != 0
 }
 
 /// Whether switch `cut` is on and the calling thread is running the main

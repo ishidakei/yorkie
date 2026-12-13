@@ -46,6 +46,24 @@ pub use usi::{Stdout, UsiEngine, UsiOutput};
 /// `CHANGELOG.md`), not an upstream-tracking number.
 pub const ENGINE_NAME: &[u8] = b"Yorkie 3.4.0";
 
+/// Read the environment variables a `dupstats` build's measurements are
+/// steered by: which channels between the workers are cut, and where the
+/// records go. A process that never calls it measures with every channel open
+/// and writes no record.
+///
+/// # Safety
+///
+/// No other thread of the process exists: the binary calls this first thing,
+/// before it builds an engine.
+#[cfg(feature = "dupstats")]
+pub unsafe fn read_dupstats_env() {
+    // SAFETY: the caller's promise.
+    unsafe {
+        yorkie_storage::cut::read_env();
+        yorkie_search::channels::read_env();
+    }
+}
+
 /// Serialises the tests that build an engine or a worker pool.
 ///
 /// A session's state is the process's: the transposition table, which every
