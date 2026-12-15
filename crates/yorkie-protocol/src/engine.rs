@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 #[cfg(low_priority_worker)]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
+use yorkie_search::book::{GAME_PATH, GAME_PATH_LEN};
 // The engine waits on a clock in two places: the hold of a `go infinite` reply,
 // a clause that arrives with `verbose2`, and the bounded wait for a
 // low-priority worker.
@@ -43,8 +43,8 @@ use yorkie_search::worker_block::WorkerIndex;
 use yorkie_search::{
     BEST_MOVE_TALLY, BookConfig, BookHit, EnteringKingConfig, Prng, QSearch, RootMove, RootWidth,
     SearchControl, SharedHistories, TimeControl, TimeInput, TimeManagement, VALUE_INFINITE,
-    WorkerHistories, WorkerResult, WorkerVote, YorkieProbe, declaration_win, generate_root_moves,
-    probe_book, select_best_worker,
+    WorkerHistories, WorkerResult, WorkerVote, declaration_win, generate_root_moves, probe_book,
+    select_best_worker,
 };
 // The PV-line surface: only a `verbose2` build renders one, so only it needs
 // the line's data type, the sink the search emits through and the output
@@ -95,16 +95,10 @@ const SEARCH_MAX_DEPTH: i32 = 245;
 /// this binary was built for.
 const SYSFS_ROOT: &str = "/sys";
 
-/// Moves one `position` command may carry. A shogi game reaches its result in a
-/// few hundred plies — a build that sets a draw ply cap stops one far sooner —
-/// so the bound is out of a game's reach, and a command that exceeds it is
-/// refused rather than allowed to grow the buffer that holds it.
-pub(crate) const MAX_POSITION_MOVES: usize = 1024;
-
-/// Positions one game path holds: the starting position and one after each of
-/// at most [`MAX_POSITION_MOVES`] moves. A command longer than that is refused,
-/// so a path never needs more room than this.
-const GAME_PATH_CAPACITY: usize = MAX_POSITION_MOVES + 1;
+// The moves one `position` command may carry, and so the positions one game
+// path holds. A command that exceeds the bound is refused before any of its
+// positions is recorded ([`Engine::set_position`]).
+pub(crate) use yorkie_search::book::{GAME_PATH_CAPACITY, MAX_POSITION_MOVES};
 
 /// Room the retained SFEN buffer starts with: enough for the longest SFEN a
 /// board can spell — every square occupied by a promoted piece, both hands
@@ -412,15 +406,15 @@ struct LoadedBook {
 }
 
 /// The yorkie book one `go` probes: none when no yorkie book is loaded or
-/// `USI_OwnBook` is off, and `fill` writing the game path into [`GAME_PATH`]
-/// only for a book that will read it.
+/// `USI_OwnBook` is off, and `fill` writing the game path into
+/// [`yorkie_search::book::GAME_PATH`] only for a book that will read it.
 fn yorkie_for_go(
     own_book: bool,
     loaded: Option<&YorkieBook>,
-    fill: impl FnOnce(&mut Vec<PackedSfen>),
+    fill: impl FnOnce(),
 ) -> Option<&YorkieBook> {
     let book = loaded.filter(|_| own_book)?;
-    fill(&mut GAME_PATH.lock().unwrap_or_else(PoisonError::into_inner));
+    fill();
     Some(book)
 }
 
@@ -578,16 +572,6 @@ static FIRST_FINISH: yorkie_search::timeline::FirstFinish =
 /// Raised by the coordinator while it is thinking ahead, so the command that
 /// ends that search knows to join the coordinator rather than leave it running.
 static PONDERING: AtomicBool = AtomicBool::new(false);
-
-/// Every position of the game so far, which a `go`'s yorkie-book probe reads
-/// ([`Engine::fill_game_path`]).
-///
-/// It is the session's rather than handed over so that a `go` neither
-/// allocates nor waits for it to come back: it is written only between
-/// searches, after the previous coordinator has been joined, and read only by
-/// the coordinator's book probe. Its room is reserved when a yorkie book is
-/// loaded.
-static GAME_PATH: Mutex<Vec<PackedSfen>> = Mutex::new(Vec::new());
 
 /// The part of a game path — a `position` command's starting position, then
 /// the position after each of its moves — that counts as having occurred once
@@ -1590,38 +1574,51 @@ impl<P: EngineSink> Engine<P> {
         books.get(self.yorkie_choice)
     }
 
-    /// Give every game-path buffer room for the longest game a `position`
-    /// command may name, so that recording and handing over a path allocates
-    /// nothing once the game has started.
+    /// Give both recorded paths room for the longest game a `position` command
+    /// may name, so that recording a path allocates nothing once the game has
+    /// started.
     fn reserve_game_path(&mut self) {
-        let shared = &mut *GAME_PATH.lock().unwrap_or_else(PoisonError::into_inner);
         for path in [
             &mut self.last_position.path,
             &mut self.pending_position.path,
-            shared,
         ] {
             path.reserve_exact(GAME_PATH_CAPACITY - path.len());
         }
     }
 
-    /// Write into `out` every position of the game the last `position` command
-    /// named: its starting position, then the position after each of its
-    /// moves, the current one last — less the leading positions
-    /// [`seen_positions`] trims away. What a path-dependent yorkie-book entry
-    /// is matched against.
+    /// Write into [`yorkie_search::book::GAME_PATH`] every position of the game
+    /// the last `position` command named: its starting position, then the
+    /// position after each of its moves, the current one last — less the
+    /// leading positions [`seen_positions`] trims away. What a path-dependent
+    /// yorkie-book entry is matched against.
     ///
     /// A command read before the book was loaded recorded no path, and the
     /// current position then stands alone.
-    fn fill_game_path(&self, out: &mut Vec<PackedSfen>) {
-        out.clear();
+    ///
+    /// Called on the command thread while no search runs: the previous
+    /// coordinator has been joined, and the next is started after this
+    /// returns, which is what hands the path to its probe.
+    fn fill_game_path(&self) {
         if self.last_position.path.is_empty() {
-            out.push(sfen_pack(&self.pos));
-        } else {
-            out.extend_from_slice(seen_positions(
-                &self.last_position.path,
-                self.yorkie_path_skip,
-            ));
+            // SAFETY: no other thread reads the path while no search runs.
+            unsafe {
+                GAME_PATH[0] = sfen_pack(&self.pos);
+                GAME_PATH_LEN = 1;
+            }
+            return;
         }
+        let seen = seen_positions(&self.last_position.path, self.yorkie_path_skip);
+        // A recorded path is at most `GAME_PATH_CAPACITY` long: a command of
+        // more than `MAX_POSITION_MOVES` moves is refused before it is kept.
+        debug_assert!(seen.len() <= GAME_PATH_CAPACITY);
+        // SAFETY: as just stated.
+        unsafe { std::hint::assert_unchecked(seen.len() <= GAME_PATH_CAPACITY) };
+        for (i, position) in seen.iter().enumerate() {
+            // SAFETY: no other thread reads the path while no search runs.
+            unsafe { GAME_PATH[i] = *position };
+        }
+        // SAFETY: as for the positions.
+        unsafe { GAME_PATH_LEN = seen.len() };
     }
 
     /// Make the engine ready to play: hold the machine against the layout this
@@ -2308,8 +2305,8 @@ impl<P: EngineSink> Engine<P> {
         // with no job, all but the path skip, which a session may override.
         let book = self.book;
         let own_book = self.settings.usi_own_book();
-        let yorkie = yorkie_for_go(own_book, self.chosen_yorkie_book(), |out| {
-            self.fill_game_path(out)
+        let yorkie = yorkie_for_go(own_book, self.chosen_yorkie_book(), || {
+            self.fill_game_path()
         });
         self.book_seed = self
             .book_seed
@@ -3973,7 +3970,9 @@ struct CoordinatorJob<P: EngineSink> {
     /// The loaded opening book to probe once, if any.
     book: Option<&'static LoadedBook>,
     /// The loaded yorkie book, present only when one is loaded and
-    /// `USI_OwnBook` is on. The game it is probed for is in [`GAME_PATH`].
+    /// `USI_OwnBook` is on. The game it is probed for is in
+    /// [`yorkie_search::book::GAME_PATH`], written before this job's thread
+    /// was started.
     yorkie: Option<&'static YorkieBook>,
     /// `USI_OwnBook` — the master gate; when off the book is never probed.
     own_book: bool,
@@ -4191,12 +4190,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // reply for `go infinite`.
     if own_book && (book.is_some() || yorkie.is_some()) {
         let mut prng = Prng::new(book_seed);
-        let path = yorkie.map(|_| GAME_PATH.lock().unwrap_or_else(PoisonError::into_inner));
-        let probe = yorkie
-            .zip(path.as_deref())
-            .map(|(book, path)| YorkieProbe { book, path });
         let probed = probe_book(
-            probe.as_ref(),
+            yorkie,
             book.map_or(&[], |loaded| &loaded.books[..]),
             book.is_some_and(|loaded| loaded.ignore_book_ply),
             &pos,
@@ -4206,8 +4201,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             },
             &mut prng,
         );
-        // The path is not held through the thinking-ahead search a hit starts.
-        drop(path);
         #[cfg(feature = "verbose1")]
         {
             let mut bytes = [0u8; BOOK_DIAGNOSTIC_BYTES];
@@ -4597,13 +4590,13 @@ mod tests {
     #[test]
     fn usi_own_book_off_leaves_the_yorkie_book_unprobed() {
         let book = empty_yorkie_book();
-        let probed = yorkie_for_go(true, Some(&book), |_| {});
+        let probed = yorkie_for_go(true, Some(&book), || {});
         assert!(probed.is_some(), "on with a book loaded → probed");
-        let probed = yorkie_for_go(false, Some(&book), |_| {
+        let probed = yorkie_for_go(false, Some(&book), || {
             panic!("no game path is built for a book that is not read")
         });
         assert!(probed.is_none(), "USI_OwnBook off → not probed");
-        assert!(yorkie_for_go(true, None, |_| {}).is_none());
+        assert!(yorkie_for_go(true, None, || {}).is_none());
     }
 
     /// A yorkie-book list of `weights`, the files named by their index.
@@ -4660,10 +4653,13 @@ mod tests {
     }
 
     /// The game path a `go` reads.
+    /// The caller holds `serial_session()`, which every test that writes the
+    /// path holds.
     fn game_path(engine: &Engine<UsiSink<Buffer>>) -> Vec<PackedSfen> {
-        let mut path = Vec::new();
-        engine.fill_game_path(&mut path);
-        path
+        engine.fill_game_path();
+        // SAFETY: the caller's lock keeps every other writer out.
+        let len = unsafe { GAME_PATH_LEN };
+        (0..len).map(|i| unsafe { GAME_PATH[i] }).collect()
     }
 
     /// The game path is every position the last `position` command passed

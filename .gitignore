@@ -32,6 +32,10 @@ settings.local.json
 # machine's allocation and means nothing on another, so it is never committed.
 /.yorkie-cpu-ledger*
 
+# The output of self-play rounds, one directory per round. Measurement records
+# of one machine, never committed.
+/match-rounds/
+
 # Python bytecode caches. CPython regenerates them per interpreter on every
 # machine that runs a script, so they are never committed.
 __pycache__/

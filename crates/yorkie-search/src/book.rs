@@ -8,7 +8,7 @@
 //! A yorkie book ([`yorkie_storage::YorkieBook`]), when one is loaded, is
 //! probed ahead of every `.ybb`. Its path-dependent entries apply only when
 //! certain earlier positions have occurred in the game, so its probe takes the
-//! game's positions as well as the current one ([`YorkieProbe`]). A hit there
+//! game's positions as well as the current one ([`GAME_PATH`]). A hit there
 //! answers the position; a miss falls through to the `.ybb` probe unchanged.
 //! Of the book settings, only `USI_OwnBook` (the caller's gate),
 //! `BookIgnoreRate` and `BookPvMoves` apply to it: it has no mirrored probe and
@@ -32,15 +32,45 @@ use yorkie_state::{
 };
 use yorkie_storage::{Book, BookMove, YorkieBook};
 
-/// A yorkie book and the game it is probed for: every position the game has
-/// reached, as packed keys, the current one included.
-#[derive(Clone, Copy)]
-pub struct YorkieProbe<'a> {
-    /// The loaded book.
-    pub book: &'a YorkieBook,
-    /// The positions seen so far, in game order; the last is the position
-    /// being probed.
-    pub path: &'a [PackedSfen],
+/// Moves one game handed to the engine may carry. A shogi game reaches its
+/// result in a few hundred plies — a build that sets a draw ply cap stops one
+/// far sooner — so the bound is out of a game's reach, and a game that exceeds
+/// it is refused where it enters the engine, before a position of it is kept.
+pub const MAX_POSITION_MOVES: usize = 1024;
+
+/// Positions one game path holds: the starting position and one after each of
+/// at most [`MAX_POSITION_MOVES`] moves. A longer game is refused before it is
+/// recorded, so a path never needs more room than this.
+pub const GAME_PATH_CAPACITY: usize = MAX_POSITION_MOVES + 1;
+
+/// Every position of the game a yorkie book is probed for, as packed keys, in
+/// game order: its first [`GAME_PATH_LEN`] entries, the last of them the
+/// position being probed. What a path-dependent entry's support positions are
+/// looked up in.
+///
+/// One game is played at a time, so there is one path, in static storage of
+/// the size the move bound gives. It takes no lock: the thread that handles
+/// the engine's commands writes it while no search is running — after the
+/// previous search's coordinator has been joined, before the next one is
+/// started — and only that coordinator reads it, in its book probe. Starting
+/// the coordinator's thread is what hands the path over, so every write
+/// happens before every read of the search it is written for.
+pub static mut GAME_PATH: [PackedSfen; GAME_PATH_CAPACITY] =
+    [[0; yorkie_state::PACKED_SFEN_LEN]; GAME_PATH_CAPACITY];
+
+/// How many of [`GAME_PATH`]'s entries are the game: at most
+/// [`GAME_PATH_CAPACITY`], written and read on the terms the path is.
+pub static mut GAME_PATH_LEN: usize = 0;
+
+/// Whether `key` is one of the positions of [`GAME_PATH`].
+fn on_game_path(key: &PackedSfen) -> bool {
+    // SAFETY: the path is read only by the probing coordinator, after the
+    // command thread's last write to it (see `GAME_PATH`).
+    let len = unsafe { GAME_PATH_LEN };
+    // SAFETY: the writer never records more than the path's room.
+    unsafe { std::hint::assert_unchecked(len <= GAME_PATH_CAPACITY) };
+    // SAFETY: as for the length above.
+    (0..len).any(|i| unsafe { GAME_PATH[i] == *key })
 }
 
 /// The name of the option a filter consulted, carried alongside its value so a
@@ -449,8 +479,9 @@ struct Candidate {
 /// `config` — for the `.ybb` leg, the reference's
 /// `BookMoveSelector::probe_impl` for the root case.
 ///
-/// `yorkie`, when given, is consulted first and at any ply; a hit there is the
-/// answer. `books` is the Multiple Book priority list; every lookup goes
+/// `yorkie`, when given, is consulted first and at any ply, its path-dependent
+/// entries against the game in [`GAME_PATH`]; a hit there is the answer. The
+/// caller has written that path for this probe. `books` is the Multiple Book priority list; every lookup goes
 /// through `find_in_books`, which returns the first non-empty hit and never
 /// merges across books.
 ///
@@ -459,7 +490,7 @@ struct Candidate {
 /// yorkie book too), past `BookMoves`, key/ply miss, or an empty surviving
 /// candidate set.
 pub fn probe_book(
-    yorkie: Option<&YorkieProbe<'_>>,
+    yorkie: Option<&YorkieBook>,
     books: &[Book],
     ignore_book_ply: bool,
     pos: &Position,
@@ -732,7 +763,7 @@ pub fn probe_book(
 /// The `.ybb` books and the config only shape the hit's PV, and the result only
 /// collects diagnostics, so each is passed only to a build that prints those.
 fn probe_yorkie(
-    yorkie: &YorkieProbe<'_>,
+    yorkie: &YorkieBook,
     #[cfg(feature = "verbose2")] books: &[Book],
     #[cfg(feature = "verbose2")] ignore_book_ply: bool,
     pos: &Position,
@@ -741,7 +772,7 @@ fn probe_yorkie(
     #[cfg(feature = "verbose1")] result: &mut BookProbeResult,
 ) -> Option<BookHit> {
     let key = sfen_pack(pos);
-    let entry = yorkie.book.probe(&key, |k| yorkie.path.contains(k))?;
+    let entry = yorkie.probe(&key, on_game_path)?;
 
     // The weights sum to exactly 2^16, so a uniform 16-bit value lands under
     // one move's running sum with no division and no rejection.
@@ -819,7 +850,7 @@ fn probe_yorkie(
 /// second move is the hit's ponder move.
 #[cfg(feature = "verbose2")]
 fn build_yorkie_pv(
-    yorkie: &YorkieProbe<'_>,
+    yorkie: &YorkieBook,
     books: &[Book],
     ignore_book_ply: bool,
     pos: &Position,
@@ -827,14 +858,14 @@ fn build_yorkie_pv(
     first: Move,
     pv_moves: usize,
 ) -> Vec<Move> {
-    let mut path = yorkie.path.to_vec();
+    let mut line = Vec::with_capacity(pv_moves);
     let mut pv = vec![first];
     let mut work = pos.clone();
     work.do_move(first);
-    path.push(sfen_pack(&work));
+    line.push(sfen_pack(&work));
     while pv.len() < pv_moves {
         let key = sfen_pack(&work);
-        let next = match yorkie.book.probe(&key, |k| path.contains(k)) {
+        let next = match yorkie.probe(&key, |k| on_game_path(k) || line.contains(k)) {
             Some(entry) => entry.moves().next().map(|m| m.move16),
             None => find_in_books(books, ignore_book_ply, &work, flipped)
                 .and_then(|moves| moves.first().map(|m| m.move16)),
@@ -849,7 +880,7 @@ fn build_yorkie_pv(
         };
         pv.push(mv);
         work.do_move(mv);
-        path.push(sfen_pack(&work));
+        line.push(sfen_pack(&work));
     }
     pv
 }
@@ -1925,12 +1956,31 @@ mod tests {
         (p, path)
     }
 
-    fn yprobe<'a>(book: &'a YorkieBook, path: &'a [PackedSfen]) -> YorkieProbe<'a> {
-        YorkieProbe { book, path }
+    /// What every test that writes the game path holds for its whole run:
+    /// the path is one static, and `cargo test` runs this binary's tests as
+    /// threads of one process.
+    fn game_path_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `book`, probed for the game `path`: the path written where a probe
+    /// reads it. The caller holds [`game_path_lock`].
+    fn yprobe<'a>(book: &'a YorkieBook, path: &[PackedSfen]) -> &'a YorkieBook {
+        assert!(path.len() <= GAME_PATH_CAPACITY);
+        for (i, position) in path.iter().enumerate() {
+            // SAFETY: the caller holds the lock every writer and reader of the
+            // path in this binary holds.
+            unsafe { GAME_PATH[i] = *position };
+        }
+        // SAFETY: as above.
+        unsafe { GAME_PATH_LEN = path.len() };
+        book
     }
 
     #[test]
     fn a_shared_yorkie_entry_answers_the_position() {
+        let _path = game_path_lock();
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = build_ykb(
             &[(path[0], vec![(m16(STARTPOS_B, "2g2f"), 0)], vec![])],
@@ -1938,7 +1988,7 @@ mod tests {
         );
         let mut prng = Prng::new(1);
         let r = probe_book(
-            Some(&yprobe(&book, &path)),
+            Some(yprobe(&book, &path)),
             &[],
             false,
             &root,
@@ -1959,6 +2009,7 @@ mod tests {
 
     #[test]
     fn a_path_dependent_entry_applies_only_when_its_support_was_seen() {
+        let _path = game_path_lock();
         let (here, path) = walk(STARTPOS_B, &TRANSPOSED);
         let (_, other_path) = walk(STARTPOS_B, &["2g2f", "3c3d", "7g7f"]);
         let key = sfen_pack(&here);
@@ -1975,7 +2026,7 @@ mod tests {
         );
         let mut prng = Prng::new(1);
         let hit = probe_book(
-            Some(&yprobe(&book, &path)),
+            Some(yprobe(&book, &path)),
             &[],
             false,
             &here,
@@ -1990,7 +2041,7 @@ mod tests {
         let mut prng = Prng::new(1);
         assert!(
             probe_book(
-                Some(&yprobe(&book, &other_path)),
+                Some(yprobe(&book, &other_path)),
                 &[],
                 false,
                 &here,
@@ -2005,6 +2056,7 @@ mod tests {
 
     #[test]
     fn the_first_applying_path_dependent_entry_wins() {
+        let _path = game_path_lock();
         let (here, path) = walk(STARTPOS_B, &TRANSPOSED);
         let key = sfen_pack(&here);
         let mv = |usi| parse_usi_move(usi, &here).unwrap().move16();
@@ -2020,7 +2072,7 @@ mod tests {
         for seed in [1u64, 2, 99] {
             let mut prng = Prng::new(seed);
             let hit = probe_book(
-                Some(&yprobe(&book, &path)),
+                Some(yprobe(&book, &path)),
                 &[],
                 false,
                 &here,
@@ -2035,6 +2087,7 @@ mod tests {
 
     #[test]
     fn a_yorkie_miss_falls_through_and_a_hit_shadows_the_ybb() {
+        let _path = game_path_lock();
         let ybb = three_move_book();
         let mut c = cfg();
         c.eval_diff = 0; // the `.ybb` answer is 7g7f alone.
@@ -2048,7 +2101,7 @@ mod tests {
         );
         let mut prng = Prng::new(1);
         let hit = probe_book(
-            Some(&yprobe(&missing, &path)),
+            Some(yprobe(&missing, &path)),
             one(&ybb),
             false,
             &root,
@@ -2066,7 +2119,7 @@ mod tests {
         );
         let mut prng = Prng::new(1);
         let hit = probe_book(
-            Some(&yprobe(&present, &path)),
+            Some(yprobe(&present, &path)),
             one(&ybb),
             false,
             &root,
@@ -2098,6 +2151,7 @@ mod tests {
 
     #[test]
     fn a_seeded_draw_is_reproducible() {
+        let _path = game_path_lock();
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = weighted_book(&path);
         let draws = |seed| {
@@ -2105,7 +2159,7 @@ mod tests {
             (0..8)
                 .map(|_| {
                     usi(probe_book(
-                        Some(&yprobe(&book, &path)),
+                        Some(yprobe(&book, &path)),
                         &[],
                         false,
                         &root,
@@ -2124,6 +2178,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn draws_follow_the_weights() {
+        let _path = game_path_lock();
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = weighted_book(&path);
         let mut prng = Prng::new(7);
@@ -2131,7 +2186,7 @@ mod tests {
         let mut counts = std::collections::HashMap::<String, u32>::new();
         for _ in 0..n {
             let hit = probe_book(
-                Some(&yprobe(&book, &path)),
+                Some(yprobe(&book, &path)),
                 &[],
                 false,
                 &root,
@@ -2159,7 +2214,7 @@ mod tests {
         let mut counts = std::collections::HashMap::new();
         for _ in 0..n {
             let hit = probe_book(
-                Some(&yprobe(book, &path)),
+                Some(yprobe(book, &path)),
                 &[],
                 false,
                 &root,
@@ -2176,6 +2231,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_two_move_entry_is_drawn_in_proportion_to_its_weights() {
+        let _path = game_path_lock();
         let (_, path) = walk(STARTPOS_B, &[]);
         // 3/4 and 1/4 of 65,536.
         let book = build_ykb(
@@ -2205,6 +2261,7 @@ mod tests {
 
     #[test]
     fn a_one_move_entry_weighted_0_is_always_drawn() {
+        let _path = game_path_lock();
         let (_, path) = walk(STARTPOS_B, &[]);
         let book = build_ykb(
             &[(path[0], vec![(m16(STARTPOS_B, "5g5f"), 0)], vec![])],
@@ -2219,6 +2276,7 @@ mod tests {
 
     #[test]
     fn the_yorkie_book_has_no_ply_limit() {
+        let _path = game_path_lock();
         let (here, path) = walk(STARTPOS_B, &TRANSPOSED);
         let book = build_ykb(
             &[(
@@ -2231,21 +2289,15 @@ mod tests {
         let mut c = cfg();
         c.book_moves = 0; // the `.ybb` would not be consulted at ply 4.
         let mut prng = Prng::new(1);
-        let hit = probe_book(
-            Some(&yprobe(&book, &path)),
-            &[],
-            false,
-            &here,
-            &c,
-            &mut prng,
-        )
-        .hit
-        .expect("a yorkie hit past BookMoves still plays");
+        let hit = probe_book(Some(yprobe(&book, &path)), &[], false, &here, &c, &mut prng)
+            .hit
+            .expect("a yorkie hit past BookMoves still plays");
         assert_eq!(usi(hit.best), "8c8d");
     }
 
     #[test]
     fn ignore_rate_100_skips_the_yorkie_book_too() {
+        let _path = game_path_lock();
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = weighted_book(&path);
         let mut c = cfg();
@@ -2253,16 +2305,9 @@ mod tests {
         for seed in [1u64, 2, 3] {
             let mut prng = Prng::new(seed);
             assert!(
-                probe_book(
-                    Some(&yprobe(&book, &path)),
-                    &[],
-                    false,
-                    &root,
-                    &c,
-                    &mut prng
-                )
-                .hit
-                .is_none()
+                probe_book(Some(yprobe(&book, &path)), &[], false, &root, &c, &mut prng)
+                    .hit
+                    .is_none()
             );
         }
     }
@@ -2270,6 +2315,7 @@ mod tests {
     #[cfg(feature = "verbose2")]
     #[test]
     fn the_pv_and_ponder_follow_the_extended_path() {
+        let _path = game_path_lock();
         // Root → 7g7f (yorkie, shared); after 7g7f → 3c3d (yorkie, path-dependent
         // on the root, which only the extended path carries); after 3c3d → 2g2f
         // (a `.ybb` entry, reached once the yorkie book misses).
@@ -2293,7 +2339,7 @@ mod tests {
 
         let mut prng = Prng::new(1);
         let hit = probe_book(
-            Some(&yprobe(&book, &path)),
+            Some(yprobe(&book, &path)),
             one(&ybb),
             false,
             &root,
@@ -2346,12 +2392,13 @@ mod tests {
     /// positions packed, and its moves widen to these legal moves.
     #[test]
     fn the_documented_example_answers_as_its_entries_describe() {
+        let _path = game_path_lock();
         let book = documented_example();
         let probe = |moves: &[&str], start: &str| {
             let (here, path) = walk(start, moves);
             let mut prng = Prng::new(7);
             probe_book(
-                Some(&yprobe(&book, &path)),
+                Some(yprobe(&book, &path)),
                 &[],
                 false,
                 &here,
@@ -2379,7 +2426,7 @@ mod tests {
             let (root, path) = walk(STARTPOS_B, &[]);
             let mut prng = Prng::new(seed);
             let hit = probe_book(
-                Some(&yprobe(&book, &path)),
+                Some(yprobe(&book, &path)),
                 &[],
                 false,
                 &root,
@@ -2572,6 +2619,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn the_yorkie_book_answers_as_before_with_both_measures_on() {
+        let _path = game_path_lock();
         // The root has occurred before, and the `.ybb` book has the king cycle
         // in it, so both measures would act on a `.ybb` answer.
         let (root, path) = walk(STARTPOS_B, &KING_CYCLE);
@@ -2595,7 +2643,7 @@ mod tests {
             let answer = |c: &BookConfig| {
                 let mut prng = Prng::new(seed);
                 let r = probe_book(
-                    Some(&yprobe(&yorkie, &path)),
+                    Some(yprobe(&yorkie, &path)),
                     one(&ybb),
                     true,
                     &root,

@@ -25,7 +25,7 @@ use common::{
     startpos_after, write_ybb, yorkie_book_bytes,
 };
 use yorkie_protocol::config;
-use yorkie_search::book::{BookConfig, Prng, YorkieProbe, probe_book};
+use yorkie_search::book::{BookConfig, GAME_PATH, GAME_PATH_LEN, Prng, probe_book};
 use yorkie_state::{Move, PackedSfen, Position, sfen_pack};
 use yorkie_storage::{Book, YorkieBook};
 
@@ -234,6 +234,9 @@ fn game_path(moves: &[&str]) -> Vec<PackedSfen> {
 /// What the probe a `go` runs plays at the position the game `moves` reaches,
 /// given the yorkie book `yorkie` and the `.ybb` book `ybb`, with the
 /// ply-matching rule `ignore_book_ply` and the ply limit `book_moves`.
+///
+/// The game is written where the probe reads it, under `serial_session()`,
+/// which every test of this binary that writes or reads it holds.
 fn probe_game(
     moves: &[&str],
     yorkie: Option<&YorkieBook>,
@@ -242,10 +245,15 @@ fn probe_game(
     book_moves: i64,
 ) -> Option<Move> {
     let pos = startpos_after(moves);
-    let path = game_path(moves);
-    let probe = yorkie.map(|book| YorkieProbe { book, path: &path });
+    let _session = serial_session();
+    for (i, position) in game_path(moves).into_iter().enumerate() {
+        // SAFETY: the session lock keeps every other writer and reader out.
+        unsafe { GAME_PATH[i] = position };
+    }
+    // SAFETY: as above.
+    unsafe { GAME_PATH_LEN = moves.len() + 1 };
     probe_book(
-        probe.as_ref(),
+        yorkie,
         std::slice::from_ref(ybb),
         ignore_book_ply,
         &pos,
