@@ -590,16 +590,20 @@ fn seen_positions(path: &[PackedSfen], skip_moves: usize) -> &[PackedSfen] {
 /// — the first `workers` slots of the search's node counters (index 0 = main,
 /// `1..` = helpers, `verbose2`) and of its best-move-change counters — for a
 /// search about to start.
+#[expect(
+    clippy::needless_range_loop,
+    reason = "each counter is named in its static where it is written, not held by an iterator over the tally"
+)]
 fn arm_search(workers: usize) {
     STOP.store(false, Ordering::Relaxed);
     PONDER_STOP.store(false, Ordering::Relaxed);
     PONDERING.store(false, Ordering::Relaxed);
     #[cfg(feature = "verbose2")]
-    for slot in &yorkie_search::NODE_TALLY[..workers] {
-        slot.store(0, Ordering::Relaxed);
+    for i in 0..workers {
+        yorkie_search::NODE_TALLY[i].store(0, Ordering::Relaxed);
     }
-    for slot in &BEST_MOVE_TALLY[..workers] {
-        slot.store(0, Ordering::Relaxed);
+    for i in 0..workers {
+        BEST_MOVE_TALLY[i].store(0, Ordering::Relaxed);
     }
 }
 

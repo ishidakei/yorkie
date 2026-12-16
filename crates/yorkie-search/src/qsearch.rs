@@ -2139,8 +2139,8 @@ impl<N: NetworkParams> QSearch<N> {
     fn fold_best_move_changes(&mut self, tot: &mut f64) {
         match self.best_move_tally {
             Some(seat) if self.main_tally => {
-                for s in &BEST_MOVE_TALLY[seat.own_onward()] {
-                    *tot += s.swap(0, Ordering::Relaxed) as f64;
+                for i in seat.own_onward() {
+                    *tot += BEST_MOVE_TALLY[i].swap(0, Ordering::Relaxed) as f64;
                 }
             }
             Some(_) => {}
@@ -4204,8 +4204,8 @@ impl<N: NetworkParams> QSearch<N> {
         match self.node_tally {
             Some(seat) => {
                 let mut total = self.nodes;
-                for s in NODE_TALLY[seat.own_onward()].iter().skip(1) {
-                    total += s.load(Ordering::Relaxed);
+                for i in seat.own_onward().skip(1) {
+                    total += NODE_TALLY[i].load(Ordering::Relaxed);
                 }
                 total
             }

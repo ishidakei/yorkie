@@ -29,7 +29,7 @@
 //! write one table at once, and a table may be handed out again while earlier
 //! handles over it are alive: they all address the same atomics, which static
 //! storage keeps for the life of the program. That is what makes the hand-out
-//! safe; [`region`] is the one place a reference into the region is made.
+//! safe; [`carve`] is the one place a reference into the region is made.
 //!
 //! What a claim adds is that one engine at a time builds over the region: a
 //! second engine in the same process is refused it, and panics as it would
@@ -39,7 +39,6 @@
 //! Under miri, which can neither assemble the region nor take its address, the
 //! region is one zeroed heap allocation made on first use and never freed.
 
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
 
 use yorkie_numa::NumaIndex;
@@ -257,8 +256,8 @@ unsafe impl Sync for MiriRegion {}
 #[cfg(miri)]
 static MIRI_REGION: std::sync::OnceLock<MiriRegion> = std::sync::OnceLock::new();
 
-/// Every entry of the region.
-fn region() -> &'static [AtomicI16] {
+/// The region's first entry.
+fn region_base() -> *mut AtomicI16 {
     #[cfg(not(miri))]
     let base = region_storage();
     #[cfg(miri)]
@@ -273,51 +272,47 @@ fn region() -> &'static [AtomicI16] {
             MiriRegion(ptr.cast())
         })
         .0;
-    // SAFETY: `base` addresses `REGION_ENTRIES` entries that live for the
-    // whole program — static storage, or under miri an allocation that is
-    // never freed — aligned for `AtomicI16` and zero until written, which is a
-    // valid `AtomicI16`. Nothing makes a unique reference into the region or
-    // reaches it other than through this slice, whose every access is atomic,
-    // so any number of these shared slices may coexist on any threads.
-    unsafe { std::slice::from_raw_parts(base.cast::<AtomicI16>(), REGION_ENTRIES) }
+    base.cast()
 }
 
-/// The entries `span` names in `region`.
-fn carve(region: &[AtomicI16], span: TableSpan) -> &[AtomicI16] {
-    &region[span.start..span.end()]
+/// The entries `span` names in the region, which must lie inside it.
+fn carve(span: TableSpan) -> &'static [AtomicI16] {
+    debug_assert!(span.end() <= REGION_ENTRIES);
+    // SAFETY: the span lies inside the region's `REGION_ENTRIES` entries,
+    // which live for the whole program — static storage, or under miri an
+    // allocation that is never freed — aligned for `AtomicI16` and zero until
+    // written, which is a valid `AtomicI16`. Nothing makes a unique reference
+    // into the region or reaches it other than through these slices, whose
+    // every access is atomic, so any number of them may coexist on any
+    // threads.
+    unsafe { std::slice::from_raw_parts(region_base().add(span.start), span.len) }
 }
 
-/// The correction table of `block`, sized for `thread_count` workers (its own
-/// thread count or a smaller power of two: a prefix of the table).
-fn correction_in<'a>(
-    region: &'a [AtomicI16],
-    block: &NodeBlock,
-    thread_count: usize,
-) -> Option<&'a [AtomicI16]> {
-    (thread_count <= block.thread_count).then(|| {
-        let table = carve(region, block.correction);
-        &table[..SharedHistories::correction_len(thread_count)]
+/// Where the correction table of `block` lies when sized for `thread_count`
+/// workers (its own thread count or a smaller power of two: a prefix of the
+/// table); `None` for more workers than the block was sized for.
+fn correction_span(block: NodeBlock, thread_count: usize) -> Option<TableSpan> {
+    (thread_count <= block.thread_count).then(|| TableSpan {
+        start: block.correction.start,
+        len: SharedHistories::correction_len(thread_count),
     })
 }
 
-/// The pawn table of `block`, sized for `thread_count` workers. See
-/// [`correction_in`].
-fn pawn_in<'a>(
-    region: &'a [AtomicI16],
-    block: &NodeBlock,
-    thread_count: usize,
-) -> Option<&'a [AtomicI16]> {
-    (thread_count <= block.thread_count).then(|| {
-        let table = carve(region, block.pawn);
-        &table[..SharedHistories::pawn_len(thread_count)]
+/// Where the pawn table of `block` lies when sized for `thread_count` workers.
+/// See [`correction_span`].
+fn pawn_span(block: NodeBlock, thread_count: usize) -> Option<TableSpan> {
+    (thread_count <= block.thread_count).then(|| TableSpan {
+        start: block.pawn.start,
+        len: SharedHistories::pawn_len(thread_count),
     })
 }
 
 /// Whether some engine holds the region.
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 
-/// The huge-page hint over the whole region, given once.
-static ADVISED: Once = Once::new();
+/// Whether the huge-page hint over the whole region has been given. Only the
+/// engine that holds the region reads or sets it, so a plain flag is enough.
+static ADVISED: AtomicBool = AtomicBool::new(false);
 
 /// One engine's hold on the region: the one value that hands out its tables.
 #[derive(Debug)]
@@ -330,10 +325,9 @@ impl NodeClaim {
         CLAIMED
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()?;
-        ADVISED.call_once(|| {
-            let entries = region();
-            yorkie_storage::advise_huge_pages(entries.as_ptr().addr(), size_of_val(entries));
-        });
+        if !ADVISED.swap(true, Ordering::Relaxed) {
+            yorkie_storage::advise_huge_pages(region_base().addr(), LAYOUT.bytes());
+        }
         Some(Self(()))
     }
 
@@ -345,7 +339,7 @@ impl NodeClaim {
         node: NumaIndex,
         thread_count: usize,
     ) -> Option<&'static [AtomicI16]> {
-        correction_in(region(), LAYOUT.block(node)?, thread_count)
+        correction_span(*LAYOUT.block(node)?, thread_count).map(carve)
     }
 
     /// Node `node`'s pawn table, sized for `thread_count` workers. See
@@ -355,14 +349,14 @@ impl NodeClaim {
         node: NumaIndex,
         thread_count: usize,
     ) -> Option<&'static [AtomicI16]> {
-        pawn_in(region(), LAYOUT.block(node)?, thread_count)
+        pawn_span(*LAYOUT.block(node)?, thread_count).map(carve)
     }
 
     /// The `(address, byte length)` of node `node`'s block.
     #[cfg(test)]
     pub(crate) fn backing_region(&self, node: NumaIndex) -> Option<(usize, usize)> {
         let block = LAYOUT.block(node)?;
-        Some((region().as_ptr().addr() + block.offset, block.bytes))
+        Some((region_base().addr() + block.offset, block.bytes))
     }
 }
 
@@ -425,19 +419,16 @@ mod tests {
     /// Workers of one node are handed the same tables, and workers of
     /// different nodes disjoint ones, over a region laid out for two nodes of
     /// different worker counts.
-    #[cfg_attr(miri, ignore)]
     #[test]
     fn workers_of_one_node_share_tables_and_of_two_nodes_do_not() {
-        let storage =
-            yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(TWO_NODES.bytes() / 2);
         let worker_nodes = [3, 1, 3, 3];
-        let tables: Vec<&[AtomicI16]> = worker_nodes
+        let tables: Vec<TableSpan> = worker_nodes
             .iter()
             .flat_map(|&node| {
-                let block = TWO_NODES.block(node).expect("a worker's node has a block");
+                let block = *TWO_NODES.block(node).expect("a worker's node has a block");
                 [
-                    correction_in(&storage, block, block.thread_count),
-                    pawn_in(&storage, block, block.thread_count),
+                    correction_span(block, block.thread_count),
+                    pawn_span(block, block.thread_count),
                 ]
                 .map(|t| t.expect("sized for its node"))
             })
@@ -445,14 +436,15 @@ mod tests {
         let worker_nodes = worker_nodes.map(|n| [n, n]).as_flattened().to_vec();
         // Two tables per worker: equal ones of one node are the same table.
         let table_of = |i: usize| (worker_nodes[i], i % 2);
-        let span = |t: &[AtomicI16]| (t.as_ptr().addr(), t.as_ptr().addr() + size_of_val(t));
         for (i, a) in tables.iter().enumerate() {
             for (j, b) in tables.iter().enumerate() {
-                let ((a0, a1), (b0, b1)) = (span(a), span(b));
                 if table_of(i) == table_of(j) {
-                    assert_eq!((a0, a1), (b0, b1), "tables {i} and {j} are one table");
+                    assert_eq!(a, b, "tables {i} and {j} are one table");
                 } else {
-                    assert!(a1 <= b0 || b1 <= a0, "tables {i} and {j} overlap");
+                    assert!(
+                        a.end() <= b.start || b.end() <= a.start,
+                        "tables {i} and {j} overlap"
+                    );
                 }
             }
         }
@@ -460,60 +452,65 @@ mod tests {
 
     /// A smaller set over a block is a prefix of its table, and a larger one
     /// than the block was sized for is refused.
-    #[cfg_attr(miri, ignore)]
     #[test]
     fn a_smaller_set_takes_a_prefix_and_a_larger_one_none() {
         let three = *TWO_NODES.block(3).expect("node 3 holds workers");
-        let storage = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(three.pawn.end());
-        let whole = correction_in(&storage, &three, 4).expect("its own size");
-        let one = correction_in(&storage, &three, 1).expect("a smaller size");
-        assert_eq!(one.as_ptr(), whole.as_ptr());
-        assert_eq!(one.len(), SharedHistories::correction_len(1));
-        assert!(correction_in(&storage, &three, 8).is_none());
-        let whole = pawn_in(&storage, &three, 4).expect("its own size");
-        let one = pawn_in(&storage, &three, 1).expect("a smaller size");
-        assert_eq!(one.as_ptr(), whole.as_ptr());
-        assert_eq!(one.len(), SharedHistories::pawn_len(1));
-        assert!(pawn_in(&storage, &three, 8).is_none());
+        let whole = correction_span(three, 4).expect("its own size");
+        let one = correction_span(three, 1).expect("a smaller size");
+        assert_eq!(whole, three.correction);
+        assert_eq!(one.start, whole.start);
+        assert_eq!(one.len, SharedHistories::correction_len(1));
+        assert!(correction_span(three, 8).is_none());
+        let whole = pawn_span(three, 4).expect("its own size");
+        let one = pawn_span(three, 1).expect("a smaller size");
+        assert_eq!(whole, three.pawn);
+        assert_eq!(one.start, whole.start);
+        assert_eq!(one.len, SharedHistories::pawn_len(1));
+        assert!(pawn_span(three, 8).is_none());
     }
 
-    /// A table carved twice out of a region is one table, which a write
+    /// A table carved twice out of the region is one table, which a write
     /// through either handle on another thread reaches: the sharing every
-    /// hand-out of the region rests on, over a region of a few entries.
+    /// hand-out of the region rests on, over a few entries of the region.
     #[test]
     fn a_table_carved_twice_is_one_table_on_any_thread() {
-        let storage = yorkie_storage::LargePageAlloc::zeroed_slice::<AtomicI16>(32);
+        // The region is the process's: no engine of another test may build
+        // over it while this one writes an entry.
+        let _session = crate::serial_session();
         let span = TableSpan { start: 8, len: 16 };
-        let first = carve(&storage, span);
-        let second = carve(&storage, span);
+        let first = carve(span);
+        let second = carve(span);
         assert_eq!(first.as_ptr(), second.as_ptr());
-        assert_eq!(first.as_ptr(), storage[span.start..].as_ptr());
+        assert_eq!(
+            first.as_ptr().addr(),
+            region_base().addr() + span.start * ENTRY_BYTES
+        );
+        assert_eq!(first.len(), span.len);
         let last = first.len() - 1;
+        let before = second[last].load(Ordering::Relaxed);
+        let written = before.wrapping_add(7);
         std::thread::scope(|s| {
-            s.spawn(|| first[last].store(7, Ordering::Relaxed));
+            s.spawn(|| first[last].store(written, Ordering::Relaxed));
         });
-        assert_eq!(second[last].load(Ordering::Relaxed), 7);
-        assert_eq!(storage[span.end() - 1].load(Ordering::Relaxed), 7);
-        assert_eq!(second[0].load(Ordering::Relaxed), 0);
+        assert_eq!(second[last].load(Ordering::Relaxed), written);
+        second[last].store(before, Ordering::Relaxed);
     }
 
     /// This build's region: one block per node a worker sits on, the region on
     /// a large-page boundary, each table inside its node's block, and one
     /// engine at a time holding it.
     ///
-    /// `miri, ignore`: every reference to the region spans all of it, tens of
-    /// millions of entries even for one worker, and what miri does for each
-    /// such reference grows with the entries it spans, past the per-test
-    /// budget for any one of them; a run of this test takes about fourteen
-    /// minutes there. [`a_table_carved_twice_is_one_table_on_any_thread`]
-    /// keeps the sharing of a carved table under miri.
+    /// `miri, ignore`: a whole table spans millions of entries even for one
+    /// worker, and what miri does for each reference grows with the entries it
+    /// spans, past the per-test budget.
+    /// [`a_table_carved_twice_is_one_table_on_any_thread`] keeps the sharing
+    /// of a carved table under miri.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn the_build_region_is_held_by_one_claim_at_a_time() {
         let _session = crate::serial_session();
-        let region = region();
-        assert!(region.as_ptr().addr().is_multiple_of(LARGE_PAGE_ALIGN));
-        assert_eq!(size_of_val(region), LAYOUT.bytes());
+        assert!(region_base().addr().is_multiple_of(LARGE_PAGE_ALIGN));
+        assert_eq!(REGION_ENTRIES * ENTRY_BYTES, LAYOUT.bytes());
         let claim = NodeClaim::claim().expect("no engine holds the region");
         assert!(NodeClaim::claim().is_none(), "the region is held");
         for &node in config::WORKER_SYSTEM_NODES {
