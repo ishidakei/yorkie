@@ -8,9 +8,11 @@
 //! - a build without the `csa` feature is the USI engine, and writes each line
 //!   to standard output, where the GUI reads it;
 //! - a `csa` build is the client of the CSA server protocol, and writes each
-//!   line as a note to the client's log (the `csa_log` module). It also keeps
-//!   the last first line (`multipv 1`) it was handed, which is what the client
-//!   composes the comment on its move from.
+//!   line as a note to the client's log (the `csa_log` module); in a game whose
+//!   summary asks for the search to be reported, it also sends the line to the
+//!   server at once (the `csa_wire` module). It keeps the last first line
+//!   (`multipv 1`) it was handed, which is what the client composes the
+//!   comment on its move from.
 //!
 //! Either way the line is a USI `info` line, rendered by [`write_pv_info`]: the
 //! CSA client's log records the search the way the USI engine prints it.
@@ -30,6 +32,8 @@ use yorkie_storage::Value;
 
 #[cfg(feature = "csa")]
 use crate::csa_log::LOG;
+#[cfg(feature = "csa")]
+use crate::csa_wire::WIRE;
 use crate::qsearch::{PAWN_VALUE, PvBound, PvInfo, VALUE_MATE, VALUE_MATE_FLAT};
 
 /// Room a PV or book `info` body is composed in: the fixed fields, then a
@@ -93,7 +97,8 @@ impl PvSink {
         self.out
     }
 
-    /// Log one PV line, and keep it when it is the first line.
+    /// Log one PV line, send it to the server when the game asks for its
+    /// search to be reported, and keep it when it is the first line.
     #[cfg(feature = "csa")]
     pub(crate) fn emit(&mut self, info: &PvInfo) {
         if info.multipv == 1 {
@@ -106,6 +111,8 @@ impl PvSink {
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
+        // The server waits on it; the log can wait for the server.
+        WIRE.report(&bytes[..len]);
         LOG.notes(&bytes[..len]);
     }
 

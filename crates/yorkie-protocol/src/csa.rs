@@ -29,6 +29,32 @@
 //! comment floodgate defines (`+7776FU,'* 30 -3334FU`); the comment module
 //! says what is sent in each case. Every other build sends the bare move.
 //!
+//! A server on the same machine can drive searches through the client rather
+//! than play games against it, with two keys of the client's own in the game
+//! summary (the summary module names them):
+//!
+//! - `Yorkie_Search_Limit:nodes <N>` or `Yorkie_Search_Limit:depth <N>`
+//!   bounds every search of the game in place of the clock. The search is the
+//!   one the USI engine of the same build and config runs for `go nodes <N>`
+//!   or `go depth <N>`: the same lines, move and node count. A build without
+//!   `verbose2` has no limits, and refuses such a game.
+//! - `Yorkie_Search_Report:YES` sends, during each search of the game, every
+//!   line the USI engine of the same build prints for it — the PV lines, a
+//!   book hit's lines, the diagnostic `info string` lines and the statistics
+//!   line — each the moment it is rendered, as one line prefixed with `'`,
+//!   which no CSA move or command starts with. They are sent while the move
+//!   is owed and before it: nothing after the move, nothing once the game is
+//!   over. The move itself goes out as in any game, and maps onto USI's
+//!   `bestmove` (`%TORYO` its `resign`, `%KACHI` its `win`); the reply the
+//!   engine expects after it is the second move of the last PV line. A build
+//!   without `verbose1` renders nothing to report, and refuses such a game.
+//!
+//! Neither key changes anything else. A game's position comes with its moves,
+//! so repetitions are judged over the history as after a USI `position …
+//! moves …`; every new game empties the transposition table and the histories
+//! through the same reset as a USI `usinewgame`; a game given back after a
+//! lost connection keeps them.
+//!
 //! The move limit is compiled in (`max_moves_to_draw`) and the engine cannot
 //! take the server's at run time. A game whose `Max_Moves` is the build's is
 //! played as is. One whose limit is shorter is played too, with a note in the
@@ -97,6 +123,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "verbose3")]
 use yorkie_search::causes::ReplyMarks;
+#[cfg(feature = "verbose1")]
+use yorkie_search::csa_log::LOG_LINE_BYTES;
 use yorkie_search::{BookHit, EnteringKingRule};
 #[cfg(feature = "verbose2")]
 use yorkie_search::{INFO_BYTES, PvInfo, PvSink, write_pv_info};
@@ -106,13 +134,17 @@ use yorkie_state::{Color, TextWriter};
 use yorkie_storage::clear_alloc_count;
 
 use crate::ENGINE_NAME;
+#[cfg(feature = "verbose2")]
+use crate::book_info;
 use crate::engine::{
     Engine, EngineSink, GoOutcome, NOTICE_BYTES, PositionSfen, ReadyOutcome, Reply,
 };
 use session::{BuildRules, EndReason, LimitCheck, Phase, Resumption, RuleCheck, Session, Step};
+#[cfg(feature = "verbose2")]
+use summary::SearchLimit;
 use summary::SideTime;
 
-use wire::{LOG, MAX_CREDENTIAL_BYTES, Wire, write_io_error};
+use wire::{LOG, MAX_CREDENTIAL_BYTES, WIRE, send_reply, write_io_error};
 
 /// The environment variables the connection settings are read from.
 pub const HOST_VAR: &str = "YORKIE_CSA_HOST";
@@ -339,50 +371,84 @@ fn install_sigterm_handler() -> io::Result<()> {
     }
 }
 
-/// The client's connection: the one place a line is sent from, by the
-/// session's thread and by the search thread replying with a move alike.
-///
-/// A process runs one client, and the client sends to this wire for as long as
-/// the process lives, through every connection it makes, so the wire is
-/// static and each use names it. Its connection is attached and detached as
-/// the client connects and loses it. What it sends goes to the client's log,
-/// `LOG`, which is static too and named the same way.
-static WIRE: Wire<TcpStream> = Wire::new();
-
 /// Where the engine's output goes in this client: its move to the server
-/// through `WIRE`, and everything else to `LOG`. Zero-sized, so a clone is
-/// nothing at all.
+/// through the client's connection (`WIRE`), and everything else to its log
+/// (`LOG`) — and, in a game whose summary asks for its search to be reported,
+/// to the server as well, as report lines. Zero-sized, so a clone is nothing at
+/// all.
+///
+/// In such a game the server is sent, during each search and in the order the
+/// USI engine of the same build prints them, every line that engine prints for
+/// the search: the PV lines as the main worker produces them, the final PV
+/// block, a book hit's lines, the diagnostic `info string` lines and the
+/// statistics line. Each goes out the moment it is rendered, and all of them
+/// before the move.
 #[derive(Clone, Copy)]
 pub struct CsaSink;
 
 impl CsaSink {
-    /// The per-reply statistics line, to the log.
+    /// The per-reply statistics line, rendered into `bytes`; its length.
     #[cfg(feature = "verbose1")]
-    fn log_stats(&self, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
-        let mut bytes = [0u8; 4096];
+    fn stats(
+        &self,
+        bytes: &mut [u8; LOG_LINE_BYTES],
+        #[cfg(feature = "verbose3")] marks: ReplyMarks,
+    ) -> usize {
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         crate::stats::emit_stats(
             &mut cursor,
             #[cfg(feature = "verbose3")]
             marks,
         );
-        let len = cursor.position() as usize;
-        LOG.notes(&bytes[..len]);
+        cursor.position() as usize
     }
 
-    /// One PV line of the final block, to the log; the first line is also what
-    /// the comment on the move is composed from. The lines the main worker
-    /// writes while it searches take the same way through the search's
-    /// [`PvSink`].
+    /// Send `reply`, with the statistics line of the search it ends: in a
+    /// game that reports its searches, the line goes to the server before the
+    /// move, as the USI engine prints it before `bestmove`; otherwise the move
+    /// goes out first, and the line only to the log.
+    fn answer(&self, reply: Reply, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
+        #[cfg(feature = "verbose1")]
+        let mut bytes = [0u8; LOG_LINE_BYTES];
+        #[cfg(feature = "verbose1")]
+        if WIRE.reporting() {
+            let len = self.stats(
+                &mut bytes,
+                #[cfg(feature = "verbose3")]
+                marks,
+            );
+            WIRE.report(&bytes[..len]);
+            send_reply(reply);
+            LOG.notes(&bytes[..len]);
+            return;
+        }
+        // The move goes out first; what the log says about it can wait.
+        send_reply(reply);
+        #[cfg(feature = "verbose1")]
+        {
+            let len = self.stats(
+                &mut bytes,
+                #[cfg(feature = "verbose3")]
+                marks,
+            );
+            LOG.notes(&bytes[..len]);
+        }
+    }
+
+    /// One PV line of the final block, to the server if the game reports its
+    /// searches, and to the log; the first line is also what the comment on
+    /// the move is composed from. The lines the main worker writes while it
+    /// searches take the same way through the search's [`PvSink`].
     #[cfg(feature = "verbose2")]
     fn log_pv(&self, info: &PvInfo) {
         if info.multipv == 1 {
-            WIRE.report_line(info.score, &info.pv);
+            wire::report_line(info.score, &info.pv);
         }
         let mut bytes = [0u8; INFO_BYTES + 64];
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
+        WIRE.report(&bytes[..len]);
         LOG.notes(&bytes[..len]);
     }
 }
@@ -395,35 +461,51 @@ impl EngineSink for CsaSink {
 
     #[cfg(feature = "verbose1")]
     fn diagnostic(&self, msg: &[u8]) {
+        WIRE.report_parts(&[b"info string ", msg]);
         LOG.note(&[b"info string ", msg]);
     }
 
     fn reply(&self, reply: Reply, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
-        // The move goes out first; what the log says about it can wait.
-        WIRE.send_reply(reply);
-        #[cfg(feature = "verbose1")]
-        self.log_stats(
+        self.answer(
+            reply,
             #[cfg(feature = "verbose3")]
             marks,
         );
     }
 
-    // The book's candidate lines are a USI analysis surface; this client's log
-    // records the move it chose, which is the reply below.
+    /// A book hit's candidate lines are reported to a server that asks for
+    /// the search; this client's log records the move it chose, which is the
+    /// reply.
     #[cfg(feature = "verbose2")]
-    fn book_candidates(&self, _hit: &BookHit, _hashfull: u32, _time_ms: u64) {}
+    fn book_candidates(&self, hit: &BookHit, hashfull: u32, time_ms: u64) {
+        if !WIRE.reporting() {
+            return;
+        }
+        let mut bytes = [0u8; INFO_BYTES];
+        for line in &hit.info_lines {
+            let mut body = TextWriter::new(&mut bytes);
+            book_info::write_candidate(&mut body, line, hashfull, time_ms);
+            WIRE.report_parts(&[b"info ", body.as_bytes()]);
+        }
+    }
 
     fn book_reply(
         &self,
         hit: &BookHit,
-        #[cfg(feature = "verbose2")] _hashfull: u32,
-        #[cfg(feature = "verbose2")] _time_ms: u64,
+        #[cfg(feature = "verbose2")] hashfull: u32,
+        #[cfg(feature = "verbose2")] time_ms: u64,
     ) {
         #[cfg(feature = "verbose2")]
-        WIRE.forget_line();
-        WIRE.send_reply(Reply::BestMove { mv: hit.best });
-        #[cfg(feature = "verbose1")]
-        self.log_stats(
+        wire::forget_line();
+        #[cfg(feature = "verbose2")]
+        if WIRE.reporting() {
+            let mut bytes = [0u8; INFO_BYTES];
+            let mut body = TextWriter::new(&mut bytes);
+            book_info::write_played(&mut body, hit, hashfull, time_ms);
+            WIRE.report_parts(&[b"info ", body.as_bytes()]);
+        }
+        self.answer(
+            Reply::BestMove { mv: hit.best },
             #[cfg(feature = "verbose3")]
             ReplyMarks::NONE,
         );
@@ -436,8 +518,9 @@ impl EngineSink for CsaSink {
         }
     }
 
-    /// The main worker logs its PV lines while it searches, and keeps the
-    /// last first line, which [`Self::searched`] hands on to the comment.
+    /// The main worker logs its PV lines while it searches, sends them to a
+    /// server that asks for them, and keeps the last first line, which
+    /// [`Self::searched`] hands on to the comment.
     #[cfg(feature = "verbose2")]
     fn pv_sink(&self) -> PvSink {
         PvSink::default()
@@ -446,7 +529,7 @@ impl EngineSink for CsaSink {
     #[cfg(feature = "verbose2")]
     fn searched(&self, sink: PvSink) {
         if let Some((score, pv)) = sink.first_line() {
-            WIRE.report_line(score, pv);
+            wire::report_line(score, pv);
         }
     }
 }
@@ -943,6 +1026,8 @@ impl CsaEngine {
                     self.engine.new_game()?;
                 }
                 let game = self.session.game().expect("an offered game");
+                #[cfg(feature = "verbose1")]
+                WIRE.set_reporting(game.summary.report);
                 let mut bytes = [0u8; 512];
                 let mut agree = TextWriter::new(&mut bytes);
                 agree.bytes(b"AGREE ").bytes(&game.summary.game_id);
@@ -956,7 +1041,13 @@ impl CsaEngine {
             Step::Unreadable(e) => {
                 let mut bytes = [0u8; 256];
                 let mut out = TextWriter::new(&mut bytes);
-                out.bytes(b"unreadable game summary: ");
+                #[cfg(not(feature = "verbose2"))]
+                if let summary::SummaryError::Unsupported(..) = e {
+                    out.bytes(b"the game summary asks for what this build lacks: ");
+                }
+                if out.is_empty() {
+                    out.bytes(b"unreadable game summary: ");
+                }
                 e.write_message(&mut out);
                 LOG.note(&[out.as_bytes(), b"; refusing the game"]);
                 WIRE.send(b"REJECT")?;
@@ -1081,21 +1172,21 @@ impl CsaEngine {
         };
         WIRE.arm();
         #[cfg(feature = "verbose2")]
-        WIRE.comment_from(&game.pos);
+        wire::comment_from(&game.pos);
         if engine.set_position(sfen, game.usi_moves()).is_err() {
             // The moves were each checked as they arrived, so only the length
             // of the game, or a starting position without one king a side or
             // with more pieces than one set, can be refused; there is nothing
             // left to search.
             LOG.note(&[b"the engine refused the game's position; resigning"]);
-            WIRE.send_reply(Reply::Resign);
+            send_reply(Reply::Resign);
             return;
         }
         match engine.go_at(game.go_params(), at) {
             GoOutcome::Started => {}
             GoOutcome::NoNetwork => {
                 LOG.note(&[b"no evaluation network loaded; resigning"]);
-                WIRE.send_reply(Reply::Resign);
+                send_reply(Reply::Resign);
             }
         }
     }
@@ -1217,6 +1308,20 @@ impl CsaEngine {
             out.bytes(b"; ")
                 .u64(s.moves.len() as u64)
                 .bytes(b" moves already played");
+        }
+        #[cfg(feature = "verbose2")]
+        match s.limit {
+            Some(SearchLimit::Nodes(n)) => {
+                out.bytes(b"; every search to ").u64(n).bytes(b" nodes");
+            }
+            Some(SearchLimit::Depth(d)) => {
+                out.bytes(b"; every search to depth ").u64(u64::from(d));
+            }
+            None => {}
+        }
+        #[cfg(feature = "verbose1")]
+        if s.report {
+            out.bytes(b"; every search reported to the server");
         }
         LOG.note(&[out.as_bytes()]);
     }

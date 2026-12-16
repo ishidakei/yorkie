@@ -12,6 +12,10 @@
 pub mod bench;
 #[cfg(not(feature = "csa"))]
 pub(crate) mod bestmove;
+/// The `info` lines a book hit is reported with: only a build that prints
+/// them.
+#[cfg(feature = "verbose2")]
+pub(crate) mod book_info;
 pub mod config;
 // The CSA server-protocol client — present only under `csa`.
 #[cfg(feature = "csa")]

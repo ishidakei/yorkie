@@ -20,13 +20,8 @@ use yorkie_search::BookHit;
 // The PV-line surface: only a `verbose2` build renders one, so only it needs
 // the line's data type, the search's sink and the line's rendering.
 #[cfg(feature = "verbose2")]
-use yorkie_search::{INFO_BYTES, PvInfo, PvOut, PvSink, write_pv_info, write_score};
+use yorkie_search::{INFO_BYTES, PvInfo, PvOut, PvSink, write_pv_info};
 use yorkie_state::TextWriter;
-// A move's text inside a longer line: what is left of it are the optional
-// surfaces that interpolate a move into one. A `bestmove` reply, which every
-// build writes, composes its text in a stack buffer instead.
-#[cfg(feature = "verbose2")]
-use yorkie_state::{Move, write_usi_move};
 // A whole SFEN is parsed only by `bench`, whose position list carries them;
 // the `position` command's own is read field by field, into the position the
 // engine already holds.
@@ -34,8 +29,6 @@ use yorkie_state::{Move, write_usi_move};
 use yorkie_search::causes::ReplyMarks;
 #[cfg(feature = "verbose3")]
 use yorkie_state::{SfenBuf, parse_game_sfen};
-#[cfg(feature = "verbose2")]
-use yorkie_storage::Value;
 // The per-reply allocation tally: raised by the counting global allocator this
 // feature installs, and started afresh by a new game.
 #[cfg(feature = "verbose1")]
@@ -45,6 +38,8 @@ pub use crate::ENGINE_NAME;
 #[cfg(feature = "verbose3")]
 use crate::bench;
 use crate::bestmove::BestmoveBuf;
+#[cfg(feature = "verbose2")]
+use crate::book_info;
 #[cfg(feature = "verbose1")]
 use crate::engine::MAX_POSITION_MOVES;
 use crate::engine::{
@@ -307,13 +302,7 @@ impl<O: UsiOutput> EngineSink for UsiSink<O> {
         let mut f = Formatter::new(&mut *guard);
         for line in &hit.info_lines {
             let mut body = TextWriter::new(&mut bytes);
-            body.bytes(b"depth ")
-                .u64(u64::from(line.depth))
-                .bytes(b" multipv ")
-                .u64(line.multipv as u64)
-                .bytes(b" score ");
-            write_score(&mut body, Value::from(line.score));
-            write_book_tail(&mut body, hashfull, time_ms, &line.pv);
+            book_info::write_candidate(&mut body, line, hashfull, time_ms);
             let _ = f.info(body.as_bytes());
         }
     }
@@ -329,17 +318,7 @@ impl<O: UsiOutput> EngineSink for UsiSink<O> {
         #[cfg(feature = "verbose2")]
         let info = {
             let mut body = TextWriter::new(&mut bytes);
-            body.bytes(b"depth 0 multipv 1 score ");
-            write_score(&mut body, Value::from(hit.value));
-            let mut pv = [hit.best; 2];
-            let pv = match hit.ponder {
-                Some(p) => {
-                    pv[1] = p;
-                    &pv[..2]
-                }
-                None => &pv[..1],
-            };
-            write_book_tail(&mut body, hashfull, time_ms, pv);
+            book_info::write_played(&mut body, hit, hashfull, time_ms);
             body.len()
         };
         let mut payload = BestmoveBuf::new();
@@ -1073,23 +1052,6 @@ fn with_keep_alive<O: UsiOutput, R>(out: UsiSink<O>, poll: Duration, job: impl F
         }
         job()
     })
-}
-
-/// The fields every book `info` line ends with: the counters a book hit has no
-/// numbers for, the occupancy and the clock, then the book PV.
-///
-/// `verbose2` only — the book `info` lines are its only caller.
-#[cfg(feature = "verbose2")]
-fn write_book_tail(out: &mut TextWriter<'_>, hashfull: u32, time_ms: u64, pv: &[Move]) {
-    out.bytes(b" nodes 0 nps 0 hashfull ")
-        .u64(u64::from(hashfull))
-        .bytes(b" time ")
-        .u64(time_ms)
-        .bytes(b" pv");
-    for m in pv {
-        out.byte(b' ');
-        write_usi_move(*m, out);
-    }
 }
 
 #[cfg(test)]

@@ -22,6 +22,10 @@ mod config;
 // `csa` build: only that build.
 #[cfg(feature = "csa")]
 pub mod csa_log;
+// The CSA client's connection, which the main worker's PV lines are sent over
+// in a game that asks for its search to be reported: only a `csa` build.
+#[cfg(feature = "csa")]
+pub mod csa_wire;
 // Parallel workers putting off a move another worker is searching: only a
 // build that asks for it, through the config or the feature.
 #[cfg(lazy_smp_defer)]

@@ -9,9 +9,69 @@
 //! position section `BEGIN Position` … `END Position`, with the moves already
 //! played after its side-to-move line. A key the reader does not know is
 //! skipped, and so is a section it does not know, nested or not.
+//!
+//! Two keys at the top are this client's own, for a server on the same
+//! machine that drives searches rather than plays a game: [`SEARCH_LIMIT_KEY`]
+//! and [`SEARCH_REPORT_KEY`]. No standard key starts with the engine's name,
+//! and a server that does not send them sees the client as it is without them.
+//! A build that cannot do what one of them asks refuses the game.
 
+#[cfg(feature = "verbose2")]
+use yorkie_state::text::atoi_u32;
 use yorkie_state::text::atoi_u64;
 use yorkie_state::{Color, CsaError, Move, Position, parse_csa_move, parse_csa_position_into};
+
+#[cfg(feature = "verbose2")]
+use crate::engine::GoParams;
+
+/// The key that bounds every search of the game by a node count or a depth,
+/// in place of the clock: `Yorkie_Search_Limit:nodes <N>` or
+/// `Yorkie_Search_Limit:depth <N>`. Such a search is the one a USI `go nodes
+/// <N>` or `go depth <N>` runs. Only a `verbose2` build has the limits.
+pub(crate) const SEARCH_LIMIT_KEY: &[u8] = b"Yorkie_Search_Limit";
+
+/// The key that asks for every search of the game to be reported over the
+/// connection as it runs: `Yorkie_Search_Report:YES`. `NO` asks for nothing.
+/// Only a `verbose1` build renders lines to report.
+pub(crate) const SEARCH_REPORT_KEY: &[u8] = b"Yorkie_Search_Report";
+
+/// What bounds every search of a game whose summary carries
+/// [`SEARCH_LIMIT_KEY`].
+#[cfg(feature = "verbose2")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchLimit {
+    Nodes(u64),
+    Depth(u32),
+}
+
+#[cfg(feature = "verbose2")]
+impl SearchLimit {
+    /// `nodes <N>` or `depth <N>`.
+    fn parse(value: &[u8]) -> Option<Self> {
+        let space = value.iter().position(|&b| b == b' ')?;
+        let (kind, count) = (&value[..space], &value[space + 1..]);
+        match kind {
+            b"nodes" => atoi_u64(count).map(Self::Nodes),
+            b"depth" => atoi_u32(count).map(Self::Depth),
+            _ => None,
+        }
+    }
+
+    /// The search request: this limit and nothing else, as `go nodes <N>` or
+    /// `go depth <N>` makes it.
+    pub(crate) fn go_params(self) -> GoParams {
+        match self {
+            Self::Nodes(n) => GoParams {
+                nodes: Some(n),
+                ..GoParams::default()
+            },
+            Self::Depth(d) => GoParams {
+                depth: Some(d),
+                ..GoParams::default()
+            },
+        }
+    }
+}
 
 /// Longest a summary may be, in bytes. A real one is well under a kilobyte, and
 /// one carrying a whole game's moves stays far below this.
@@ -104,6 +164,13 @@ pub(crate) struct GameSummary {
     /// The moves already played from [`Self::start`], each with the time the
     /// server listed for it.
     pub(crate) moves: Vec<(Move, Option<u64>)>,
+    /// [`SEARCH_LIMIT_KEY`]: what bounds every search of the game in place of
+    /// the clock, if anything.
+    #[cfg(feature = "verbose2")]
+    pub(crate) limit: Option<SearchLimit>,
+    /// [`SEARCH_REPORT_KEY`]: every search of the game is reported as it runs.
+    #[cfg(feature = "verbose1")]
+    pub(crate) report: bool,
 }
 
 /// What made a summary unreadable.
@@ -125,6 +192,10 @@ pub(crate) enum SummaryError {
     ToMoveMismatch,
     /// The summary is longer than [`MAX_SUMMARY_BYTES`].
     TooLong,
+    /// A key asks for what this build does not have; the key, and the feature
+    /// a build needs to take it.
+    #[cfg(not(feature = "verbose2"))]
+    Unsupported(&'static [u8], &'static [u8]),
 }
 
 impl SummaryError {
@@ -153,6 +224,13 @@ impl SummaryError {
             }
             Self::TooLong => {
                 out.bytes(b"summary too long");
+            }
+            #[cfg(not(feature = "verbose2"))]
+            Self::Unsupported(key, feature) => {
+                out.bytes(key)
+                    .bytes(b" is not taken by this build: it needs the ")
+                    .bytes(feature)
+                    .bytes(b" feature");
             }
         }
     }
@@ -230,6 +308,10 @@ pub(crate) fn parse_game_summary(block: &[u8]) -> Result<GameSummary, SummaryErr
     let mut to_move = None;
     let mut max_moves = None;
     let mut declaration = Vec::new();
+    #[cfg(feature = "verbose2")]
+    let mut limit = None;
+    #[cfg(feature = "verbose1")]
+    let mut report = false;
     let mut shared = TimeKeys::default();
     let mut per_side = [TimeKeys::default(); 2];
     let mut remaining = [None; 2];
@@ -308,6 +390,29 @@ pub(crate) fn parse_game_summary(block: &[u8]) -> Result<GameSummary, SummaryErr
                     max_moves = Some(atoi_u64(value).ok_or(SummaryError::BadValue(b"Max_Moves"))?);
                 }
                 b"Declaration" => declaration = value.to_vec(),
+                #[cfg(feature = "verbose2")]
+                SEARCH_LIMIT_KEY => {
+                    limit = Some(
+                        SearchLimit::parse(value)
+                            .ok_or(SummaryError::BadValue(SEARCH_LIMIT_KEY))?,
+                    );
+                }
+                #[cfg(not(feature = "verbose2"))]
+                SEARCH_LIMIT_KEY => {
+                    return Err(SummaryError::Unsupported(SEARCH_LIMIT_KEY, b"verbose2"));
+                }
+                #[cfg(feature = "verbose1")]
+                SEARCH_REPORT_KEY => {
+                    report = match value {
+                        b"YES" => true,
+                        b"NO" => false,
+                        _ => return Err(SummaryError::BadValue(SEARCH_REPORT_KEY)),
+                    };
+                }
+                #[cfg(not(feature = "verbose1"))]
+                SEARCH_REPORT_KEY => {
+                    return Err(SummaryError::Unsupported(SEARCH_REPORT_KEY, b"verbose1"));
+                }
                 _ => {}
             },
             Section::Time(side) => {
@@ -348,6 +453,10 @@ pub(crate) fn parse_game_summary(block: &[u8]) -> Result<GameSummary, SummaryErr
         time,
         start,
         moves,
+        #[cfg(feature = "verbose2")]
+        limit,
+        #[cfg(feature = "verbose1")]
+        report,
     })
 }
 
@@ -628,6 +737,82 @@ END Position
             parse("Game_ID:g\nYour_Turn:+\nTo_Move:-\nBEGIN Position\nPI\n+\nEND Position\n")
                 .unwrap_err(),
             SummaryError::ToMoveMismatch
+        );
+    }
+
+    /// A minimal summary with `extra` at the top.
+    fn with_top(extra: &str) -> String {
+        format!("Game_ID:g\nYour_Turn:+\n{extra}BEGIN Position\nPI\n+\nEND Position\n")
+    }
+
+    #[cfg(feature = "verbose2")]
+    #[test]
+    fn a_search_limit_is_a_node_count_or_a_depth() {
+        let limit = |value: &str| parse(&with_top(&format!("Yorkie_Search_Limit:{value}\n")));
+        assert_eq!(
+            limit("nodes 1000").unwrap().limit,
+            Some(SearchLimit::Nodes(1000))
+        );
+        assert_eq!(limit("depth 8").unwrap().limit, Some(SearchLimit::Depth(8)));
+        assert_eq!(parse(&with_top("")).unwrap().limit, None);
+        for bad in ["nodes", "nodes x", "depth -1", "movetime 100", "1000", ""] {
+            assert_eq!(
+                limit(bad).unwrap_err(),
+                SummaryError::BadValue(SEARCH_LIMIT_KEY),
+                "{bad}"
+            );
+        }
+        let p = SearchLimit::Nodes(1000).go_params();
+        assert_eq!(
+            p,
+            GoParams {
+                nodes: Some(1000),
+                ..GoParams::default()
+            }
+        );
+        let p = SearchLimit::Depth(8).go_params();
+        assert_eq!(
+            p,
+            GoParams {
+                depth: Some(8),
+                ..GoParams::default()
+            }
+        );
+    }
+
+    #[cfg(not(feature = "verbose2"))]
+    #[test]
+    fn a_build_without_the_limits_refuses_a_summary_asking_for_one() {
+        let e = parse(&with_top("Yorkie_Search_Limit:nodes 1000\n")).unwrap_err();
+        assert_eq!(e, SummaryError::Unsupported(SEARCH_LIMIT_KEY, b"verbose2"));
+        let mut bytes = [0u8; 128];
+        let mut out = yorkie_state::TextWriter::new(&mut bytes);
+        e.write_message(&mut out);
+        assert_eq!(
+            out.as_bytes(),
+            b"Yorkie_Search_Limit is not taken by this build: it needs the verbose2 feature"
+        );
+    }
+
+    #[cfg(feature = "verbose1")]
+    #[test]
+    fn reporting_is_asked_for_with_yes() {
+        let report = |value: &str| parse(&with_top(&format!("Yorkie_Search_Report:{value}\n")));
+        assert!(report("YES").unwrap().report);
+        assert!(!report("NO").unwrap().report);
+        assert!(!parse(&with_top("")).unwrap().report);
+        assert_eq!(
+            report("yes").unwrap_err(),
+            SummaryError::BadValue(SEARCH_REPORT_KEY)
+        );
+    }
+
+    #[cfg(not(feature = "verbose1"))]
+    #[test]
+    fn a_build_without_verbosity_refuses_a_summary_asking_for_reporting() {
+        assert_eq!(
+            parse(&with_top("Yorkie_Search_Report:YES\n")).unwrap_err(),
+            SummaryError::Unsupported(SEARCH_REPORT_KEY, b"verbose1")
         );
     }
 

@@ -357,8 +357,13 @@ impl Game {
         &self.usi_moves
     }
 
-    /// The limits for the engine's next move.
+    /// The limits for the engine's next move: the summary's search limit when
+    /// it has one, the clock otherwise.
     pub(crate) fn go_params(&self) -> GoParams {
+        #[cfg(feature = "verbose2")]
+        if let Some(limit) = self.summary.limit {
+            return limit.go_params();
+        }
         self.clock.go_params(self.pos.side_to_move())
     }
 }
@@ -850,6 +855,82 @@ END Game_Summary";
         assert!(g.our_move());
         // The server starts the clocks afresh at `START`.
         assert_eq!(g.clock.remaining_units(Color::Black), 180);
+    }
+
+    /// `Time_Unit:1msec`, with every time in milliseconds, reaches the engine
+    /// as it is.
+    #[test]
+    fn a_clock_in_milliseconds_is_passed_on_as_it_is() {
+        let mut s = Session::new(UNLIMITED);
+        run(&mut s, "LOGIN:black OK");
+        let summary = SUMMARY
+            .replace(
+                "BEGIN Time+\nTime_Unit:1sec\nTotal_Time:180\nIncrement:2\nEND Time+",
+                "BEGIN Time+\nTime_Unit:1msec\nTotal_Time:180500\nByoyomi:1500\nIncrement:250\nEND Time+",
+            )
+            .replace(
+                "BEGIN Time-\nTime_Unit:1sec\nTotal_Time:600\nIncrement:2\nEND Time-",
+                "BEGIN Time-\nTime_Unit:1msec\nTotal_Time:600250\nByoyomi:2500\nIncrement:750\nEND Time-",
+            );
+        assert_eq!(run(&mut s, &summary), [OFFERED]);
+        s.agreed();
+        run(&mut s, "START:test-game");
+        let p = s.game().unwrap().go_params();
+        assert_eq!(
+            (p.btime, p.wtime, p.binc, p.winc, p.byoyomi),
+            (
+                Some(180_500),
+                Some(600_250),
+                Some(250),
+                Some(750),
+                Some(1500)
+            )
+        );
+        // A move is charged its time in milliseconds, after the increment.
+        run(&mut s, "+7776FU,T1234\n-3334FU,T4321");
+        let p = s.game().unwrap().go_params();
+        assert_eq!(
+            (p.btime, p.wtime),
+            (Some(180_500 + 250 - 1234), Some(600_250 + 750 - 4321))
+        );
+    }
+
+    /// A summary's search limit bounds every search of its game in place of
+    /// the clock, the moves the summary lists and those played after alike.
+    #[cfg(feature = "verbose2")]
+    #[test]
+    fn a_search_limit_stands_in_for_the_clock_on_every_move() {
+        let mut s = Session::new(UNLIMITED);
+        run(&mut s, "LOGIN:black OK");
+        let summary = SUMMARY
+            .replace("To_Move:+\n", "To_Move:+\nYorkie_Search_Limit:nodes 5000\n")
+            .replace("PI\n+\n", "PI\n+\n+7776FU\n-3334FU\n");
+        assert_eq!(run(&mut s, &summary), [OFFERED]);
+        let want = GoParams {
+            nodes: Some(5000),
+            ..GoParams::default()
+        };
+        assert_eq!(s.game().unwrap().usi_moves(), b"7g7f 3c3d");
+        assert_eq!(s.game().unwrap().go_params(), want);
+        s.agreed();
+        run(&mut s, "START:test-game");
+        run(&mut s, "+2726FU,T3\n-8384FU,T1");
+        assert!(s.game().unwrap().our_move());
+        assert_eq!(s.game().unwrap().go_params(), want);
+    }
+
+    /// A build without the limits refuses the game rather than play it
+    /// without the limit, and says why.
+    #[cfg(not(feature = "verbose2"))]
+    #[test]
+    fn a_search_limit_this_build_cannot_take_refuses_the_game() {
+        let mut s = Session::new(UNLIMITED);
+        run(&mut s, "LOGIN:black OK");
+        let summary = SUMMARY.replace("To_Move:+\n", "To_Move:+\nYorkie_Search_Limit:depth 4\n");
+        let steps = run(&mut s, &summary);
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].starts_with("Unreadable(Unsupported("), "{steps:?}");
+        assert_eq!(s.phase(), Phase::Waiting);
     }
 
     #[test]

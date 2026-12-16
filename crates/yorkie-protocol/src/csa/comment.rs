@@ -43,10 +43,6 @@ use crate::engine::PAWN_VALUE;
 /// view.
 pub(crate) const MATE_CP: i64 = 100_000;
 
-/// Room the comment is composed in, its comma included: some 250 moves of
-/// variation, far more than a search reports in a game.
-pub(crate) const COMMENT_BYTES: usize = 2048;
-
 /// The search's last reported line and the position it was searched from.
 pub(crate) struct Commentary {
     /// The position the owed move is played from.
@@ -147,6 +143,7 @@ fn black_cp(v: Value, side: Color) -> i64 {
 mod tests {
     use super::*;
     use yorkie_search::VALUE_MATE_FLAT;
+    use yorkie_search::csa_wire::COMMENT_BYTES;
     use yorkie_state::parse_usi_move;
 
     fn moves(pos: &Position, usi: &[&str]) -> Vec<Move> {
