@@ -1,0 +1,28 @@
+[package]
+name = "yorkie-usi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The USI bridge: a USI engine to whoever starts it, and the CSA server of the
+# one client it starts, a `csa` build of `yorkie`. It searches nothing itself;
+# it carries a USI session over the client's connection.
+#
+# The library holds every part of it, so its tests and its documentation reach
+# them; the binary is the command line around it.
+[[bin]]
+name = "yorkie-usi"
+path = "src/main.rs"
+
+[dependencies]
+# `poll`, `signalfd`, `prctl` and `kill`: the bridge waits on its input, the
+# client's connection, the client's log and a `SIGTERM` at once, and the
+# standard library waits on one thing at a time.
+libc = "0.2"
+# The position the moves are translated in: a USI move and a CSA move are each
+# read and written against it.
+yorkie-state = { path = "../yorkie-state" }
+
+[lints]
+workspace = true

@@ -833,6 +833,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yorkie-usi"
+version = "3.4.0"
+dependencies = [
+ "libc",
+ "yorkie-state",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
