@@ -318,6 +318,43 @@ impl Accumulator {
         );
         filled
     }
+
+    /// [`Self::output_transform`], which also lists the input groups of `fc_0`
+    /// it wrote a nonzero byte into, for the sparse `fc_0` of a VNNI build.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))]
+    pub(crate) fn output_transform_nonzero<'a>(
+        &self,
+        stm: Color,
+        out: &'a mut [MaybeUninit<u8>; FT_OUTPUT_DIMS],
+        nonzero: &mut crate::simd::avx512_post_ft::NonzeroGroups,
+    ) -> &'a [u8; FT_OUTPUT_DIMS] {
+        // SAFETY: this method is compiled only into a build enabling the
+        // features the callee's `#[target_feature]` names, and such a build is
+        // `-C target-cpu=native`, so it only ever runs on a host with them.
+        unsafe {
+            crate::simd::avx512_post_ft::output_transform_nonzero(
+                &self.perspectives[stm.index()],
+                &self.perspectives[stm.flip().index()],
+                out,
+                nonzero,
+            );
+        }
+        // SAFETY: the transform writes every lane of `out`.
+        let filled = unsafe { out.assume_init_ref() }
+            .as_array()
+            .expect("the buffer is FT_OUTPUT_DIMS lanes wide");
+        debug_assert!(
+            filled.iter().all(|&lane| lane <= EWM_LANE_MAX),
+            "a lane above {EWM_LANE_MAX} is not something the fold can write: \
+             the buffer came back part unwritten",
+        );
+        filled
+    }
 }
 
 impl Default for Accumulator {

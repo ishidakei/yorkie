@@ -126,6 +126,8 @@ mod tests {
         ))
     }
 
+    /// A network small enough to write out by hand, its padded inputs in whole
+    /// groups of four as the kernel order requires.
     const TEST_DIMS: NetDims = NetDims {
         hidden_size: 4,
         num_features: 2,
@@ -133,7 +135,7 @@ mod tests {
         fc_0_output: 2,
         fc_0_padded_input: 4,
         fc_1_output: 2,
-        fc_1_padded_input: 2,
+        fc_1_padded_input: 4,
         fc_2_output: 1,
         fc_2_padded_input: 2,
     };
@@ -230,9 +232,9 @@ mod tests {
         num_features: 2,
         layer_stacks: LAYER_STACKS,
         fc_0_output: 2,
-        fc_0_padded_input: 5,
+        fc_0_padded_input: 8,
         fc_1_output: 2,
-        fc_1_padded_input: 2,
+        fc_1_padded_input: 4,
         fc_2_output: 1,
         fc_2_padded_input: 2,
     };

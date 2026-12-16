@@ -33,6 +33,8 @@ pub use crate::nnue_layout::{
     FC_1_PADDED_INPUT_DIMS, FC_2_INPUT_DIMS, FC_2_OUTPUT_DIMS, FC_2_PADDED_INPUT_DIMS, HIDDEN_SIZE,
     HIDDEN1_DIMS, HIDDEN2_DIMS, LAYER_STACKS, NUM_FEATURES, NetDims, NetHeader,
 };
+#[cfg(any(test, feature = "source-network"))]
+use crate::nnue_layout::{fc_1_input_at, grouped_weight_at};
 
 /// The feature transformer's two arrays, at the offsets the layout fixed.
 const FT_BIASES: Span = SPANS.ft_biases;
@@ -437,17 +439,37 @@ impl OwnedNetwork {
     pub fn fc_0_biases_mut(&mut self, i: usize) -> &mut [i32] {
         self.slice_mut(SPANS.stacks[i].fc_0_biases)
     }
-    /// Mutable view of stack `i`'s `fc_0_weights`.
+    /// Mutable view of stack `i`'s `fc_0_weights`, in the input-group-major
+    /// order the kernels read ([`Self::set_fc_0_weight`] places one weight).
     pub fn fc_0_weights_mut(&mut self, i: usize) -> &mut [i8] {
         self.slice_mut(SPANS.stacks[i].fc_0_weights)
+    }
+    /// Set stack `i`'s `fc_0` weight from `input` to output `out`.
+    pub fn set_fc_0_weight(&mut self, i: usize, out: usize, input: usize, weight: i8) {
+        assert!(out < FC_0_OUTPUT_DIMS && input < FC_0_INPUT_DIMS);
+        self.fc_0_weights_mut(i)[grouped_weight_at(FC_0_OUTPUT_DIMS, out, input)] = weight;
     }
     /// Mutable view of stack `i`'s `fc_1_biases`.
     pub fn fc_1_biases_mut(&mut self, i: usize) -> &mut [i32] {
         self.slice_mut(SPANS.stacks[i].fc_1_biases)
     }
-    /// Mutable view of stack `i`'s `fc_1_weights`.
+    /// Mutable view of stack `i`'s `fc_1_weights`, in the input-group-major
+    /// order the kernels read with `fc_1`'s inputs placed as the kernels read
+    /// them ([`Self::set_fc_1_weight`] places one weight).
     pub fn fc_1_weights_mut(&mut self, i: usize) -> &mut [i8] {
         self.slice_mut(SPANS.stacks[i].fc_1_weights)
+    }
+    /// Set stack `i`'s `fc_1` weight from `input` — the squared activations of
+    /// `fc_0`'s first [`HIDDEN1_DIMS`] outputs, then the plain ones — to output
+    /// `out`.
+    pub fn set_fc_1_weight(&mut self, i: usize, out: usize, input: usize, weight: i8) {
+        assert!(out < FC_1_OUTPUT_DIMS && input < FC_1_INPUT_DIMS);
+        let at = grouped_weight_at(
+            FC_1_OUTPUT_DIMS,
+            out,
+            fc_1_input_at(FC_0_OUTPUT_DIMS, input),
+        );
+        self.fc_1_weights_mut(i)[at] = weight;
     }
     /// Mutable view of stack `i`'s `fc_2_biases`.
     pub fn fc_2_biases_mut(&mut self, i: usize) -> &mut [i32] {

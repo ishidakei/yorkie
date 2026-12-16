@@ -10,22 +10,34 @@
 //! The FT layer is never called "L1". In the identifiers below, L1 is `fc_0`,
 //! L2 is `fc_1` and L3 is `fc_2`.
 //!
-//! L1 is a sparse-input affine with 16 outputs. The first 15 feed two
-//! activations whose results concatenate into L2's input; the 16th is raw,
-//! pre-ReLU, and is added to L3's single output as a shortcut term. The network
-//! output is then divided by the compiled-in [`FV_SCALE`].
+//! L1 is a sparse-input affine with 16 outputs: an AVX-512 VNNI build adds in
+//! only the 4-byte input groups the output transform wrote a nonzero byte into,
+//! and the scalar flow skips the all-zero groups as it goes. The first 15
+//! outputs feed two activations whose results concatenate into L2's input; the
+//! 16th is raw, pre-ReLU, and is added to L3's single output as a shortcut
+//! term. The network output is then divided by the compiled-in [`FV_SCALE`].
+//!
+//! The three layers' weights are stored input-group-major (see
+//! `grouped_weight_at` in the layout definition), the order the sparse L1
+//! reads.
 
 use std::mem::MaybeUninit;
 
 use yorkie_state::{Color, Position, Square};
 
 use crate::features::king_square;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vnni"
+))]
+use crate::simd::avx512_post_ft::NonzeroGroups;
 use crate::simd::post_ft_kernel;
 use crate::transformer::{Accumulator, FT_OUTPUT_DIMS};
 use crate::types::{
-    FC_0_INPUT_DIMS, FC_0_OUTPUT_DIMS, FC_0_PADDED_INPUT_DIMS, FC_1_INPUT_DIMS, FC_1_OUTPUT_DIMS,
-    FC_1_PADDED_INPUT_DIMS, FC_2_INPUT_DIMS, FC_2_OUTPUT_DIMS, FC_2_PADDED_INPUT_DIMS,
-    HIDDEN1_DIMS, LAYER_STACKS, NetStack, NetworkParams,
+    FC_0_INPUT_DIMS, FC_0_OUTPUT_DIMS, FC_1_OUTPUT_DIMS, FC_1_PADDED_INPUT_DIMS, FC_2_OUTPUT_DIMS,
+    FC_2_PADDED_INPUT_DIMS, HIDDEN1_DIMS, LAYER_STACKS, NetStack, NetworkParams,
 };
 
 /// The fixed-point scale applied to the network output to produce the final
@@ -92,18 +104,14 @@ pub fn evaluate<N: NetworkParams>(net: N, pos: &Position) -> i32 {
 /// Panics if `pos` is missing either king.
 pub fn evaluate_with<N: NetworkParams>(net: N, acc: &Accumulator, pos: &Position) -> i32 {
     let bucket = layer_stack_index(pos);
-
-    let mut buf = [MaybeUninit::<u8>::uninit(); FT_OUTPUT_DIMS];
-    let transformed = acc.output_transform(pos.side_to_move(), &mut buf);
-
-    let score = per_layer_flow(transformed, net.stack(bucket));
+    let score = forward(acc, pos.side_to_move(), net.stack(bucket));
     // The one site that consumes `FV_SCALE`.
     score / FV_SCALE
 }
 
-// A build with AVX-512 VNNI runs the whole chain through one fused kernel;
-// otherwise the unfused per-layer flow below runs. The two are byte-for-byte
-// equivalent.
+// A build with AVX-512 VNNI runs the whole chain through one fused kernel, its
+// `fc_0` over the nonzero input groups the output transform lists; otherwise
+// the unfused per-layer flow below runs. The two are byte-for-byte equivalent.
 std::cfg_select! {
     all(
         target_arch = "x86_64",
@@ -111,31 +119,35 @@ std::cfg_select! {
         target_feature = "avx512bw",
         target_feature = "avx512vnni"
     ) => {
-        /// Layer-stack forward pass over the transformed byte buffer, returning
-        /// the raw network output before [`FV_SCALE`].
-        fn per_layer_flow(transformed: &[u8; FC_0_INPUT_DIMS], stack: NetStack) -> i32 {
+        /// The output transform of `acc` and the layer-stack forward pass over
+        /// it, returning the raw network output before [`FV_SCALE`].
+        fn forward(acc: &Accumulator, stm: Color, stack: NetStack) -> i32 {
+            let mut buf = [MaybeUninit::<u8>::uninit(); FT_OUTPUT_DIMS];
+            let mut nonzero = NonzeroGroups::new();
+            let transformed = acc.output_transform_nonzero(stm, &mut buf, &mut nonzero);
+            fused_flow(transformed, &nonzero, stack)
+        }
+
+        /// The fused chain over `transformed`, whose nonzero groups `nonzero`
+        /// lists.
+        fn fused_flow(
+            transformed: &[u8; FC_0_INPUT_DIMS],
+            nonzero: &NonzeroGroups,
+            stack: NetStack,
+        ) -> i32 {
             // SAFETY: this arm is compiled only into a build enabling exactly
             // the features `fused_fc_chain`'s `#[target_feature]` names, and
             // such a build is `-C target-cpu=native`, so it only ever runs on a
             // host providing them.
-            unsafe {
-                crate::simd::avx512_post_ft::fused_fc_chain(
-                    transformed,
-                    stack.fc_0_biases(),
-                    stack.fc_0_weights(),
-                    stack.fc_1_biases(),
-                    stack.fc_1_weights(),
-                    stack.fc_2_biases(),
-                    stack.fc_2_weights(),
-                )
-            }
+            unsafe { crate::simd::avx512_post_ft::fused_fc_chain(transformed, nonzero, stack) }
         }
     }
     _ => {
-        /// Layer-stack forward pass over the transformed byte buffer, returning
-        /// the raw network output before [`FV_SCALE`].
-        fn per_layer_flow(transformed: &[u8; FC_0_INPUT_DIMS], stack: NetStack) -> i32 {
-            per_layer_flow_unfused(transformed, stack)
+        /// The output transform of `acc` and the layer-stack forward pass over
+        /// it, returning the raw network output before [`FV_SCALE`].
+        fn forward(acc: &Accumulator, stm: Color, stack: NetStack) -> i32 {
+            let mut buf = [MaybeUninit::<u8>::uninit(); FT_OUTPUT_DIMS];
+            per_layer_flow_unfused(acc.output_transform(stm, &mut buf), stack)
         }
     }
 }
@@ -146,47 +158,38 @@ std::cfg_select! {
 #[allow(dead_code)]
 fn per_layer_flow_unfused(transformed: &[u8; FC_0_INPUT_DIMS], stack: NetStack) -> i32 {
     let mut fc_0_out = [0i32; FC_0_OUTPUT_DIMS];
-    post_ft_kernel::affine(
+    post_ft_kernel::affine_grouped(
         &mut fc_0_out,
         stack.fc_0_biases(),
         stack.fc_0_weights(),
         transformed,
-        FC_0_INPUT_DIMS,
-        FC_0_PADDED_INPUT_DIMS,
     );
 
     // `fc_0_out[HIDDEN1_DIMS]` is reserved for the post-`fc_2` shortcut.
-    let mut ac_0 = [0u8; HIDDEN1_DIMS];
-    post_ft_kernel::clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut ac_0);
-    let mut ac_sqr_0 = [0u8; HIDDEN1_DIMS];
-    post_ft_kernel::sqr_clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut ac_sqr_0);
-
-    // fc_1 input layout: [SqrClippedReLU(15) | ClippedReLU(15) | 0_pad(2)].
+    // `fc_1`'s input is `[SqrClippedReLU(15) | 0 | ClippedReLU(15) | 0]`, each
+    // activation in the lane of the `fc_0` output it comes from.
     let mut fc_1_in = [0u8; FC_1_PADDED_INPUT_DIMS];
-    fc_1_in[..HIDDEN1_DIMS].copy_from_slice(&ac_sqr_0);
-    fc_1_in[HIDDEN1_DIMS..2 * HIDDEN1_DIMS].copy_from_slice(&ac_0);
+    let (sqr, plain) = fc_1_in.split_at_mut(FC_0_OUTPUT_DIMS);
+    post_ft_kernel::sqr_clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut sqr[..HIDDEN1_DIMS]);
+    post_ft_kernel::clipped_relu(&fc_0_out[..HIDDEN1_DIMS], &mut plain[..HIDDEN1_DIMS]);
 
     let mut fc_1_out = [0i32; FC_1_OUTPUT_DIMS];
-    post_ft_kernel::affine(
+    post_ft_kernel::affine_grouped(
         &mut fc_1_out,
         stack.fc_1_biases(),
         stack.fc_1_weights(),
         &fc_1_in,
-        FC_1_INPUT_DIMS,
-        FC_1_PADDED_INPUT_DIMS,
     );
 
-    let mut ac_1 = [0u8; FC_1_OUTPUT_DIMS];
+    let mut ac_1 = [0u8; FC_2_PADDED_INPUT_DIMS];
     post_ft_kernel::clipped_relu(&fc_1_out, &mut ac_1);
 
     let mut fc_2_out = [0i32; FC_2_OUTPUT_DIMS];
-    post_ft_kernel::affine(
+    post_ft_kernel::affine_grouped(
         &mut fc_2_out,
         stack.fc_2_biases(),
         stack.fc_2_weights(),
         &ac_1,
-        FC_2_INPUT_DIMS,
-        FC_2_PADDED_INPUT_DIMS,
     );
 
     // The shortcut term is raw, pre-ReLU, and can be negative.
@@ -199,6 +202,30 @@ mod tests {
     use crate::text_str::parse_sfen;
     use crate::types::OwnedNetwork;
 
+    /// The forward pass this build selects, over a buffer the test made up
+    /// rather than one an output transform wrote.
+    fn per_layer_flow(transformed: &[u8; FC_0_INPUT_DIMS], stack: NetStack) -> i32 {
+        std::cfg_select! {
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni"
+            ) => {
+                fused_flow(transformed, &NonzeroGroups::scan(transformed), stack)
+            }
+            _ => {
+                per_layer_flow_unfused(transformed, stack)
+            }
+        }
+    }
+
+    // Ignored under Miri in a VNNI build, as are the three tests after it:
+    // Miri does not implement the AVX-512 narrowing and compress instructions
+    // the fused chain and its output transform are made of (`vpmovsdb`,
+    // `vpcompressd`), so a VNNI build's forward pass cannot run there. The
+    // same tests run the scalar flow under Miri in a build without VNNI.
+    #[cfg_attr(all(miri, target_feature = "avx512vnni"), ignore)]
     #[test]
     fn zero_network_evaluates_to_zero() {
         // `per_layer_flow` ignores the feature transformer.
@@ -207,6 +234,7 @@ mod tests {
         assert_eq!(per_layer_flow(&transformed, owned.network().stack(0)), 0);
     }
 
+    #[cfg_attr(all(miri, target_feature = "avx512vnni"), ignore)]
     #[test]
     fn forward_wires_shortcut_and_chain() {
         // The reference's `classic_chain_with_ewm_and_shortcut` wiring:
@@ -216,11 +244,11 @@ mod tests {
         // fc_2_out[0]=1000+256=1256.
         let mut b = OwnedNetwork::zeroed();
         b.fc_0_biases_mut(0)[0] = 50;
-        b.fc_0_weights_mut(0)[0] = 3;
+        b.set_fc_0_weight(0, 0, 0, 3);
         b.fc_0_biases_mut(0)[HIDDEN1_DIMS] = 100;
-        b.fc_0_weights_mut(0)[HIDDEN1_DIMS * FC_0_PADDED_INPUT_DIMS] = 4;
+        b.set_fc_0_weight(0, HIDDEN1_DIMS, 0, 4);
         b.fc_1_biases_mut(0)[0] = 30;
-        b.fc_1_weights_mut(0)[15] = 7;
+        b.set_fc_1_weight(0, 0, 15, 7);
         b.fc_2_biases_mut(0)[0] = 1_000;
         let stack = b.network().stack(0);
 
@@ -232,6 +260,7 @@ mod tests {
         assert_eq!(per_layer_flow(&transformed, stack) / FV_SCALE, 78);
     }
 
+    #[cfg_attr(all(miri, target_feature = "avx512vnni"), ignore)]
     #[test]
     fn selected_forward_path_matches_the_unfused_reference() {
         // On a VNNI build this pits the fused chain against the unfused one; on
@@ -271,6 +300,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(all(miri, target_feature = "avx512vnni"), ignore)]
     #[test]
     fn evaluate_zero_network_is_zero_for_both_sides() {
         // Zeroed FT weights, so the refresh's feature-column indexing stays in

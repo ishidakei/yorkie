@@ -13,6 +13,7 @@
 
 use std::mem::MaybeUninit;
 
+use crate::nnue_layout::INPUT_GROUP;
 use crate::types::HIDDEN_SIZE;
 
 /// Right-shift applied to the affine output before the clipped ReLU
@@ -29,10 +30,51 @@ const EWM_CLAMP: i32 = 127 * 2;
 /// Right-shift applied to the lane product in the output transform (`/ 512`).
 const EWM_SHIFT: i32 = 9;
 
-/// Integer affine transform: `output[j] = bias[j] + Σ weights[j][i] * input[i]`.
-///
-/// Weights are row-major `[output][padded_in]`; only the first `in_dims`
-/// columns of each row are consumed (padding lanes are never read).
+/// Integer affine transform `output[j] = bias[j] + Σ w(j, i) * input[i]` over
+/// weights in the input-group-major order of
+/// [`crate::nnue_layout::grouped_weight_at`]: weight `w(j, i)` is
+/// `weights[(i / 4 * OUT + j) * 4 + i % 4]`. A group of four inputs that are
+/// all zero adds nothing and is skipped.
+pub fn affine_grouped<const OUT: usize, const IN: usize>(
+    output: &mut [i32; OUT],
+    biases: &[i32],
+    weights: &[i8],
+    input: &[u8; IN],
+) {
+    debug_assert_eq!(biases.len(), OUT);
+    debug_assert_eq!(weights.len(), OUT * IN);
+    let (groups, []) = input.as_chunks::<INPUT_GROUP>() else {
+        unreachable!("every layer's padded input is a whole number of groups")
+    };
+    let lines = weights.as_chunks::<INPUT_GROUP>().0.as_chunks::<OUT>().0;
+    // One sum per weight of a line, and the group's inputs repeated along the
+    // line, so a group is an element-wise multiply-add over the line as it
+    // lies in memory, the shape the compiler vectorises; the four sums of each
+    // output are added together once, at the end.
+    let mut sums = [[0i32; INPUT_GROUP]; OUT];
+    for (inputs, line) in groups.iter().zip(lines) {
+        if u32::from_ne_bytes(*inputs) == 0 {
+            continue;
+        }
+        let repeated = [*inputs; OUT];
+        for ((sum, &w), &x) in sums
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(line.as_flattened())
+            .zip(repeated.as_flattened())
+        {
+            *sum = sum.wrapping_add(i32::from(w) * i32::from(x));
+        }
+    }
+    for ((out, &bias), sum) in output.iter_mut().zip(biases).zip(&sums) {
+        *out = sum.iter().fold(bias, |acc, &s| acc.wrapping_add(s));
+    }
+}
+
+/// Integer affine transform over row-major `[output][padded_in]` weights, of
+/// which only the first `in_dims` columns of each row are read: the plain
+/// definition the grouped kernels are held against.
+#[cfg(test)]
 pub fn affine(
     output: &mut [i32],
     biases: &[i32],
@@ -145,6 +187,30 @@ mod tests {
         affine(&mut out, &biases, &weights, &input, 2, 3);
         assert_eq!(out[0], 41);
         assert_eq!(out[1], 18);
+    }
+
+    #[test]
+    fn grouped_affine_matches_the_row_major_definition() {
+        use crate::nnue_layout::grouped_weight_at;
+        const OUT: usize = 3;
+        const IN: usize = 12;
+        let biases = [7i32, i32::MAX, i32::MIN];
+        let mut row_major = [0i8; OUT * IN];
+        let mut grouped = [0i8; OUT * IN];
+        for out in 0..OUT {
+            for input in 0..IN {
+                let w = ((out * 31 + input * 17) % 256) as u8 as i8;
+                row_major[out * IN + input] = w;
+                grouped[grouped_weight_at(OUT, out, input)] = w;
+            }
+        }
+        // The middle group is all zero, so the grouped kernel skips it.
+        let input = [255u8, 1, 0, 127, 0, 0, 0, 0, 3, 0, 200, 9];
+        let mut want = [0i32; OUT];
+        affine(&mut want, &biases, &row_major, &input, IN, IN);
+        let mut got = [0i32; OUT];
+        affine_grouped(&mut got, &biases, &grouped, &input);
+        assert_eq!(got, want);
     }
 
     /// Run the kernel over a buffer that starts uninitialised, as the output

@@ -6386,9 +6386,7 @@ impl<N: NetworkParams> QSearch<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yorkie_eval::{
-        FC_0_PADDED_INPUT_DIMS, HIDDEN_SIZE, HIDDEN1_DIMS, LAYER_STACKS, OwnedNetwork, PtrNetwork,
-    };
+    use yorkie_eval::{HIDDEN_SIZE, HIDDEN1_DIMS, LAYER_STACKS, OwnedNetwork, PtrNetwork};
     use yorkie_state::{Piece, PieceKind, Square};
 
     use crate::text_str::parse_sfen;
@@ -6434,11 +6432,9 @@ mod tests {
         // The FT stays zero, so every position evaluates to 0 and the qsearch
         // arithmetic can be exercised against a known static eval.
         let mut b = OwnedNetwork::zeroed();
-        let row = HIDDEN1_DIMS * FC_0_PADDED_INPUT_DIMS;
         for s in 0..LAYER_STACKS {
-            let w = b.fc_0_weights_mut(s);
-            w[row + LANE_A] = 1;
-            w[row + LANE_B] = 1;
+            b.set_fc_0_weight(s, HIDDEN1_DIMS, LANE_A, 1);
+            b.set_fc_0_weight(s, HIDDEN1_DIMS, LANE_B, 1);
         }
         b
     }

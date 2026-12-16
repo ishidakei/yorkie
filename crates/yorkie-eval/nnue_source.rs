@@ -24,7 +24,9 @@
 // - **Structural failures stay hard**: a short read, a bad LEB128 magic, an
 //   out-of-range value, or trailing bytes after the last stack.
 
-use crate::nnue_layout::{NetDims, NetHeader, Span, net_spans};
+use crate::nnue_layout::{
+    INPUT_GROUP, NetDims, NetHeader, Span, fc_1_input_at, grouped_weight_at, net_spans,
+};
 
 pub const NNUE_VERSION: u32 = 0x7AF3_2F16;
 pub const NNUE_HASH_VALUE: u32 = 0x3C20_3B32;
@@ -55,6 +57,12 @@ pub struct Converted {
 /// kernels.
 pub fn convert(bytes: &[u8], dims: &NetDims) -> Result<Converted, String> {
     let spans = net_spans(dims);
+    // The kernel order places every padded input in whole groups, and `fc_1`'s
+    // input placement needs room for `fc_0`'s every output twice.
+    assert!(dims.fc_0_padded_input.is_multiple_of(INPUT_GROUP));
+    assert!(dims.fc_1_padded_input.is_multiple_of(INPUT_GROUP));
+    assert!(2 * dims.fc_0_output <= dims.fc_1_padded_input);
+    let fc_1_inputs = 2 * (dims.fc_0_output - 1);
     let mut data = vec![0u8; spans.total_bytes];
     let mut warnings = Vec::new();
     let mut reader = ByteReader::new(bytes);
@@ -72,11 +80,24 @@ pub fn convert(bytes: &[u8], dims: &NetDims) -> Result<Converted, String> {
         if net_hash != NET_HASH {
             warnings.push(SECTION_HASH_WARNING.to_string());
         }
-        // In the file's `fc_0`, `fc_1`, `fc_2` order.
+        // In the file's `fc_0`, `fc_1`, `fc_2` order. `fc_2` has one output,
+        // so its row is already in the grouped order.
         read_i32_into(&mut reader, &mut data, stack.fc_0_biases)?;
-        read_i8_into(&mut reader, &mut data, stack.fc_0_weights)?;
+        read_grouped_i8_into(
+            &mut reader,
+            &mut data,
+            stack.fc_0_weights,
+            dims.fc_0_output,
+            Some,
+        )?;
         read_i32_into(&mut reader, &mut data, stack.fc_1_biases)?;
-        read_i8_into(&mut reader, &mut data, stack.fc_1_weights)?;
+        read_grouped_i8_into(
+            &mut reader,
+            &mut data,
+            stack.fc_1_weights,
+            dims.fc_1_output,
+            |column| (column < fc_1_inputs).then(|| fc_1_input_at(dims.fc_0_output, column)),
+        )?;
         read_i32_into(&mut reader, &mut data, stack.fc_2_biases)?;
         read_i8_into(&mut reader, &mut data, stack.fc_2_weights)?;
     }
@@ -200,6 +221,31 @@ fn read_i32_into(reader: &mut ByteReader, data: &mut [u8], span: Span) -> Result
 fn read_i8_into(reader: &mut ByteReader, data: &mut [u8], span: Span) -> Result<(), String> {
     let bytes = reader.read_slice(span.count)?;
     data[span.offset..span.offset + span.count].copy_from_slice(bytes);
+    Ok(())
+}
+
+/// Read a layer's weights, which the source file holds row by row
+/// (`[output][padded input]`), into `span` in the input-group-major order of
+/// [`grouped_weight_at`]. `place` maps a source column to the input the
+/// kernels read it at, or to `None` for a padding column, whose weight is
+/// dropped and left zero.
+fn read_grouped_i8_into(
+    reader: &mut ByteReader,
+    data: &mut [u8],
+    span: Span,
+    outputs: usize,
+    place: impl Fn(usize) -> Option<usize>,
+) -> Result<(), String> {
+    let bytes = reader.read_slice(span.count)?;
+    let padded_input = span.count / outputs;
+    let weights = &mut data[span.offset..span.offset + span.count];
+    for (out, row) in bytes.chunks_exact(padded_input).enumerate() {
+        for (column, &weight) in row.iter().enumerate() {
+            if let Some(input) = place(column) {
+                weights[grouped_weight_at(outputs, out, input)] = weight;
+            }
+        }
+    }
     Ok(())
 }
 

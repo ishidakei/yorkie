@@ -349,7 +349,7 @@ pub mod transformer_kernel {
 pub mod post_ft_kernel {
     use std::mem::MaybeUninit;
 
-    use super::{avx512_post_ft, scalar_post_ft};
+    use super::avx512_post_ft;
     use crate::types::HIDDEN_SIZE;
 
     /// Pairwise element-wise multiply for one perspective half, writing every
@@ -377,20 +377,9 @@ pub mod post_ft_kernel {
         unsafe { avx512_post_ft::sqr_clipped_relu(input, output) }
     }
 
-    /// Integer affine transform, always scalar: the AVX-512 form needs VNNI and
-    /// only repays its setup at the wide `fc_0` shape, where the whole chain
-    /// goes through the fused kernel anyway.
-    #[inline]
-    pub fn affine(
-        output: &mut [i32],
-        biases: &[i32],
-        weights: &[i8],
-        input: &[u8],
-        in_dims: usize,
-        padded_in: usize,
-    ) {
-        scalar_post_ft::affine(output, biases, weights, input, in_dims, padded_in);
-    }
+    /// Integer affine transform, always scalar: the AVX-512 form needs VNNI,
+    /// and a VNNI build runs the whole chain through the fused kernel.
+    pub use super::scalar_post_ft::affine_grouped;
 }
 
 /// Output-transform and layer element-wise kernels, scalar arm; the AVX-512 arm
@@ -401,7 +390,9 @@ pub mod post_ft_kernel {
     target_feature = "avx512bw"
 )))]
 pub mod post_ft_kernel {
-    pub use super::scalar_post_ft::{affine, clipped_relu, ewm_one_perspective, sqr_clipped_relu};
+    pub use super::scalar_post_ft::{
+        affine_grouped, clipped_relu, ewm_one_perspective, sqr_clipped_relu,
+    };
 }
 
 #[cfg(test)]

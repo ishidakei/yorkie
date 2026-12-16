@@ -94,7 +94,49 @@ pub const MAGIC: [u8; 16] = *b"YORKIE-NNUE-KL\0\0";
 /// Bumped whenever either changes, or whenever what the kernels expect of the
 /// bytes changes, so a file an older build wrote is refused rather than read as
 /// if it said something else.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
+
+/// How many input bytes one `dpbusd` lane multiplies: the layers' weights are
+/// stored in groups of this many inputs.
+pub const INPUT_GROUP: usize = 4;
+
+/// Where the weight from `input` to output `out` sits inside the weight array
+/// of a layer with `outputs` outputs, as a byte offset from its start.
+///
+/// The layers after the feature transformer store their weights input-group
+/// major: the [`INPUT_GROUP`] weights every output gives one group of inputs
+/// lie side by side, output after output, so for `fc_0` the sixteen outputs'
+/// weights for one group fill one 64-byte line. A kernel then adds one input
+/// group into every output with one `dpbusd` over one line, and skips the
+/// line outright when the group's inputs are all zero. A layer with a single
+/// output has the same bytes in either order.
+pub const fn grouped_weight_at(outputs: usize, out: usize, input: usize) -> usize {
+    (input / INPUT_GROUP * outputs + out) * INPUT_GROUP + input % INPUT_GROUP
+}
+
+/// Where `fc_1` reads its input `input` (0-based, `2 * (fc_0_outputs - 1)` of
+/// them): the squared activations of `fc_0`'s first `fc_0_outputs - 1` outputs
+/// sit at their own indices and the plain ones `fc_0_outputs` further on.
+///
+/// Each activation thereby keeps the lane its `fc_0` output has, the shortcut
+/// output's lane in each half being the one left over, so a kernel can turn
+/// `fc_0`'s whole output vector into `fc_1`'s input without moving a lane. The
+/// two leftover lanes are padding: their weights are zero in the file, and the
+/// kernels write zero into them as well.
+pub const fn fc_1_input_at(fc_0_outputs: usize, input: usize) -> usize {
+    if input < fc_0_outputs - 1 {
+        input
+    } else {
+        input + 1
+    }
+}
+
+// The input placement fills `fc_1`'s padded input exactly, and every layer's
+// padded input is a whole number of groups.
+const _: () = assert!(2 * FC_0_OUTPUT_DIMS == FC_1_PADDED_INPUT_DIMS);
+const _: () = assert!(FC_0_PADDED_INPUT_DIMS.is_multiple_of(INPUT_GROUP));
+const _: () = assert!(FC_1_PADDED_INPUT_DIMS.is_multiple_of(INPUT_GROUP));
+const _: () = assert!(FC_2_PADDED_INPUT_DIMS.is_multiple_of(INPUT_GROUP));
 
 /// The number of feature-transformer weights: one per lane per feature.
 pub const FT_WEIGHT_COUNT: usize = HIDDEN_SIZE * NUM_FEATURES;
