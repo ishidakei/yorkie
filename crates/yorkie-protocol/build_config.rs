@@ -48,6 +48,19 @@ const ENTERING_KING_RULE_CHOICES: &[&str] = &[
 /// allows is the move-limit draw, or a win for the side that mates.
 const MATE_ON_MAX_MOVE_CHOICES: &[&str] = &["draw", "win"];
 
+/// The `csa_after_game` choice list: after a game it has played, the CSA client
+/// connects again and waits for the next game, or logs out and exits.
+const CSA_AFTER_GAME_CHOICES: &[&str] = &["reconnect", "exit"];
+
+/// The `csa_after_game` value that compiles in the client's exit after a played
+/// game, behind [`CSA_EXIT_AFTER_GAME_CFG`].
+const CSA_AFTER_GAME_EXIT: &str = "exit";
+
+/// The `cfg` behind which the CSA client logs out and exits once a game it
+/// played is over. A build without it carries no such exit, and one with it
+/// carries no reconnection after a played game.
+const CSA_EXIT_AFTER_GAME_CFG: &str = "csa_exit_after_game";
+
 /// The `book_file` value that means no `.ybb` book. The engine compares the
 /// whole name against it, so a file whose name merely contains it is an
 /// ordinary book.
@@ -547,6 +560,13 @@ const SCHEMA: &[Spec] = &[
     text(
         "spsa_config",
         "(none: the SPSA settings file the search and time-allocation parameters' values are read from)",
+    ),
+    // --- CSA client. Read by a `csa` build only; the USI engine has no
+    // connection to make again.
+    choice(
+        "csa_after_game",
+        "(none: whether the CSA client connects again after a game it played, or exits)",
+        CSA_AFTER_GAME_CHOICES,
     ),
 ];
 
@@ -1153,6 +1173,12 @@ fn generate(
             if *look_back != REPETITION_LOOK_BACK_WALKED
     ) {
         cfgs.push(REPETITION_INDEX_CFG);
+    }
+    if matches!(
+        entries.get("csa_after_game"),
+        Some(Entry { value: Value::Str(v), .. }) if v == CSA_AFTER_GAME_EXIT
+    ) {
+        cfgs.push(CSA_EXIT_AFTER_GAME_CFG);
     }
 
     Ok(Generated {

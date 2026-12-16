@@ -134,3 +134,9 @@ round_up_to_full_second = false
 # The values the engine plays with, as in default.toml: a measurement of
 # playing strength measures the engine as it plays.
 spsa_config = "configs/spsa/yorkie.toml"
+
+# ---------------------------------------------------------------------------
+# CSA client
+# ---------------------------------------------------------------------------
+
+csa_after_game = "reconnect"

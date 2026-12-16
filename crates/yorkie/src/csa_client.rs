@@ -1,13 +1,14 @@
 //! The engine as a client of the CSA server protocol: it reads where to connect
 //! and who to log in as from the environment, then plays the games the server
-//! offers until the server or a `SIGTERM` ends the session. It takes no
+//! offers until the server or a `SIGTERM` ends the session — or, when it was
+//! built with `csa_after_game = "exit"`, until one game is over. It takes no
 //! arguments and reads nothing on standard input; its record of the session
 //! goes to standard error, or to the file `YORKIE_CSA_LOG` names.
 
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use yorkie_protocol::csa::{CsaEngine, CsaSettings};
+use yorkie_protocol::csa::{AFTER_GAME_USAGE, CsaEngine, CsaSettings};
 use yorkie_state::TextWriter;
 
 const USAGE: &[u8] = b"\
@@ -35,7 +36,7 @@ pub(crate) fn main() -> ExitCode {
     unsafe {
         yorkie_protocol::read_dupstats_env()
     };
-    let mut bytes = [0u8; 1024];
+    let mut bytes = [0u8; 2048];
     let mut message = TextWriter::new(&mut bytes);
     let code = run(&mut message);
     if code != ExitCode::SUCCESS {
@@ -51,7 +52,8 @@ fn run(message: &mut TextWriter<'_>) -> ExitCode {
     if std::env::args_os().len() > 1 {
         message
             .bytes(b"the CSA client takes no arguments\n")
-            .bytes(USAGE);
+            .bytes(USAGE)
+            .bytes(AFTER_GAME_USAGE);
         return ExitCode::from(2);
     }
     // SAFETY: nothing has started a thread yet; the engine's are started by
@@ -60,7 +62,7 @@ fn run(message: &mut TextWriter<'_>) -> ExitCode {
         Ok(settings) => settings,
         Err(e) => {
             e.write_message(message);
-            message.byte(b'\n').bytes(USAGE);
+            message.byte(b'\n').bytes(USAGE).bytes(AFTER_GAME_USAGE);
             return ExitCode::from(2);
         }
     };

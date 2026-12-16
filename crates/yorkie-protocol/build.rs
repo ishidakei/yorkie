@@ -25,6 +25,11 @@
 //! CPUs no earlier build on the same machine has taken, and recorded in a ledger so
 //! the next build picks different ones.
 //!
+//! A few settings compile code in or out rather than only setting a constant,
+//! and are passed to the compiler as a `cfg` as well: the switches the search
+//! shares with this crate, and `csa_after_game = "exit"`, whose
+//! `csa_exit_after_game` gives the CSA client its exit after a played game.
+//!
 //! This file is the impure half — environment, filesystem, exit code. The
 //! schema, parser, code generator and path resolution live in
 //! `build_config.rs`, the machine's layout in `build_numa.rs`, the CPU
@@ -98,6 +103,10 @@ fn main() {
         println!("cargo:warning={warning}");
     }
     emit_switch_cfgs(&generated.cfgs);
+    println!("cargo::rustc-check-cfg=cfg({CSA_EXIT_AFTER_GAME_CFG})");
+    if generated.cfgs.contains(&CSA_EXIT_AFTER_GAME_CFG) {
+        println!("cargo::rustc-cfg={CSA_EXIT_AFTER_GAME_CFG}");
+    }
 
     let out = out_dir.join("engine_config.rs");
     if let Err(e) = std::fs::write(&out, generated.code) {

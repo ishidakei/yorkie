@@ -371,6 +371,43 @@ fn an_unlisted_combo_choice_is_an_error() {
     );
 }
 
+/// `csa_after_game` takes its two values, and only `"exit"` sets the `cfg`
+/// that compiles the CSA client's exit after a played game in.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn csa_after_game_exit_alone_sets_its_cfg() {
+    let reconnect = compile_at(&default_config_text(), GATE_FEATURES).expect("play config");
+    assert!(
+        reconnect
+            .code
+            .contains("pub const CSA_AFTER_GAME: &str = \"reconnect\";"),
+        "{}",
+        reconnect.code
+    );
+    assert!(!reconnect.cfgs.contains(&"csa_exit_after_game"));
+
+    let exit = compile_at(
+        &default_with("csa_after_game", Some("csa_after_game = \"exit\"")),
+        GATE_FEATURES,
+    )
+    .expect("an exit build");
+    assert!(
+        exit.code
+            .contains("pub const CSA_AFTER_GAME: &str = \"exit\";")
+    );
+    assert!(exit.cfgs.contains(&"csa_exit_after_game"));
+
+    let err = compile(&default_with(
+        "csa_after_game",
+        Some("csa_after_game = \"stay\""),
+    ))
+    .expect_err("must fail");
+    assert!(
+        err.contains("`csa_after_game` = \"stay\" is not one of: reconnect, exit"),
+        "message: {err}"
+    );
+}
+
 // --- Fail-loud: a setting the build's features do not implement -----------
 
 /// A key the engine implements only with a verbosity feature may not carry a

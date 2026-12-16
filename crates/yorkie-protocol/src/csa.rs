@@ -67,6 +67,16 @@
 //! 20 seconds, and kills it when that runs out; its exit status and what
 //! it wrote go to the log. A command that fails, is killed or cannot be
 //! started costs the session nothing: the client goes on as it would have.
+//!
+//! What follows a game is chosen when the client is built (`csa_after_game`).
+//! A `"reconnect"` build plays game after game in one process, as described
+//! above. An `"exit"` build plays one: once a game is over and the after-game
+//! command has run, it logs out and the session ends with status 0, whatever
+//! the game's result; a connection the server closes after the game ends it
+//! the same way. A connection lost before any game has started is made again
+//! in either build, and an interrupted game is waited for and resumed in
+//! either build too, as above. The choice is a `cfg` of the build
+//! (`csa_exit_after_game`): neither build carries the other's code.
 
 mod clock;
 mod command;
@@ -116,6 +126,31 @@ pub const LOG_VAR: &str = "YORKIE_CSA_LOG";
 pub const STARTUP_COMMAND_VAR: &str = "YORKIE_CSA_STARTUP_COMMAND";
 /// A command run after each game; none when unset or empty.
 pub const AFTER_GAME_COMMAND_VAR: &str = "YORKIE_CSA_AFTER_GAME_COMMAND";
+
+/// What the client does after a game, as its usage text says it: the one
+/// sentence this build carries.
+#[cfg(not(csa_exit_after_game))]
+pub const AFTER_GAME_USAGE: &[u8] = b"\
+After a game the client waits for the next one, connecting again when the
+server closes the connection, until the server or a SIGTERM ends the session.
+";
+/// What the client does after a game, as its usage text says it: the one
+/// sentence this build carries.
+#[cfg(csa_exit_after_game)]
+pub const AFTER_GAME_USAGE: &[u8] = b"\
+After one game the client logs out and exits with status 0, whatever the
+result. It connects again only when a connection is lost before a game has
+started, or during the game.
+";
+
+// The `cfg` is set from the constant, and the two never disagree.
+#[cfg(not(csa_exit_after_game))]
+const _: () = assert!(matches!(
+    crate::config::CSA_AFTER_GAME.as_bytes(),
+    b"reconnect"
+));
+#[cfg(csa_exit_after_game)]
+const _: () = assert!(matches!(crate::config::CSA_AFTER_GAME.as_bytes(), b"exit"));
 
 /// How long the startup and after-game commands may run before they are
 /// killed. The after-game command runs while the client is still connected,
@@ -513,6 +548,9 @@ pub struct CsaEngine {
     attempts: u32,
     /// The client has been logged in before on an earlier connection.
     relogin: bool,
+    /// A game is over and its after-game command has run: the session ends.
+    #[cfg(csa_exit_after_game)]
+    played: bool,
 }
 
 /// How serving one connection ended.
@@ -561,15 +599,20 @@ impl CsaEngine {
             session: Session::new(BuildRules::COMPILED),
             attempts: 0,
             relogin: false,
+            #[cfg(csa_exit_after_game)]
+            played: false,
         })
     }
 
     /// Initialise the engine, connect, log in and play until the server or a
-    /// `SIGTERM` ends the session.
+    /// `SIGTERM` ends the session — or, in a `csa_after_game = "exit"` build,
+    /// until one game is over.
     ///
     /// A `SIGTERM` between games logs out and returns. During a game — or once
     /// a game has been agreed to — the game is played to its end first, and
-    /// the client logs out as soon as it is over.
+    /// the client logs out as soon as it is over. An `"exit"` build logs out
+    /// the same way once a game is over and its after-game command has run,
+    /// and returns without logging out when the connection is lost then.
     ///
     /// The first connection failing, or the first `LOGIN` refused, ends the
     /// session with an error. A connection lost after that is made again, for
@@ -596,6 +639,11 @@ impl CsaEngine {
                 LOG.note(&[b"connection closed while logging out"]);
                 return Ok(());
             }
+            #[cfg(csa_exit_after_game)]
+            if self.played && !self.session.game_in_progress() {
+                LOG.note(&[b"the game is over and this build plays one game: not reconnecting"]);
+                return Ok(());
+            }
             match self.reconnect() {
                 Some(s) => stream = s,
                 None => return Ok(()),
@@ -619,12 +667,15 @@ impl CsaEngine {
         let mut resume_deadline: Option<Instant> = None;
         let mut last_received = Instant::now();
         loop {
-            if TERM_REQUESTED.load(Ordering::Relaxed)
-                && logout_deadline.is_none()
+            if logout_deadline.is_none()
                 && matches!(self.session.phase(), Phase::LoggingIn | Phase::Waiting)
                 && !self.session.game_in_progress()
+                && let Some(why) = leaving(
+                    #[cfg(csa_exit_after_game)]
+                    self.played,
+                )
             {
-                LOG.note(&[b"SIGTERM: logging out"]);
+                LOG.note(&[why]);
                 self.session.logging_out();
                 if let Err(e) = WIRE.send(b"LOGOUT") {
                     return self.lost_or(e);
@@ -709,10 +760,15 @@ impl CsaEngine {
         }
     }
 
-    /// A game is over: run the after-game command, if there is one.
-    fn after_game(&self) {
+    /// A game is over: run the after-game command, if there is one. In an
+    /// `"exit"` build the session ends after it.
+    fn after_game(&mut self) {
         if let Some(command) = &self.settings.after_game_command {
             run_command(b"after-game command", command);
+        }
+        #[cfg(csa_exit_after_game)]
+        {
+            self.played = true;
         }
     }
 
@@ -1164,6 +1220,19 @@ impl CsaEngine {
         }
         LOG.note(&[out.as_bytes()]);
     }
+}
+
+/// What the log says as the client logs out between games, if it is to: once
+/// a `SIGTERM` has come, and in an `"exit"` build once a game has been
+/// `played`.
+fn leaving(#[cfg(csa_exit_after_game)] played: bool) -> Option<&'static [u8]> {
+    #[cfg(csa_exit_after_game)]
+    if played {
+        return Some(&b"the game is over and this build plays one game: logging out"[..]);
+    }
+    TERM_REQUESTED
+        .load(Ordering::Relaxed)
+        .then_some(&b"SIGTERM: logging out"[..])
 }
 
 /// Run `command`, named `what` in the log, for at most [`COMMAND_LIMIT`], and

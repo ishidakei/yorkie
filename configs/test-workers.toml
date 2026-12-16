@@ -143,3 +143,9 @@ round_up_to_full_second = true
 # the search node for node against YaneuraOu, so it builds with YaneuraOu's
 # parameter values, whatever values the engine plays with.
 spsa_config = "configs/spsa/yaneuraou.toml"
+
+# ---------------------------------------------------------------------------
+# CSA client
+# ---------------------------------------------------------------------------
+
+csa_after_game = "reconnect"

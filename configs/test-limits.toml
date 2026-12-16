@@ -133,3 +133,9 @@ round_up_to_full_second = true
 
 # As in configs/test.toml: the suite builds with YaneuraOu's parameter values.
 spsa_config = "configs/spsa/yaneuraou.toml"
+
+# ---------------------------------------------------------------------------
+# CSA client
+# ---------------------------------------------------------------------------
+
+csa_after_game = "reconnect"
