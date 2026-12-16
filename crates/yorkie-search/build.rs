@@ -42,6 +42,7 @@
 
 include!("../yorkie-protocol/build_config.rs");
 include!("build_spsa.rs");
+include!("../yorkie-protocol/build_regions.rs");
 
 /// Report a build-stopping configuration error and exit. `process::exit` rather
 /// than `panic!`, so cargo surfaces the message without a backtrace header
@@ -55,6 +56,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../yorkie-protocol/build_config.rs");
     println!("cargo:rerun-if-env-changed={CONFIG_ENV}");
+    println!("cargo:rerun-if-changed=../yorkie-protocol/build_regions.rs");
+    emit_region_placement();
 
     let repo_root = repo_root();
     let path = config_path(&repo_root, std::env::var_os(CONFIG_ENV));

@@ -17,6 +17,8 @@ pub mod config;
 #[cfg(feature = "csa")]
 pub mod csa;
 pub mod engine;
+#[cfg(all(yorkie_regions = "mapped", not(miri)))]
+pub mod fixed_regions;
 #[cfg(not(feature = "csa"))]
 pub mod formatter;
 pub(crate) mod futex;
@@ -46,6 +48,29 @@ pub use usi::{Stdout, UsiEngine, UsiOutput};
 /// The version part is this project's own generation number (see
 /// `CHANGELOG.md`), not an upstream-tracking number.
 pub const ENGINE_NAME: &[u8] = b"Yorkie 3.4.0";
+
+/// Map the large regions at their fixed addresses, in a build made with
+/// `YORKIE_REGIONS=mapped`, or exit with
+/// [`yorkie_storage::fixed::REFUSED_STATUS`] when one of them cannot be
+/// mapped. In a BSS build — the default — the regions are part of the binary
+/// and this expands to nothing.
+///
+/// The binary invokes it first thing in `main`, while the process has one
+/// thread and has written nothing.
+#[cfg(not(all(yorkie_regions = "mapped", not(miri))))]
+#[macro_export]
+macro_rules! map_fixed_regions {
+    () => {};
+}
+
+/// See the BSS build's definition.
+#[cfg(all(yorkie_regions = "mapped", not(miri)))]
+#[macro_export]
+macro_rules! map_fixed_regions {
+    () => {
+        $crate::fixed_regions::map_all_or_exit()
+    };
+}
 
 /// Read the environment variables a `dupstats` build's measurements are
 /// steered by: which channels between the workers are cut, and where the

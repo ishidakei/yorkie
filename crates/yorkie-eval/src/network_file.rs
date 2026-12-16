@@ -105,7 +105,7 @@ const _: () = assert!(REGION_COUNT >= 1);
 // zero-initialised objects beyond the ±2 GiB a `R_X86_64_PC32` reference can
 // reach. Under its own name it is an orphan section, placed after the last
 // section like it, so only these regions sit far from the code.
-#[cfg(not(miri))]
+#[cfg(not(any(miri, yorkie_regions = "mapped")))]
 core::arch::global_asm!(
     ".section .yorkie_evaluation_regions,\"aw\",@nobits",
     ".balign {align}",
@@ -120,11 +120,31 @@ core::arch::global_asm!(
     bytes = const REGION_STORAGE_BYTES,
 );
 
-#[cfg(not(miri))]
+#[cfg(not(any(miri, yorkie_regions = "mapped")))]
 unsafe extern "C" {
     #[link_name = "yorkie_evaluation_regions"]
     static REGIONS: [u8; REGION_STORAGE_BYTES];
 }
+
+/// Where the regions start in a build whose regions are mapped at fixed
+/// addresses: right below the transposition table, so that they stay below
+/// 2 GiB however large the table is (see [`yorkie_storage::fixed`]).
+#[cfg(yorkie_regions = "mapped")]
+pub const REGIONS_ADDRESS: usize = {
+    let table = yorkie_storage::fixed::TABLE_ADDRESS;
+    assert!(
+        REGION_STORAGE_BYTES <= table - yorkie_storage::fixed::LOWEST_ADDRESS,
+        "the evaluation regions do not fit below the transposition table",
+    );
+    table - REGION_STORAGE_BYTES
+};
+
+/// The regions' length in bytes, as the mapped build maps them.
+#[cfg(yorkie_regions = "mapped")]
+pub const REGIONS_BYTES: usize = REGION_STORAGE_BYTES;
+
+#[cfg(yorkie_regions = "mapped")]
+const _: () = assert!(REGIONS_ADDRESS.is_multiple_of(LARGE_PAGE_ALIGN));
 
 /// The same storage for a miri build, which cannot see the symbol above.
 /// Mutable, because a region is written once before it is read and an
@@ -278,7 +298,7 @@ pub fn region_backing(slot: usize) -> (usize, usize) {
 /// live in another object, which costs an indirection through the table. The
 /// indirection is a memory load, and this address exists precisely so that
 /// reaching a parameter needs none.
-#[cfg(not(miri))]
+#[cfg(not(any(miri, yorkie_regions = "mapped")))]
 fn regions_base() -> *const u8 {
     let base: *const u8;
     // SAFETY: the instruction computes an address and does nothing else: it
@@ -293,6 +313,13 @@ fn regions_base() -> *const u8 {
         );
     }
     base
+}
+
+/// The same address for a build whose regions are mapped at fixed addresses:
+/// the constant itself, mapped before `main` reaches anything else.
+#[cfg(all(yorkie_regions = "mapped", not(miri)))]
+fn regions_base() -> *const u8 {
+    core::ptr::with_exposed_provenance(REGIONS_ADDRESS)
 }
 
 /// The same address for a miri build, which cannot run the instruction above

@@ -35,6 +35,7 @@ include!("build_config.rs");
 include!("build_numa.rs");
 include!("build_cpus.rs");
 include!("build_exe_dir.rs");
+include!("build_regions.rs");
 
 /// Report a build-stopping configuration error and exit. `process::exit` rather
 /// than `panic!` so the message cargo surfaces is the message, without a
@@ -51,6 +52,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build_cpus.rs");
     println!("cargo:rerun-if-changed=build_exe_dir.rs");
     println!("cargo:rerun-if-env-changed={CONFIG_ENV}");
+    println!("cargo:rerun-if-changed=build_regions.rs");
+    emit_region_placement();
 
     let repo_root = repo_root();
     let path = config_path(&repo_root, std::env::var_os(CONFIG_ENV));

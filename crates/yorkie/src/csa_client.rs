@@ -24,6 +24,7 @@ build it without that feature for the USI engine.
 ";
 
 pub(crate) fn main() -> ExitCode {
+    yorkie_protocol::map_fixed_regions!();
     // SAFETY: the process's first thread is the only one.
     #[cfg(feature = "dupstats")]
     unsafe {

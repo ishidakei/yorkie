@@ -31,6 +31,7 @@
 
 include!("../yorkie-protocol/build_config.rs");
 include!("../yorkie-protocol/build_exe_dir.rs");
+include!("../yorkie-protocol/build_regions.rs");
 
 #[path = "nnue_layout.rs"]
 #[allow(dead_code)]
@@ -56,6 +57,8 @@ fn main() {
     println!("cargo:rerun-if-changed=nnue_layout.rs");
     println!("cargo:rerun-if-changed=nnue_source.rs");
     println!("cargo:rerun-if-env-changed={CONFIG_ENV}");
+    println!("cargo:rerun-if-changed=../yorkie-protocol/build_regions.rs");
+    emit_region_placement();
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
 
     println!("cargo::rustc-check-cfg=cfg(build_targets_host_cpu)");

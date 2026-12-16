@@ -8,7 +8,9 @@
 //! the evaluation network's pages at an address the caller chose. It also
 //! declares the process-wide `#[global_allocator]` ([`allocator`]) — a
 //! whole-program property rather than a Storage concern, placed here for the
-//! reason those module docs give.
+//! reason those module docs give. Where the large regions live — in BSS, or
+//! mapped at addresses written in the source — is chosen when the binary is
+//! built ([`fixed`]).
 //!
 //! The transposition table's size is a setting, and the table is a `static`,
 //! so this crate compiles that setting in the same way the rest of the engine
@@ -21,6 +23,7 @@ pub mod book;
 mod config;
 #[cfg(feature = "dupstats")]
 pub mod cut;
+pub mod fixed;
 pub mod large_page;
 pub mod mapped;
 #[cfg(feature = "dupstats")]

@@ -237,8 +237,18 @@ const _: () = assert!(size_of::<NodeRegion>() == LAYOUT.bytes());
 
 yorkie_storage::large_page_bss! {
     /// The region's storage.
-    fn region_storage() -> *mut NodeRegion = far "yorkie_node_region";
+    fn region_storage() -> *mut NodeRegion = far "yorkie_node_region" at REGION_ADDRESS;
 }
+
+/// Where the region starts in a build whose regions are mapped at fixed
+/// addresses: right after the per-worker region (see
+/// [`yorkie_storage::fixed`]).
+#[cfg(yorkie_regions = "mapped")]
+pub(crate) const REGION_ADDRESS: usize = yorkie_search::worker_block::REGION_END;
+
+/// The region's length in bytes.
+#[cfg(yorkie_regions = "mapped")]
+pub(crate) const REGION_BYTES: usize = size_of::<NodeRegion>();
 
 /// The region's base under miri.
 #[cfg(miri)]

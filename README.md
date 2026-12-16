@@ -154,6 +154,46 @@ printf 'usi\nquit\n' | ./target/release/yorkie
 USI オプションは存在しないため、`option name …` 行は出力されません（後述の
 「設定はコンパイル時に埋め込まれる」を参照）。
 
+### 大きな領域を固定アドレスに置くビルド（`YORKIE_REGIONS`）
+
+置換表、評価関数のパラメータ、ワーカーごとの領域、NUMA ノードごとの領域は、
+既定ではバイナリの BSS に置かれ、アドレスはリンク時に決まります。バイナリは位置独立
+実行形式なので、コードはこれらの領域のアドレスを `rip` 相対で計算するか、メモリから
+読み出してから参照します。
+
+ビルド時に環境変数 `YORKIE_REGIONS=mapped` を与えると、これらの領域のアドレスが
+ソースに書かれた定数になります。置換表は `0x70000000` から始まり、評価関数の
+パラメータはその直下に、ワーカーごと・ノードごとの領域は置換表の後ろに並びます。
+プロセスは起動するとすぐ、ほかのスレッドを作る前、何かを出力する前に、各領域を
+`mmap`（`MAP_FIXED_NOREPLACE`）でそのアドレスに割り当てます。領域を参照する命令には
+定数のアドレスがそのまま入り、ベースになるレジスタを用意する命令が要りません。
+1 つのバイナリが持つ配置はどちらか一方だけで、実行中に切り替える仕組みはありません。
+
+| `YORKIE_REGIONS` | 領域の置き場所 |
+| --- | --- |
+| 未設定・空・`bss` | BSS（既定） |
+| `mapped` | ソースに書かれた固定アドレス |
+
+固定アドレスがすでに使われていると、`mapped` のビルドは動けません。その場合は、
+どの領域をどのアドレスに割り当てられなかったかを標準エラーに 1 行書き、入力を何も
+読まずに終了ステータス 75 で終わります。そこで、同じ config から 2 つのビルドを作り、
+`yorkie-mmap`（`mapped`）と `yorkie-bss`（既定）として評価ファイルと同じ場所に並べ、
+次の形で起動します。
+
+```bash
+YORKIE_REGIONS=mapped cargo build --release
+cp target/release/yorkie target/release/yorkie-mmap
+cargo build --release
+cp target/release/yorkie target/release/yorkie-bss
+target/release/yorkie-mmap || target/release/yorkie-bss
+```
+
+アドレスを割り当てられなかったときは `yorkie-bss` が代わりに起動し、同じ探索を
+します。`yorkie-bss` だけを起動する使い方もそのまま動きます。同じ `target`
+ディレクトリで 2 回ビルドするため、ビルド時間はおよそ 2 倍になります
+（`cpu_assignment = "auto"` で台帳から受け取る CPU も、2 つのビルドで同じになります）。
+CSA クライアント（`csa` feature）でも同じ形で使えます。
+
 `main` の最新のコードから生成したクレートドキュメントを
 <https://ishidakei.github.io/yorkie/> で公開しています。private な項目も含めて
 生成しているため、外部に公開していない型・フィールド・補助関数も読めます。

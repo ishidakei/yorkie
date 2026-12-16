@@ -97,9 +97,13 @@ pub fn advise_huge_pages(addr: usize, len: usize) -> bool {
 /// ```ignore
 /// yorkie_storage::large_page_bss! {
 ///     /// Docs for the accessor.
-///     pub(crate) fn storage() -> *mut Table = "symbol_name";
+///     pub(crate) fn storage() -> *mut Table = "symbol_name" at ADDRESS;
 /// }
 /// ```
+///
+/// `ADDRESS` is where the storage lies in a build whose regions are mapped at
+/// fixed addresses (see [`crate::fixed`]); a BSS build leaves the expression
+/// uncompiled, so it may name constants that exist only in the mapped build.
 ///
 /// The storage is stated to the assembler — `size_of` zero bytes in a
 /// writable `nobits` section of its own, named after the symbol with a leading
@@ -146,7 +150,7 @@ pub fn advise_huge_pages(addr: usize, len: usize) -> bool {
 ///
 /// ```ignore
 /// yorkie_storage::large_page_bss! {
-///     pub(crate) fn storage() -> *mut Table = far "symbol_name";
+///     pub(crate) fn storage() -> *mut Table = far "symbol_name" at ADDRESS;
 /// }
 /// ```
 ///
@@ -162,11 +166,21 @@ pub fn advise_huge_pages(addr: usize, len: usize) -> bool {
 /// dynamic loader fills in at start-up. That costs one load instead of a
 /// `lea`, so far storage is for regions addressed once, not on every access.
 ///
+/// # The mapped build
+///
+/// Built with `YORKIE_REGIONS=mapped`, the macro declares no storage at all:
+/// the accessor returns `ADDRESS`, a constant, and the process maps the
+/// storage there at start-up ([`crate::fixed`]). An access then needs no
+/// symbol, no `lea` and no load: the address is an immediate in the
+/// instruction that reads the region, a 32-bit displacement where it lies
+/// below 2 GiB. Near and far make no difference there.
+///
 /// Miri can neither assemble the storage nor resolve the symbol, so under miri
 /// the macro expands to nothing and the caller supplies a stand-in.
+#[cfg(not(yorkie_regions = "mapped"))]
 #[macro_export]
 macro_rules! large_page_bss {
-    ($(#[$attr:meta])* $vis:vis fn $name:ident() -> *mut $ty:ty = far $symbol:literal;) => {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident() -> *mut $ty:ty = far $symbol:literal at $address:expr;) => {
         #[cfg(not(miri))]
         core::arch::global_asm!(
             concat!(".pushsection .lbss.", $symbol, ",\"awl\",@nobits"),
@@ -216,7 +230,7 @@ macro_rules! large_page_bss {
             storage
         }
     };
-    ($(#[$attr:meta])* $vis:vis fn $name:ident() -> *mut $ty:ty = $symbol:literal;) => {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident() -> *mut $ty:ty = $symbol:literal at $address:expr;) => {
         #[cfg(not(miri))]
         core::arch::global_asm!(
             concat!(".section .", $symbol, ",\"aw\",@nobits"),
@@ -254,6 +268,36 @@ macro_rules! large_page_bss {
                 );
             }
             storage
+        }
+    };
+}
+
+/// The mapped build's form of the macro: see the BSS form's documentation,
+/// § The mapped build.
+#[cfg(yorkie_regions = "mapped")]
+#[macro_export]
+macro_rules! large_page_bss {
+    ($(#[$attr:meta])* $vis:vis fn $name:ident() -> *mut $ty:ty = $(far)? $symbol:literal at $address:expr;) => {
+        #[cfg(not(miri))]
+        const _: () = {
+            assert!(
+                core::mem::align_of::<$ty>().is_multiple_of($crate::LARGE_PAGE_ALIGN),
+                "large-page storage must start on a large-page boundary",
+            );
+            assert!(
+                ($address).is_multiple_of($crate::LARGE_PAGE_ALIGN),
+                "a fixed region's address must be a large-page boundary",
+            );
+        };
+
+        #[cfg(not(miri))]
+        $(#[$attr])*
+        #[inline]
+        $vis fn $name() -> *mut $ty {
+            // The address is mapped before `main` reaches anything else, or the
+            // process has exited (`yorkie_storage::fixed`), so it holds the
+            // storage for the whole run.
+            core::ptr::with_exposed_provenance_mut($address)
         }
     };
 }

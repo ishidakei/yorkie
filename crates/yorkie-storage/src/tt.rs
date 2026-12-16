@@ -1127,8 +1127,21 @@ crate::large_page_bss! {
     /// The one transposition table's storage: `TABLE_STORAGE_BYTES` zero bytes
     /// on a `TT_ALIGN` boundary, stated to the assembler rather than built by
     /// the constant evaluator (see the module docs).
-    fn table_storage() -> *mut TranspositionTable = "yorkie_transposition_table";
+    fn table_storage() -> *mut TranspositionTable =
+        "yorkie_transposition_table" at crate::fixed::TABLE_ADDRESS;
 }
+
+/// The first address after the table in the mapped build (see
+/// [`crate::fixed`]).
+pub(crate) const TABLE_END: usize = crate::fixed::TABLE_ADDRESS + TABLE_STORAGE_BYTES;
+
+/// The first address after the storage layer's regions in the mapped build:
+/// the table, and the mark table after it where the build has one.
+#[cfg(not(all(feature = "verbose3", not(feature = "tt-entry16"))))]
+pub(crate) const FIXED_END: usize = TABLE_END;
+/// See the definition without the mark table.
+#[cfg(all(feature = "verbose3", not(feature = "tt-entry16")))]
+pub(crate) const FIXED_END: usize = TABLE_END + size_of::<MarkTable>();
 
 /// The same table for a miri build, which can neither assemble the storage
 /// above nor take its address.
@@ -1169,7 +1182,7 @@ crate::large_page_bss! {
     /// The mark table's storage: zero bytes, stated to the assembler for the
     /// reason the cluster array's are. Far, because its size follows
     /// `usi_hash` (see the module docs).
-    fn mark_table_storage() -> *mut MarkTable = far "yorkie_transposition_marks";
+    fn mark_table_storage() -> *mut MarkTable = far "yorkie_transposition_marks" at TABLE_END;
 }
 
 /// The mark table for a miri build, which can neither assemble the storage

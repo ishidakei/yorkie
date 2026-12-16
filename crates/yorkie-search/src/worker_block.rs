@@ -201,8 +201,15 @@ const _: () = assert!(align_of::<WorkerRegion>() == align_of::<WorkerBlock>());
 
 yorkie_storage::large_page_bss! {
     /// The region's storage.
-    fn region_storage() -> *mut WorkerRegion = far "yorkie_worker_region";
+    fn region_storage() -> *mut WorkerRegion = far "yorkie_worker_region" at REGION_ADDRESS;
 }
+
+/// Where the region starts in a build whose regions are mapped at fixed
+/// addresses: right after the storage layer's (see [`yorkie_storage::fixed`]).
+pub const REGION_ADDRESS: usize = yorkie_storage::fixed::STORAGE_END;
+
+/// The first address after the region in that build.
+pub const REGION_END: usize = REGION_ADDRESS + REGION_BYTES;
 
 /// The region under miri: the same type, as an ordinary `static`.
 #[cfg(miri)]
