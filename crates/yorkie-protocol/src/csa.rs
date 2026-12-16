@@ -56,8 +56,20 @@
 //! a second login under a name it still counts as playing. That is why a refused
 //! re-login is tried again rather than taken as final, and why the client waits
 //! for an offer for those 30 seconds only.
+//!
+//! Two commands of the operator's own can be run at fixed points of the
+//! session, each named by a setting that is empty by default: the startup
+//! command once, after the engine is ready and before the first connection,
+//! and the after-game command each time a game is over — its result received
+//! and handled, or an interrupted game taken as over — before anything else is
+//! read from the server and before any later connection. Neither runs while a
+//! game's clock runs. The session's thread waits for the command, for at most
+//! 20 seconds, and kills it when that runs out; its exit status and what
+//! it wrote go to the log. A command that fails, is killed or cannot be
+//! started costs the session nothing: the client goes on as it would have.
 
 mod clock;
+mod command;
 #[cfg(feature = "verbose2")]
 mod comment;
 mod session;
@@ -68,6 +80,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -98,6 +111,20 @@ pub const ID_VAR: &str = "YORKIE_CSA_ID";
 pub const PASSWORD_VAR: &str = "YORKIE_CSA_PASSWORD";
 /// The file the log is appended to; standard error when unset.
 pub const LOG_VAR: &str = "YORKIE_CSA_LOG";
+/// A command run once at start-up, before the first connection; none when
+/// unset or empty.
+pub const STARTUP_COMMAND_VAR: &str = "YORKIE_CSA_STARTUP_COMMAND";
+/// A command run after each game; none when unset or empty.
+pub const AFTER_GAME_COMMAND_VAR: &str = "YORKIE_CSA_AFTER_GAME_COMMAND";
+
+/// How long the startup and after-game commands may run before they are
+/// killed. The after-game command runs while the client is still connected,
+/// its session's thread waiting for it and reading nothing, so its run counts
+/// towards [`SILENCE_LIMIT`]. Within [`KEEP_ALIVE_IDLE`], the keep-alive sent
+/// once the command is over still has its answer back in time. A command that
+/// takes one measurement over the network and exits needs a few seconds of
+/// it; the rest is room for a slow answer.
+const COMMAND_LIMIT: Duration = Duration::from_secs(20);
 
 /// How long the client stays silent before it sends a bare line feed. The
 /// protocol forbids sending them more often than every 30 seconds.
@@ -174,11 +201,14 @@ pub struct CsaSettings {
     id: Vec<u8>,
     password: Vec<u8>,
     log: Option<PathBuf>,
+    startup_command: Option<OsString>,
+    after_game_command: Option<OsString>,
 }
 
 impl CsaSettings {
     /// Read the settings from [`HOST_VAR`], [`PORT_VAR`], [`ID_VAR`],
-    /// [`PASSWORD_VAR`] and, optionally, [`LOG_VAR`].
+    /// [`PASSWORD_VAR`] and, optionally, [`LOG_VAR`],
+    /// [`STARTUP_COMMAND_VAR`] and [`AFTER_GAME_COMMAND_VAR`].
     ///
     /// # Safety
     ///
@@ -211,6 +241,8 @@ impl CsaSettings {
             log: std::env::var_os(LOG_VAR)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
+            startup_command: std::env::var_os(STARTUP_COMMAND_VAR).filter(|v| !v.is_empty()),
+            after_game_command: std::env::var_os(AFTER_GAME_COMMAND_VAR).filter(|v| !v.is_empty()),
         })
     }
 }
@@ -550,6 +582,9 @@ impl CsaEngine {
         self.engine.pin_to_shared_cpu();
         LOG.note(&[b"starting ", ENGINE_NAME]);
         self.ready()?;
+        if let Some(command) = &self.settings.startup_command {
+            run_command(b"startup command", command);
+        }
         let mut stream = self.connect()?;
         loop {
             if let Served::Done = self.serve(stream)? {
@@ -668,8 +703,16 @@ impl CsaEngine {
                 self.log_interrupted(b"the server has not offered ", b" back; taking it as over");
                 self.session.abandon_interrupted();
                 *deadline = None;
+                self.after_game();
             }
             Some(_) => {}
+        }
+    }
+
+    /// A game is over: run the after-game command, if there is one.
+    fn after_game(&self) {
+        if let Some(command) = &self.settings.after_game_command {
+            run_command(b"after-game command", command);
         }
     }
 
@@ -912,6 +955,7 @@ impl CsaEngine {
                 if declared {
                     self.log_declaration_answer(reason);
                 }
+                self.after_game();
             }
             Step::Unexpected(_) => LOG.note(&[b"(not expected here; ignored)"]),
         }
@@ -1122,6 +1166,57 @@ impl CsaEngine {
     }
 }
 
+/// Run `command`, named `what` in the log, for at most [`COMMAND_LIMIT`], and
+/// log how it went and what it wrote. Whatever happens, the caller goes on.
+fn run_command(what: &[u8], command: &OsStr) {
+    LOG.note(&[b"running the ", what]);
+    let run = match command::run(command, COMMAND_LIMIT) {
+        Ok(run) => run,
+        Err(e) => {
+            let mut bytes = [0u8; 64];
+            let mut out = TextWriter::new(&mut bytes);
+            out.bytes(what).bytes(b" FAILED: it could not be started");
+            write_io_error(out.as_bytes(), &e);
+            return;
+        }
+    };
+    for line in run.output.split(|&b| b == b'\n') {
+        if !line.is_empty() {
+            LOG.note(&[what, b" output: ", line]);
+        }
+    }
+    let mut bytes = [0u8; 256];
+    let mut out = TextWriter::new(&mut bytes);
+    out.bytes(what);
+    match run.ended {
+        command::Ended::Exited(status) if status.success() => {
+            out.bytes(b" exited with status 0");
+        }
+        command::Ended::Exited(status) => {
+            out.bytes(b" FAILED: ");
+            match (status.code(), status.signal()) {
+                (Some(code), _) => out.bytes(b"exit status ").i64(i64::from(code)),
+                (None, Some(signal)) => out.bytes(b"ended by signal ").i64(i64::from(signal)),
+                (None, None) => out.bytes(b"ended"),
+            };
+        }
+        command::Ended::Killed => {
+            out.bytes(b" FAILED: still running at its limit of ")
+                .u64(COMMAND_LIMIT.as_millis() as u64)
+                .bytes(b" ms; killed");
+        }
+    }
+    out.bytes(b" after ")
+        .u64(run.elapsed.as_millis() as u64)
+        .bytes(b" ms");
+    if run.dropped > 0 {
+        out.bytes(b"; ")
+            .u64(run.dropped as u64)
+            .bytes(b" more bytes of output not logged");
+    }
+    LOG.note(&[out.as_bytes()]);
+}
+
 /// The `entering_king_rule` spelling of `rule`.
 fn rule_name(rule: EnteringKingRule) -> &'static [u8] {
     use EnteringKingRule as R;
@@ -1242,6 +1337,13 @@ mod tests {
     fn a_live_server_is_heard_from_well_inside_the_silence_limit() {
         // Its answer to a keep-alive must have time to arrive.
         assert!(SILENCE_LIMIT >= KEEP_ALIVE_IDLE + Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_after_a_game_leaves_the_keep_alive_in_time() {
+        // The keep-alive, not the command, decides when the server is next
+        // asked to answer.
+        assert!(COMMAND_LIMIT <= KEEP_ALIVE_IDLE);
     }
 
     #[test]

@@ -19,6 +19,11 @@ environment:
   YORKIE_CSA_ID        the login name
   YORKIE_CSA_PASSWORD  the password
   YORKIE_CSA_LOG       optional: the file the session log is appended to
+  YORKIE_CSA_STARTUP_COMMAND
+                       optional: a shell command run once, before the
+                       first connection
+  YORKIE_CSA_AFTER_GAME_COMMAND
+                       optional: a shell command run after each game
 This binary was built with the `csa` feature, which makes it the CSA client;
 build it without that feature for the USI engine.
 ";
