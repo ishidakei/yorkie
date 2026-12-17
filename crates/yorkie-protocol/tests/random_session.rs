@@ -1,35 +1,34 @@
-//! Driver-level session tests for the per-game evaluation noise.
+//! Session tests for the per-game evaluation noise.
 //!
-//! Each test drives a full `usi → isready → position → go` session in-process
-//! against a synthetic all-zero network staged at the compiled-in `EvalDir`.
-//! That network evaluates every position at 0, so a score reported here *is* the
-//! noise: its size measures the amplitude, and its change between games measures
-//! the seed.
+//! Each test plays the engine's CSA client from the test server in this process
+//! (`common::server`), against a synthetic all-zero network. That network
+//! evaluates every position at 0, so a score reported here *is* the noise: its
+//! size measures the amplitude, and its change between games measures the
+//! seed. Every search the server asks for is a game of its own.
 //!
 //! What a session can and cannot see. The evaluation of a position is fixed for
 //! a whole game — that is the feature, and it is pinned where it is a property,
 //! on the noise function and on a search handed a seed
 //! (`yorkie-search/src/qsearch.rs::tests::evaluation_noise`). A reported *search*
 //! score is not the same thing: it also depends on the transposition table the
-//! previous search of the game left warm, so two identical `go` commands in one
-//! game can report different scores in any build, with noise or without. The
-//! session-level claims are therefore the two a session really settles: the
+//! previous search of the game left warm, so two searches of one position in
+//! one game can report different scores in any build, with noise or without.
+//! The session-level claims are therefore the two a session really settles: the
 //! noise stays inside the configured amplitude, and a new game moves it.
 //!
 //! The amplitude is a compile-time constant, so these tests assert what the
 //! value they were *built* with implies and skip themselves when it is 0.
 //!
 //! Gated on `verbose2` as well as on the feature: the assertions read the search
-//! `info` lines' scores, and drive a `go depth`, both of which that feature
-//! brings.
+//! `info` lines' scores, and bound the search by depth, both of which that
+//! feature brings.
 
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
 #![cfg(all(feature = "random", feature = "verbose2"))]
 
 mod common;
 
-use common::{StreamHarness, bestmove_lines, stage_configured_eval_dir};
+use common::server::{Limit, TestServer};
+use common::stage_configured_eval_dir;
 use yorkie_protocol::config;
 
 /// How many fresh games a differing score is looked for over. The reported score
@@ -47,34 +46,21 @@ fn scores_cp(text: &str) -> Vec<i64> {
         .collect()
 }
 
-/// Stage the synthetic network, start a session, and block until `readyok`.
-fn start_ready() -> StreamHarness {
+/// Stage the synthetic network and start a client on it.
+fn start() -> TestServer {
     stage_configured_eval_dir();
-    let h = StreamHarness::start();
-    h.send("usi");
-    h.send("isready");
-    assert!(
-        h.wait_until(30_000, |o| o.contains("readyok")),
-        "network must load and ack readyok"
-    );
-    h
+    let mut server = TestServer::start_default();
+    server.position("startpos");
+    server
 }
 
-/// Search the start position and return the scores that search reported.
-fn go_and_scores(h: &StreamHarness) -> Vec<i64> {
-    let before = h.output();
-    let want = bestmove_lines(&before).len() + 1;
-    h.send("position startpos");
-    h.send("go depth 2");
-    assert!(
-        h.wait_until(30_000, |o| bestmove_lines(o).len() == want),
-        "the search must finish:\n{}",
-        h.output()
-    );
-    let leg = h.output()[before.len()..].to_string();
-    let scores = scores_cp(&leg);
-    assert!(!scores.is_empty(), "a search must report a score:\n{leg}");
-    scores
+/// Search the start position in a new game and return the scores that search
+/// reported, with the transcript.
+fn new_game_scores(server: &mut TestServer) -> (Vec<i64>, String) {
+    let out = server.search_limited(Limit::Depth(2));
+    let scores = scores_cp(&out);
+    assert!(!scores.is_empty(), "a search must report a score:\n{out}");
+    (scores, out)
 }
 
 /// Whether this build carries an amplitude to see anything with.
@@ -94,14 +80,17 @@ fn noisy_build() -> bool {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn the_reported_score_is_noise_within_the_configured_amplitude() {
+    if !common::in_own_process("the_reported_score_is_noise_within_the_configured_amplitude") {
+        return;
+    }
     let _session = common::serial_session();
     if !noisy_build() {
         return;
     }
     let bound = config::RANDOM / 2 + 1;
-    let h = start_ready();
-    let scores = go_and_scores(&h);
-    let out = h.quit_join();
+    let mut server = start();
+    let (scores, out) = new_game_scores(&mut server);
+    server.finish();
     assert!(
         scores.iter().any(|cp| *cp != 0),
         "an amplitude of {} must move some score off the zero network's 0: {scores:?}\n{out}",
@@ -115,26 +104,28 @@ fn the_reported_score_is_noise_within_the_configured_amplitude() {
     }
 }
 
-/// `usinewgame` redraws the seed, which is the whole point: the next game does
+/// A new game redraws the seed, which is the whole point: the next game does
 /// not evaluate the position the way this one did.
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_new_game_evaluates_the_position_differently() {
+    if !common::in_own_process("a_new_game_evaluates_the_position_differently") {
+        return;
+    }
     let _session = common::serial_session();
     if !noisy_build() {
         return;
     }
-    let h = start_ready();
-    let first = go_and_scores(&h);
+    let mut server = start();
+    let (first, out) = new_game_scores(&mut server);
     let mut differed = false;
     for _ in 0..GAMES {
-        h.send("usinewgame");
-        if go_and_scores(&h) != first {
+        if new_game_scores(&mut server).0 != first {
             differed = true;
             break;
         }
     }
-    let out = h.quit_join();
+    server.finish();
     assert!(
         differed,
         "{GAMES} fresh games all reported {first:?} — the seed is not being redrawn:\n{out}"

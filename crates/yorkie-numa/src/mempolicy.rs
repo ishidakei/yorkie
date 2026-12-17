@@ -11,12 +11,12 @@
 //!
 //! The three-layer policy this module makes possible:
 //!
-//! 1. **Process default — untouched**, so the USI thread keeps the launcher's
-//!    policy, and the one region every worker shares says for itself where it
-//!    wants to live: the shared transposition table asks for the nodes its
-//!    workers run on, [`interleave_region_over_nodes`] when they span several
-//!    and [`prefer_region_on_node`] when they share one, whatever the launch
-//!    line was.
+//! 1. **Process default — untouched**, so the client's session thread keeps
+//!    the launcher's policy, and the one region every worker shares says for
+//!    itself where it wants to live: the shared transposition table asks for
+//!    the nodes its workers run on, [`interleave_region_over_nodes`] when they
+//!    span several and [`prefer_region_on_node`] when they share one, whatever
+//!    the launch line was.
 //! 2. **Explicit per-region placement** — [`migrate_region_to_node`], for a
 //!    block another thread already allocated *and faulted*, so first-touch is no
 //!    longer available as a lever.

@@ -1,29 +1,28 @@
-//! Shared harness for driver-level session tests: a synthetic (all-zero)
-//! evaluation file, a temp-dir guard, an all-at-once `drive`, a `.ybb` writer,
-//! and a streaming input harness for async-hold tests.
+//! Shared harness for the session tests: a synthetic (all-zero) evaluation
+//! file, a temp-dir guard, `.ybb` and yorkie-book writers, and the test server
+//! the engine's CSA client plays against in this process (the `server`
+//! module).
 //!
 //! The engine reads its parameters from an evaluation file the build laid out
 //! for the kernels, beside the binary. A test that wants a network of its own
 //! writes one — the header the engine checks, then an all-zero parameter region
-//! — and points the driver at the directory holding it. Nothing checks the
+//! — and points the client at the directory holding it. Nothing checks the
 //! parameters against the header, which is what makes a zero-weight network
 //! possible at all: it evaluates every position to the same value, which is
 //! what a session test pinning a transcript wants.
 
 #![allow(dead_code)]
 
-use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use yorkie_eval::network_file;
-use yorkie_protocol::{UsiEngine, UsiOutput};
 use yorkie_state::{Move, Position, SfenError, UsiMoveParseError, sfen_pack};
 
 pub mod network;
+pub mod server;
 
 use network::{staged_file_matches_this_build, write_synthetic_evaluation_file};
 
@@ -76,7 +75,7 @@ pub fn evaluation_is_noise_free() -> bool {
 /// Serialises the tests that drive a session.
 ///
 /// A session's state is the process's. The transposition table is one `static`,
-/// and `usinewgame` — which every `go` session and every `bench` runs — empties
+/// and a new game — which every game the test server offers is — empties
 /// the whole of it; the flags a search stops on, the per-worker counters and
 /// the helper slots are `static`s too, which every `go` arms and every pool
 /// parks its helpers on. Two tests driving sessions as threads of one binary
@@ -98,49 +97,6 @@ static SESSION_LOCK: Mutex<()> = Mutex::new(());
 /// flags before searching anything.
 pub fn serial_session() -> MutexGuard<'static, ()> {
     SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A session's output kept in memory: what a driven session writes, shared
-/// with its search threads, for the test to read back.
-#[derive(Clone, Default)]
-pub struct Transcript(Arc<Mutex<Vec<u8>>>);
-
-impl Transcript {
-    /// Everything written so far.
-    pub fn bytes(&self) -> Vec<u8> {
-        self.lock().clone()
-    }
-
-    /// Everything written so far, as text.
-    pub fn text(&self) -> String {
-        String::from_utf8(self.bytes()).expect("utf-8")
-    }
-}
-
-impl UsiOutput for Transcript {
-    type Writer = Vec<u8>;
-    type Guard<'a> = MutexGuard<'a, Vec<u8>>;
-
-    /// A search thread that panicked mid-line leaves the lock poisoned; the
-    /// test reading the transcript back still wants it.
-    fn lock(&self) -> MutexGuard<'_, Vec<u8>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The main worker keeps the PV lines it writes while it searches in a
-    /// buffer of its own; they join the transcript when its search is over,
-    /// before the lines that end the search.
-    #[cfg(feature = "verbose2")]
-    fn pv_out(&self) -> yorkie_search::PvOut {
-        yorkie_search::PvOut::Memory(Vec::new())
-    }
-
-    #[cfg(feature = "verbose2")]
-    fn pv_written(&self, out: yorkie_search::PvOut) {
-        if let yorkie_search::PvOut::Memory(kept) = out {
-            self.lock().extend_from_slice(&kept);
-        }
-    }
 }
 
 /// The message [`evaluation_is_noise_free`]'s callers skip with.
@@ -183,92 +139,11 @@ pub fn write_synthetic_evaluation_file_in(dir: &Path) -> PathBuf {
     path
 }
 
-/// Drive a full canned session in-process and return the transcript. `run` joins
-/// any worker, so the buffer is complete on return.
-///
-/// The book / `rtime` PRNG seed is process entropy, so this is for sessions
-/// whose output does not depend on book-move randomisation; book sessions use
-/// [`drive_with_seed`].
-pub fn drive(input: &str) -> String {
-    let output = Transcript::default();
-    driver(input.as_bytes(), output.clone(), None)
-        .run()
-        .expect("driver run");
-    let bytes = output.bytes();
-    String::from_utf8(bytes).expect("utf-8")
-}
-
-/// Like [`drive`] for a session whose input is not text: the bytes go in as
-/// they are and the transcript comes back as bytes, so a line carrying a value
-/// spelled in some host's code page can be driven and read.
-pub fn drive_bytes(input: &[u8]) -> Vec<u8> {
-    let output = Transcript::default();
-    driver(input, output.clone(), None)
-        .run()
-        .expect("driver run");
-    output.bytes()
-}
-
-/// A fixed seed for reproducible book / `rtime` sessions: injecting it makes
-/// book-move selection deterministic.
+/// A fixed seed for reproducible book sessions: injecting it makes book-move
+/// selection deterministic.
 pub const TEST_BOOK_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Like [`drive`] but with an explicit book-PRNG session seed, so book-move
-/// selection (and `rtime`) is reproducible.
-pub fn drive_with_seed(input: &str, book_seed: u64) -> String {
-    let output = Transcript::default();
-    driver(input.as_bytes(), output.clone(), Some(book_seed))
-        .run()
-        .expect("driver run");
-    let bytes = output.bytes();
-    String::from_utf8(bytes).expect("utf-8")
-}
-
-/// Like [`drive_with_seed`], with the session reading the yorkie book at
-/// `yorkie_book` — a one-entry list — rather than the ones the config names.
-pub fn drive_with_yorkie_book(input: &str, book_seed: u64, yorkie_book: &Path) -> String {
-    drive_with_yorkie_books(input, book_seed, &[(yorkie_book, 1)])
-}
-
-/// Like [`drive_with_seed`], with the session reading the yorkie books
-/// `books`, as `(file, weight)`, rather than the ones the config names.
-pub fn drive_with_yorkie_books(input: &str, book_seed: u64, books: &[(&Path, u32)]) -> String {
-    let output = Transcript::default();
-    driver(input.as_bytes(), output.clone(), Some(book_seed))
-        .with_yorkie_books(
-            books
-                .iter()
-                .map(|&(path, weight)| (path.to_path_buf(), weight))
-                .collect(),
-        )
-        .run()
-        .expect("driver run");
-    output.text()
-}
-
-/// Like [`drive_with_yorkie_books`], with the session also reading the `.ybb`
-/// book at `ybb` in place of the one the config names.
-pub fn drive_with_books(
-    input: &str,
-    book_seed: u64,
-    ybb: &Path,
-    yorkie_books: &[(&Path, u32)],
-) -> String {
-    let output = Transcript::default();
-    driver(input.as_bytes(), output.clone(), Some(book_seed))
-        .with_book_file(ybb.to_path_buf())
-        .with_yorkie_books(
-            yorkie_books
-                .iter()
-                .map(|&(path, weight)| (path.to_path_buf(), weight))
-                .collect(),
-        )
-        .run()
-        .expect("driver run");
-    output.text()
-}
-
-/// The book each `bestmove` of the session `out` was played from, by the
+/// The book each `bestmove` of the transcript `out` was played from, by the
 /// `info string book:` line before it: `Some("yorkie")`, `Some("ybb")`, or
 /// `None` for a reply that names no book.
 pub fn reply_books(out: &str) -> Vec<Option<&str>> {
@@ -284,24 +159,6 @@ pub fn reply_books(out: &str) -> Vec<Option<&str>> {
     books
 }
 
-/// Like [`drive_with_yorkie_book`], with the yorkie book's game path leaving
-/// out the first `skip_moves` moves of each `position` command rather than the
-/// count the config names.
-pub fn drive_with_yorkie_book_skipping(
-    input: &str,
-    book_seed: u64,
-    yorkie_book: &Path,
-    skip_moves: usize,
-) -> String {
-    let output = Transcript::default();
-    driver(input.as_bytes(), output.clone(), Some(book_seed))
-        .with_yorkie_books(vec![(yorkie_book.to_path_buf(), 1)])
-        .with_yorkie_book_path_skip_moves(skip_moves)
-        .run()
-        .expect("driver run");
-    output.text()
-}
-
 /// The environment variable that marks a run of a test binary started by
 /// [`in_own_process`], holding the name of the one test that run is for.
 const OWN_PROCESS_TEST: &str = "YORKIE_TEST_OWN_PROCESS";
@@ -311,14 +168,15 @@ const OWN_PROCESS_TEST: &str = "YORKIE_TEST_OWN_PROCESS";
 /// in such a process and seen it pass (it panics with the child's output if it
 /// does not). A test calls it first and returns at once on `false`.
 ///
-/// For a test that compares the `alloc=` counts of the statistics line. That
-/// count is the whole process's, and the engine allocates on its worker
-/// threads, so no narrower count would do; a test binary run as one process
-/// with its tests on parallel threads adds every neighbour's allocations to
-/// it. Under `cargo nextest` each test is already its own process and this
-/// costs one more.
+/// For every test that starts a client ([`server::TestServer`]): a process
+/// runs one client, whose log, connection and statistics are the process's
+/// own, so a test binary run as one process would have its tests' clients
+/// share them. Under `cargo nextest` each test is already a process of its own,
+/// and this returns `true` at once.
 pub fn in_own_process(test: &str) -> bool {
-    if std::env::var_os(OWN_PROCESS_TEST).is_some_and(|name| name == test) {
+    if std::env::var_os(OWN_PROCESS_TEST).is_some_and(|name| name == test)
+        || std::env::var_os("NEXTEST").is_some_and(|v| v == "1")
+    {
         return true;
     }
     let exe = std::env::current_exe().expect("test executable path");
@@ -337,47 +195,64 @@ pub fn in_own_process(test: &str) -> bool {
     false
 }
 
-/// Room the transcript of [`drive_counting_allocations`] starts with, far more
-/// than such a session writes.
-const COUNTED_TRANSCRIPT_BYTES: usize = 1 << 20;
+/// The environment variable that marks a run of a test binary started by
+/// [`run_part`]: the test's name and the part's, joined by a colon.
+const PART: &str = "YORKIE_TEST_PART";
 
-/// Like [`drive_with_seed`], reading the yorkie book at `yorkie_book` if one is
-/// given, for a session whose `info string stats alloc=` counts are compared.
-///
-/// The transcript buffer is allocated up front: growing it would be counted
-/// against whichever reply happened to fill it, and that is the harness's
-/// allocation, not the engine's.
-pub fn drive_counting_allocations(
-    input: &str,
-    book_seed: u64,
-    yorkie_book: Option<&Path>,
-) -> String {
-    let output = Transcript(Arc::new(Mutex::new(Vec::with_capacity(
-        COUNTED_TRANSCRIPT_BYTES,
-    ))));
-    driver(input.as_bytes(), output.clone(), Some(book_seed))
-        .with_yorkie_books(
-            yorkie_book
-                .map(|path| (path.to_path_buf(), 1))
-                .into_iter()
-                .collect(),
-        )
-        .run()
-        .expect("driver run");
-    let bytes = output.bytes();
-    assert!(
-        bytes.len() <= COUNTED_TRANSCRIPT_BYTES,
-        "the transcript outgrew the room it was given"
-    );
-    String::from_utf8(bytes).expect("utf-8")
+/// The file a part writes what it hands back to ([`hand_back`]).
+const PART_OUTPUT: &str = "YORKIE_TEST_PART_OUTPUT";
+
+/// The part of the test named `test` that this process runs, when [`run_part`]
+/// started it for one. A test that compares two clients runs each in a
+/// process of its own, since a process runs one client: it calls this first,
+/// runs the part named and hands back what it found ([`hand_back`]).
+pub fn this_part(test: &str) -> Option<String> {
+    let value = std::env::var(PART).ok()?;
+    let (name, part) = value.split_once(':')?;
+    (name == test).then(|| part.to_string())
 }
 
-/// The directory every driver this harness builds resolves `eval_dir` against,
+/// Run the part `part` of the test named `test` in a process of its own, and
+/// return what it handed back. Panics with the child's output when it fails.
+pub fn run_part(test: &str, part: &str) -> String {
+    static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let output = std::env::temp_dir().join(format!(
+        "yorkie-test-part-{}-{}",
+        std::process::id(),
+        RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&output);
+    let exe = std::env::current_exe().expect("test executable path");
+    let out = std::process::Command::new(exe)
+        .args([test, "--exact", "--test-threads=1", "--nocapture"])
+        .env(PART, format!("{test}:{part}"))
+        .env(PART_OUTPUT, &output)
+        .output()
+        .expect("run the test binary for one part");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "part {part} of {test} did not pass:\n{stdout}\n{stderr}"
+    );
+    let handed = std::fs::read_to_string(&output)
+        .unwrap_or_else(|e| panic!("part {part} of {test} handed nothing back: {e}"));
+    let _ = std::fs::remove_file(&output);
+    handed
+}
+
+/// Hand `text` back to the [`run_part`] that started this process.
+pub fn hand_back(text: &str) {
+    let path = std::env::var_os(PART_OUTPUT).expect("a part started by run_part");
+    std::fs::write(path, text).expect("write what the part hands back");
+}
+
+/// The directory every client this harness starts resolves `eval_dir` against,
 /// once a test has staged a network. Unset until then, which is the state the
 /// tests that need the engine to find *no* network rely on.
-static EVAL_ROOT: OnceLock<PathBuf> = OnceLock::new();
+pub(crate) static EVAL_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
-/// Put a synthetic network where a driver this harness builds will look for it,
+/// Put a synthetic network where a client this harness starts will look for it,
 /// and return its path.
 ///
 /// `eval_dir` is a compile-time constant and no build has an option surface, so
@@ -417,7 +292,7 @@ pub fn stage_configured_eval_dir() -> PathBuf {
     file
 }
 
-/// Point the drivers this harness builds at the evaluation file the build
+/// Point the clients this harness starts at the evaluation file the build
 /// itself wrote — the network the engine plays with — and report whether there
 /// is one.
 ///
@@ -439,22 +314,6 @@ pub fn engine_eval_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("a test executable lives under <target>/<profile>/deps")
         .to_path_buf()
-}
-
-/// Build a driver over `reader`, pointed at whatever network this test staged.
-fn driver<R: BufRead>(
-    reader: R,
-    output: Transcript,
-    book_seed: Option<u64>,
-) -> UsiEngine<R, Transcript> {
-    let driver = match book_seed {
-        Some(seed) => UsiEngine::with_book_seed(reader, output, seed),
-        None => UsiEngine::new(reader, output),
-    };
-    match EVAL_ROOT.get() {
-        Some(root) => driver.with_eval_root(root.clone()),
-        None => driver,
-    }
 }
 
 /// A fixture root under the workspace `target/` directory, one per `tag`.
@@ -513,7 +372,7 @@ pub fn bestmove_lines(out: &str) -> Vec<&str> {
 /// lines, a book's being the single `depth 0` one.
 ///
 /// Below `verbose1` the reply is the `bestmove` line alone, the same for both,
-/// so the answer is read from the transposition table instead: `usinewgame`
+/// so the answer is read from the transposition table instead: a new game
 /// empties it and a book reply writes nothing to it, while a search stores the
 /// position it searched.
 pub fn last_reply_searched(out: &str, line: Line<'_>) -> bool {
@@ -721,116 +580,4 @@ pub fn legal(pos: &Position) -> Vec<Move> {
     let mut v = Vec::new();
     pos.generate_legal_all(&mut v);
     v
-}
-
-// --- Streaming input harness (for the ponder/infinite hold tests). ---
-
-/// A blocking [`Read`] fed line-chunks over an mpsc channel: it blocks on an
-/// empty buffer until the next chunk (or EOF) arrives, so a test can feed the
-/// driver commands over time and observe output between them.
-pub struct BlockingReader {
-    rx: Receiver<Option<Vec<u8>>>,
-    buf: Vec<u8>,
-    pos: usize,
-    done: bool,
-}
-
-impl Read for BlockingReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.pos < self.buf.len() {
-                let n = std::cmp::min(out.len(), self.buf.len() - self.pos);
-                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-                self.pos += n;
-                return Ok(n);
-            }
-            if self.done {
-                return Ok(0);
-            }
-            match self.rx.recv() {
-                Ok(Some(chunk)) => {
-                    self.buf = chunk;
-                    self.pos = 0;
-                }
-                Ok(None) | Err(_) => {
-                    self.done = true;
-                    return Ok(0);
-                }
-            }
-        }
-    }
-}
-
-/// A running driver on its own thread, fed incrementally.
-pub struct StreamHarness {
-    tx: Sender<Option<Vec<u8>>>,
-    output: Transcript,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl StreamHarness {
-    /// A streaming harness seeded from process entropy (the production default).
-    pub fn start() -> Self {
-        Self::start_with_seed(None)
-    }
-
-    /// A streaming harness with an explicit book-PRNG session seed, for
-    /// reproducible book / `rtime` sessions. `None` uses process entropy.
-    pub fn start_with_seed(book_seed: Option<u64>) -> Self {
-        let (tx, rx) = channel();
-        let output = Transcript::default();
-        let out2 = output.clone();
-        let handle = std::thread::spawn(move || {
-            let reader = BufReader::new(BlockingReader {
-                rx,
-                buf: Vec::new(),
-                pos: 0,
-                done: false,
-            });
-            driver(reader, out2, book_seed).run().expect("driver run");
-        });
-        StreamHarness {
-            tx,
-            output,
-            handle: Some(handle),
-        }
-    }
-
-    /// Feed one command line (a `\n` is appended).
-    pub fn send(&self, line: &str) {
-        let mut bytes = line.as_bytes().to_vec();
-        bytes.push(b'\n');
-        self.tx.send(Some(bytes)).expect("send");
-    }
-
-    /// Current transcript.
-    pub fn output(&self) -> String {
-        String::from_utf8(self.output.bytes()).expect("utf-8")
-    }
-
-    /// Poll until `pred(output)` holds or `timeout` elapses; returns whether it
-    /// became true. Uses a coarse 5ms poll (no wall-clock assertions).
-    pub fn wait_until(&self, timeout_ms: u64, pred: impl Fn(&str) -> bool) -> bool {
-        let mut waited = 0u64;
-        loop {
-            if pred(&self.output()) {
-                return true;
-            }
-            if waited >= timeout_ms {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            waited += 5;
-        }
-    }
-
-    /// Send `quit`, close the input, and join the driver thread.
-    pub fn quit_join(mut self) -> String {
-        self.send("quit");
-        let _ = self.tx.send(None);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        self.output()
-    }
 }

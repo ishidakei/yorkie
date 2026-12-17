@@ -414,8 +414,50 @@ fn a_limited_search_is_a_game_of_one_move() {
     );
 }
 
-/// The engine's own `bench` clears its table once and then searches every
-/// position on what the earlier ones left in it. A game offered by the bridge
+/// A `bench` line the bridge cannot read is refused with a line naming why,
+/// and runs no position: neither a table size that is not a number nor a limit
+/// type that is neither `depth` nor `nodes`. `current` benches the session's
+/// position alone.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn bench_refuses_what_it_cannot_read_and_current_is_one_position() {
+    let mut s = Session::start("normal", "bench-arguments");
+    s.ready();
+    for (line, want) in [
+        (
+            "bench notanumber",
+            "info string bench: invalid ttSizeMB `notanumber`",
+        ),
+        (
+            "bench 16 1 5 default perft",
+            "info string bench: unsupported limit type `perft`",
+        ),
+    ] {
+        s.send(line);
+        s.send("isready");
+        let lines = s.until(|l| l == "readyok");
+        assert!(
+            lines.iter().any(|l| l.starts_with(want)),
+            "{line}: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with("info string bench: positions=")),
+            "{line} runs no position: {lines:?}"
+        );
+    }
+    s.send("position startpos moves 7g7f");
+    s.send("bench 16 1 1000 current nodes");
+    let lines = s.until(|l| l.starts_with("info string bench: positions="));
+    assert!(lines.last().unwrap().contains("positions=1 "), "{lines:?}");
+    s.send("quit");
+    let (status, _, _) = s.wait();
+    assert!(status.success());
+}
+
+/// A `bench` searches every position on what the earlier ones left in the
+/// table, which it clears once, before the first. A game offered by the bridge
 /// would have the client clear its table, so after the first position each one
 /// is the same game given back from the next position, over a new connection.
 #[test]
@@ -578,10 +620,7 @@ fn a_client_that_does_not_report_is_refused_with_how_to_build_one() {
     let mut s = Session::start("no-report", "refuse");
     s.send("isready");
     let lines = s.until(|l| l.starts_with("info string"));
-    assert!(
-        lines.last().unwrap().contains("-F csa,verbose2"),
-        "{lines:?}"
-    );
+    assert!(lines.last().unwrap().contains("-F verbose2"), "{lines:?}");
     let (status, rest, _) = s.wait();
     assert_eq!(status.code(), Some(1));
     assert!(!rest.iter().any(|l| l == "readyok"));

@@ -1,28 +1,31 @@
 //! Games that open with a fixed preamble: four king moves, `5i5h 5a5b 5h5i
 //! 5b5a`, which return the board to the initial position, so the first position
 //! the engine is asked about is the initial board at ply 5. The preamble arrives
-//! as ordinary moves of the `position` command.
+//! as ordinary moves of the game the server offers.
 //!
 //! Every setting these tests rely on is named and checked in the test that
 //! relies on it, rather than taken on trust from whichever config the build
-//! read. The yorkie books are named per session through
-//! [`yorkie_protocol::UsiEngine::with_yorkie_books`]; the network is the
-//! synthetic all-zero one ([`common::stage_configured_eval_dir`]).
+//! read. The yorkie books are named per session through the test server's
+//! options ([`common::server::Options`]); the network is the synthetic
+//! all-zero one ([`common::stage_configured_eval_dir`]).
 //!
 //! The `.ybb` book a session reads is fixed when the engine is built, and the
 //! test configs build none, so where the yorkie book and a `.ybb` book meet,
-//! the probe the engine runs for a `go` is driven directly, with its settings
+//! the probe the engine runs for a move is driven directly, with its settings
 //! spelled out.
-
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
+//!
+//! A process runs one client — the client's log takes one file for the rest
+//! of the process — so each test that starts one runs in a process of its own
+//! ([`common::in_own_process`]).
 
 mod common;
 
+use std::path::PathBuf;
+
+use common::server::{Options, TestServer, clocks};
 use common::{
-    TEST_BOOK_SEED, TempDir, YkEntry, bestmove_lines, drive_with_yorkie_book,
-    drive_with_yorkie_books, last_reply_searched, legal, serial_session, stage_configured_eval_dir,
-    startpos_after, write_ybb, yorkie_book_bytes,
+    TEST_BOOK_SEED, TempDir, YkEntry, bestmove_lines, in_own_process, last_reply_searched, legal,
+    serial_session, stage_configured_eval_dir, startpos_after, write_ybb, yorkie_book_bytes,
 };
 use yorkie_protocol::config;
 use yorkie_search::book::{BookConfig, GAME_PATH, GAME_PATH_LEN, Prng, probe_book};
@@ -41,23 +44,39 @@ fn after_preamble<'a>(moves: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The `position` command for the game `moves`.
+/// The game `moves` as the arguments of a USI `position` command.
 fn position(moves: &[&str]) -> String {
     if moves.is_empty() {
-        "position startpos\n".to_string()
+        "startpos".to_string()
     } else {
-        format!("position startpos moves {}\n", moves.join(" "))
+        format!("startpos moves {}", moves.join(" "))
     }
 }
 
-const GO: &str = "go btime 10000 wtime 10000 byoyomi 0\n";
+/// A client on the synthetic network, with the book seed fixed and the yorkie
+/// books `books` in place of the configured ones.
+fn start_with_yorkie_books(books: Vec<(PathBuf, u32)>) -> TestServer {
+    stage_configured_eval_dir();
+    TestServer::start(Options {
+        book_seed: Some(TEST_BOOK_SEED),
+        yorkie_books: Some(books),
+        ..Options::default()
+    })
+}
 
-/// The move of each `bestmove` line, without any `ponder` that follows it.
-fn played(out: &str) -> Vec<&str> {
-    bestmove_lines(out)
-        .into_iter()
-        .map(|line| line.split(' ').next().unwrap_or(line))
-        .collect()
+/// A new game from the game `moves`, on a clock of ten seconds a side and no
+/// byoyomi: the transcript of the client's move.
+fn play_out(server: &mut TestServer, moves: &[&str]) -> String {
+    server.position(&position(moves));
+    server.search(None, Some(&clocks(10_000, 10_000, [0, 0], 0)))
+}
+
+/// [`play_out`], and the move the client played.
+fn play(server: &mut TestServer, moves: &[&str]) -> String {
+    let out = play_out(server, moves);
+    let played = bestmove_lines(&out);
+    assert_eq!(played.len(), 1, "{out}");
+    played[0].to_string()
 }
 
 fn write(dir: &TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -66,7 +85,7 @@ fn write(dir: &TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
     path
 }
 
-/// The settings that let a loaded yorkie book answer a `go`: the book is
+/// The settings that let a loaded yorkie book answer for a move: the book is
 /// consulted at all, and never skipped at random.
 fn require_book_is_consulted() {
     // A run-time check rather than a `const` one: a build of another config
@@ -109,27 +128,19 @@ fn a_shared_yorkie_book_entry_for_the_initial_board_answers_after_the_preamble()
     require_book_is_consulted();
     require_no_ybb_book();
     let _session = serial_session();
-    stage_configured_eval_dir();
+    if !in_own_process(
+        "a_shared_yorkie_book_entry_for_the_initial_board_answers_after_the_preamble",
+    ) {
+        return;
+    }
     let dir = TempDir::new("preamble-shared");
     let shared: Vec<YkEntry<'_>> = vec![(&[], vec![("2g2f", 0)], vec![])];
     let path = write(&dir, "shared.ykb", &yorkie_book_bytes(&shared, &[]));
 
-    let out = drive_with_yorkie_book(
-        &format!(
-            "isready\n\
-             usinewgame\n\
-             {}{GO}\
-             usinewgame\n\
-             {}{GO}\
-             quit\n",
-            position(&[]),
-            position(&PREAMBLE),
-        ),
-        TEST_BOOK_SEED,
-        &path,
-    );
-    assert!(out.contains("readyok\n"), "{out}");
-    assert_eq!(played(&out), vec!["2g2f", "2g2f"], "{out}");
+    let mut server = start_with_yorkie_books(vec![(path, 1)]);
+    assert_eq!(play(&mut server, &[]), "2g2f");
+    assert_eq!(play(&mut server, &PREAMBLE), "2g2f");
+    server.finish();
 }
 
 /// The entry's answer, a king step.
@@ -144,7 +155,11 @@ fn a_path_dependent_yorkie_book_entry_applies_once_its_support_occurred_after_th
     require_book_is_consulted();
     require_no_ybb_book();
     let _session = serial_session();
-    stage_configured_eval_dir();
+    if !in_own_process(
+        "a_path_dependent_yorkie_book_entry_applies_once_its_support_occurred_after_the_preamble",
+    ) {
+        return;
+    }
     let dir = TempDir::new("preamble-pathdep");
     let target = after_preamble(&["7g7f", "3c3d", "2g2f"]);
     let support = after_preamble(&["7g7f"]);
@@ -157,39 +172,25 @@ fn a_path_dependent_yorkie_book_entry_applies_once_its_support_occurred_after_th
         sfen_pack(&startpos_after(&target)),
         "both orders reach the entry's position"
     );
-    let out = drive_with_yorkie_book(
-        &format!(
-            "isready\n\
-             usinewgame\n\
-             {}{GO}\
-             usinewgame\n\
-             {}{GO}\
-             quit\n",
-            position(&target),
-            position(&transposed),
-        ),
-        TEST_BOOK_SEED,
-        &path,
+    let mut server = start_with_yorkie_books(vec![(path.clone(), 1)]);
+    let loaded = format!(
+        "info string yorkie book loaded : {}, 0 shared + 1 path-dependent entries",
+        path.display()
     );
-    assert!(
-        out.contains(&format!(
-            "info string yorkie book loaded : {}, 0 shared + 1 path-dependent entries\n",
-            path.display()
-        )),
-        "{out}"
-    );
-    let played = played(&out);
-    assert_eq!(played.len(), 2, "{out}");
+    assert!(server.notices().contains(&loaded), "{:?}", server.notices());
     assert_eq!(
-        played[0], PATH_DEPENDENT_MOVE,
-        "the support occurred: {out}"
+        play(&mut server, &target),
+        PATH_DEPENDENT_MOVE,
+        "the support occurred"
     );
+    let out = play_out(&mut server, &transposed);
     // A search may choose the entry's move too, so the miss is told by the
     // reply having been searched, not by the move it carries.
     assert!(
         last_reply_searched(&out, &transposed),
         "the support never occurred: {out}"
     );
+    server.finish();
 }
 
 /// The `.ybb` selection settings, every one spelled out: the book is consulted
@@ -231,7 +232,7 @@ fn game_path(moves: &[&str]) -> Vec<PackedSfen> {
         .collect()
 }
 
-/// What the probe a `go` runs plays at the position the game `moves` reaches,
+/// What the probe the client runs for a move plays at the position the game `moves` reaches,
 /// given the yorkie book `yorkie` and the `.ybb` book `ybb`, with the
 /// ply-matching rule `ignore_book_ply` and the ply limit `book_moves`.
 ///
@@ -410,46 +411,41 @@ fn is_legal_after(moves: &[&str], reply: &str) -> bool {
     yorkie_state::parse_usi_move(reply.as_bytes(), &pos).is_ok_and(|mv| legal(&pos).contains(&mv))
 }
 
-/// With no book at all, a `go` behind the preamble searches and replies with a
-/// legal move — not a resignation, not a win declaration — for the side to
-/// move at ply 5, and, one move later, for the other side.
+/// With no book at all, a game behind the preamble is searched and answered
+/// with a legal move — not a resignation, not a win declaration — for the side
+/// to move at ply 5, and, one move later, for the other side.
 #[cfg_attr(miri, ignore)]
 #[test]
-fn without_a_book_a_go_behind_the_preamble_searches_a_legal_move_for_either_side() {
+fn without_a_book_a_game_behind_the_preamble_searches_a_legal_move_for_either_side() {
     require_no_ybb_book();
     let _session = serial_session();
-    stage_configured_eval_dir();
+    if !in_own_process(
+        "without_a_book_a_game_behind_the_preamble_searches_a_legal_move_for_either_side",
+    ) {
+        return;
+    }
 
     let black = PREAMBLE.to_vec();
     let white = after_preamble(&["7g7f"]);
-    let out = drive_with_yorkie_books(
-        &format!(
-            "isready\n\
-             usinewgame\n\
-             {}{GO}\
-             {}{GO}\
-             quit\n",
-            position(&black),
-            position(&white),
-        ),
-        TEST_BOOK_SEED,
-        &[],
-    );
-    assert!(out.contains("readyok\n"), "{out}");
+    let mut server = start_with_yorkie_books(Vec::new());
     assert!(
-        !out.contains("info string yorkie book loaded"),
-        "no yorkie book: {out}"
+        !server
+            .notices()
+            .iter()
+            .any(|n| n.starts_with("info string yorkie book loaded")),
+        "no yorkie book: {:?}",
+        server.notices()
     );
-    let played = played(&out);
-    assert_eq!(played.len(), 2, "{out}");
-    for (moves, reply, side) in [(&black, played[0], "black"), (&white, played[1], "white")] {
-        assert_ne!(reply, "resign", "{side}: {out}");
-        assert_ne!(reply, "win", "{side}: {out}");
+    for (moves, side) in [(&black, "black"), (&white, "white")] {
+        let reply = play(&mut server, moves);
+        assert_ne!(reply, "resign", "{side}");
+        assert_ne!(reply, "win", "{side}");
         assert!(
-            is_legal_after(moves, reply),
-            "{side}: `{reply}` is not a legal move: {out}"
+            is_legal_after(moves, &reply),
+            "{side}: `{reply}` is not a legal move"
         );
     }
+    server.finish();
 }
 
 /// What the `.ybb` book alone plays at the position the game `moves` reaches,
@@ -480,8 +476,8 @@ fn move_after(moves: &[&str], usi: &str) -> Move {
     yorkie_state::parse_usi_move(usi.as_bytes(), &startpos_after(moves)).expect("legal move")
 }
 
-/// Behind the preamble the initial board has occurred twice in the
-/// `position` command: as its starting position and after the preamble's last
+/// Behind the preamble the initial board has occurred twice in the game: as
+/// its starting position and after the preamble's last
 /// move. With the preamble's four moves left out, the second is the first
 /// occurrence and the `.ybb` entry for the initial board is played; with
 /// nothing left out, the root is a repeated one and the book stands aside.

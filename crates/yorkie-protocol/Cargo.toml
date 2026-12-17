@@ -37,37 +37,26 @@ yorkie-numa = { path = "../yorkie-numa" }
 libc = "0.2"
 serde = { version = "~1.0", features = ["derive"] }
 serde_json = "~1.0"
-# The tests read back what a session wrote, PV lines included: the search's
-# sink keeps its lines in memory only with `capture`, which no release build
-# has.
-yorkie-search = { path = "../yorkie-search", features = ["capture"] }
+# The session tests play the server's part the way the USI bridge does, with
+# its position reader and game summary writer.
+yorkie-usi = { path = "../yorkie-usi" }
 
-# One axis decides how much of the USI surface a build reads and prints. Each
-# feature contains the one before it, and a build with no verbosity feature is
-# the tournament build, so there is no `verbose0`:
+# One axis decides how much a build reports beside the protocol lines, in its
+# log and, in a game whose summary asks for it, to the server as report lines.
+# Each feature contains the one before it, and a build with no verbosity feature
+# is the tournament build, so there is no `verbose0`:
 #
-#   - no feature — the tournament build: the commands a rated game issues, and
-#     `bestmove` plus the initialisation-phase `info string`s as its only output.
-#     Those initialisation lines are how a failed startup is diagnosed at all, so
-#     they are emitted in every build.
+#   - no feature — the tournament build: the move and nothing else, and the
+#     initialisation-phase notices in the log. Those notices are how a failed
+#     startup is diagnosed at all, so every build writes them.
 #   - `verbose1` — adds the diagnostic `info string` lines emitted outside the
-#     initialisation phase.
-#   - `verbose2` — adds the search `info` lines, and the non-match `go` clauses
-#     (`depth` / `nodes` / `mate` / `movetime` / `infinite` / `rtime`) an
-#     analysis mode needs.
-#   - `verbose3` — adds `bench`, and the value marks on the per-reply
-#     statistics line.
-#
-# `bench` disappears as a command token without `verbose3`. The gated `go`
-# clauses cannot disappear the same way, since `go` itself is a match command, so
-# without `verbose2` a `go` line carrying one is *rejected* and starts no search
-# — silently ignoring the clause would turn `go depth 4` into an unbounded,
-# clock-less search mid-game. The refusal happens in every build; `verbose1` is
-# where it is also reported.
-#
-# The `bench` summary line is not a diagnostic but the response payload of a
-# `verbose3` command, so it rides on that feature alone and no `info` line is
-# involved in gating it.
+#     initialisation phase, and the per-reply statistics line: what a search
+#     report carries at the least, so a game asking for one is refused below
+#     this feature.
+#   - `verbose2` — adds the search `info` lines, the comment on each move, and
+#     the search limit a game summary may set (`nodes` or `depth`) in place of
+#     the clock; a game asking for a limit is refused below this feature.
+#   - `verbose3` — adds the value marks on the per-reply statistics line.
 #
 # Each feature also turns on the feature of the same name in every lower layer
 # that has one, because the output it brings is not all produced here: what a
@@ -99,10 +88,11 @@ yorkie-search = { path = "../yorkie-search", features = ["capture"] }
 #
 # `dupstats` is the Search-layer measuring feature that counts how parallel
 # search workers repeat each other's work. It implies `verbose1`: this crate sums
-# the workers' counts into the per-reply statistics line, and with `verbose3`
-# the `bench` command also writes their full histograms after its summary,
-# then one line per worker and root iteration saying when it finished, and
-# reads a sixth argument that ends each search at the first worker to finish.
+# the workers' counts into the per-reply statistics line, and with `verbose3` a
+# game that asks for its search to be reported also gets each search's
+# breakdown before that line: the same counts for the search alone, their full
+# histograms, one line per worker and root iteration saying when it finished,
+# and where each worker's nodes were.
 # Under the `YORKIE_DUPSTATS_CUT` switches of `yorkie-storage`'s `cut` module,
 # the pool build gives the shared correction and pawn tables a lone search's
 # size, or gives each worker its own. Off by default; a build with it searches
@@ -130,17 +120,7 @@ yorkie-search = { path = "../yorkie-search", features = ["capture"] }
 # the same code in; the feature is how the tests reach it under a config that
 # leaves the key off. Off by default.
 #
-# `csa` makes the build the client of the CSA server protocol (the `csa`
-# module) instead of the USI engine: a build speaks one protocol. With it, the
-# USI front end — the `usi` module's command loop and output path, the line
-# parser, the formatter, the `bestmove` composer and the `bench` command — is
-# not compiled; the engine, the statistics line and the PV rendering the client
-# shares with it are. It turns on `yorkie-search/csa`, which sends the main
-# worker's PV lines to the client's log rather than to standard output.
-# Orthogonal to the verbosity axis, which decides what that client writes to its
-# log beside the protocol lines. Off by default.
 [features]
-csa = ["yorkie-search/csa"]
 lazy-smp-defer = ["yorkie-search/lazy-smp-defer"]
 lazy-smp-spread = ["yorkie-search/lazy-smp-spread"]
 low-priority-worker = []

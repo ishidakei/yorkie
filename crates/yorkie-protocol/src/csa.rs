@@ -2,11 +2,10 @@
 //! game server over plain TCP, logs in, plays the games the server offers and
 //! logs out.
 //!
-//! [`CsaEngine`] drives the same [`Engine`] the USI layer drives, through
-//! [`CsaSink`], the [`EngineSink`] this client compiles. The session's own
-//! thread reads the server's lines and answers them; the engine's search thread
-//! sends its move itself the moment it has one, the way the USI layer writes
-//! `bestmove`, so no hand-over sits between a finished search and the wire.
+//! [`CsaEngine`] drives the [`Engine`] through [`CsaSink`], its
+//! [`EngineSink`]. The session's own thread reads the server's lines and
+//! answers them; the engine's search thread sends its move itself the moment
+//! it has one, so no hand-over sits between a finished search and the wire.
 //!
 //! The connection is blocking I/O on the session's thread, with a read timeout
 //! that wakes it regularly to send the keep-alive and to look at the shutdown
@@ -34,14 +33,14 @@
 //! summary (the summary module names them):
 //!
 //! - `Yorkie_Search_Limit:nodes <N>` or `Yorkie_Search_Limit:depth <N>`
-//!   bounds every search of the game in place of the clock. The search is the
-//!   one the USI engine of the same build and config runs for `go nodes <N>`
-//!   or `go depth <N>`: the same lines, move and node count. A build without
-//!   `verbose2` has no limits, and refuses such a game.
+//!   bounds every search of the game in place of the clock: a search to that
+//!   many nodes or to that depth, as a USI host asks for with `go nodes <N>`
+//!   or `go depth <N>`. A build without `verbose2` has no limits, and refuses
+//!   such a game.
 //! - `Yorkie_Search_Report:YES` sends, during each search of the game, every
-//!   line the USI engine of the same build prints for it — the PV lines, a
-//!   book hit's lines, the diagnostic `info string` lines and the statistics
-//!   line — each the moment it is rendered, as one line prefixed with `'`,
+//!   line the search renders, in USI form — the PV lines, a book hit's lines,
+//!   the diagnostic `info string` lines and the statistics line — each the
+//!   moment it is rendered, as one line prefixed with `'`,
 //!   which no CSA move or command starts with. They are sent while the move
 //!   is owed and before it: nothing after the move, nothing once the game is
 //!   over. The move itself goes out as in any game, and maps onto USI's
@@ -353,8 +352,12 @@ extern "C" fn on_sigterm(_: libc::c_int) {
     TERM_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// Catch `SIGTERM` into [`TERM_REQUESTED`] instead of dying on it.
+/// Catch `SIGTERM` into [`TERM_REQUESTED`] instead of dying on it. Until the
+/// handler is installed a `SIGTERM` ends the process, so the flag starts the
+/// session lowered: a raised one is left from an earlier session of this
+/// process.
 fn install_sigterm_handler() -> io::Result<()> {
+    TERM_REQUESTED.store(false, Ordering::Relaxed);
     // SAFETY: the handler only stores to an atomic, which is
     // async-signal-safe; the struct is fully initialised before the call.
     let rc = unsafe {
@@ -377,12 +380,11 @@ fn install_sigterm_handler() -> io::Result<()> {
 /// to the server as well, as report lines. Zero-sized, so a clone is nothing at
 /// all.
 ///
-/// In such a game the server is sent, during each search and in the order the
-/// USI engine of the same build prints them, every line that engine prints for
-/// the search: the PV lines as the main worker produces them, the final PV
-/// block, a book hit's lines, the diagnostic `info string` lines and the
-/// statistics line. Each goes out the moment it is rendered, and all of them
-/// before the move.
+/// In such a game the server is sent, during each search, every line the
+/// search renders, in USI form: the PV lines as the main worker produces them,
+/// the final PV block, a book hit's lines, the diagnostic `info string` lines
+/// and the statistics line. Each goes out the moment it is rendered, and all
+/// of them before the move.
 #[derive(Clone, Copy)]
 pub struct CsaSink;
 
@@ -405,7 +407,7 @@ impl CsaSink {
 
     /// Send `reply`, with the statistics line of the search it ends: in a
     /// game that reports its searches, the line goes to the server before the
-    /// move, as the USI engine prints it before `bestmove`; otherwise the move
+    /// move, where a USI host reads it before `bestmove`; otherwise the move
     /// goes out first, and the line only to the log.
     fn answer(&self, reply: Reply, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
         #[cfg(feature = "verbose1")]
@@ -530,6 +532,15 @@ impl EngineSink for CsaSink {
     fn searched(&self, sink: PvSink) {
         if let Some((score, pv)) = sink.first_line() {
             wire::report_line(score, pv);
+        }
+    }
+
+    /// Sent to a server that asks for the search, before the statistics line;
+    /// the log has the statistics line alone.
+    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+    fn breakdown(&self, results: &[yorkie_search::WorkerResult]) {
+        if WIRE.reporting() {
+            crate::stats::breakdown(results, |line| WIRE.report(line));
         }
     }
 }
@@ -667,6 +678,21 @@ impl CsaEngine {
     /// process's (`WIRE` and `LOG`), and the log is handed its file here, before the
     /// engine starts a thread that could log.
     pub fn new(settings: CsaSettings) -> io::Result<Self> {
+        Self::build(settings, Engine::new)
+    }
+
+    /// A client whose book PRNG stream is seeded with `book_seed`. [`Self::new`]
+    /// draws one from process entropy instead; tests inject a fixed seed for
+    /// deterministic book selection.
+    pub fn with_book_seed(settings: CsaSettings, book_seed: u64) -> io::Result<Self> {
+        Self::build(settings, |sink| Engine::with_book_seed(sink, book_seed))
+    }
+
+    /// The shared half of the two constructors.
+    fn build(
+        settings: CsaSettings,
+        engine: impl FnOnce(CsaSink) -> Engine<CsaSink>,
+    ) -> io::Result<Self> {
         if let Some(path) = &settings.log {
             LOG.to_file(
                 std::fs::OpenOptions::new()
@@ -675,7 +701,7 @@ impl CsaEngine {
                     .open(path)?,
             );
         }
-        let engine = Engine::new(CsaSink);
+        let engine = engine(CsaSink);
         Ok(Self {
             settings,
             engine,
@@ -685,6 +711,47 @@ impl CsaEngine {
             #[cfg(csa_exit_after_game)]
             played: false,
         })
+    }
+
+    /// Override the directory a relative `eval_dir` resolves against — see
+    /// [`Engine::set_eval_root`].
+    pub fn with_eval_root(mut self, root: PathBuf) -> Self {
+        self.engine.set_eval_root(root);
+        self
+    }
+
+    /// Override the yorkie book list — see [`Engine::set_yorkie_books`].
+    pub fn with_yorkie_books(mut self, books: Vec<(PathBuf, u32)>) -> Self {
+        self.engine.set_yorkie_books(books);
+        self
+    }
+
+    /// Read the `.ybb` book at `path` instead of the configured one — see
+    /// [`Engine::set_book_file`].
+    pub fn with_book_file(mut self, path: PathBuf) -> Self {
+        self.engine.set_book_file(path);
+        self
+    }
+
+    /// Override how many leading moves of a game's position the yorkie book's
+    /// game path leaves out — see [`Engine::set_yorkie_book_path_skip_moves`].
+    pub fn with_yorkie_book_path_skip_moves(mut self, moves: usize) -> Self {
+        self.engine.set_yorkie_book_path_skip_moves(moves);
+        self
+    }
+
+    /// Override the sysfs root the readiness layout check reads — see
+    /// [`Engine::set_sysfs_root`].
+    pub fn with_sysfs_root(mut self, root: PathBuf) -> Self {
+        self.engine.set_sysfs_root(root);
+        self
+    }
+
+    /// Override the CPU set the readiness layout check takes for this
+    /// process's startup affinity — see [`Engine::set_startup_affinity`].
+    pub fn with_startup_affinity(mut self, cpus: std::collections::BTreeSet<usize>) -> Self {
+        self.engine.set_startup_affinity(cpus);
+        self
     }
 
     /// Initialise the engine, connect, log in and play until the server or a

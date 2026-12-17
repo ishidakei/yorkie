@@ -1,13 +1,13 @@
 //! Shared helpers for the tests that play the engine through the bridge.
 //!
-//! The engine behind the bridge is a `yorkie` built with the `csa` feature.
-//! The build that made this test binary made the bridge, but no such engine:
-//! the workspace's own builds make `yorkie` the USI engine unless `csa` is
-//! asked for. So the engine is built here, by cargo, into a target directory
-//! of its own under this package's scratch directory: the same profile as this
-//! test binary, the config this test binary was built under, and the features
-//! the bridge needs (`csa` and `verbose2`, which every `go` these tests send
-//! takes). The rest of the environment is this test's own, `RUSTFLAGS`
+//! The engine behind the bridge is a `yorkie` built with at least `verbose1`.
+//! The build that made this test binary made the bridge, but not necessarily
+//! such an engine: a build with no feature is the tournament engine, which has
+//! no search report. So the engine is built here, by cargo, into a target
+//! directory of its own under this package's scratch directory: the same
+//! profile as this test binary, the config this test binary was built under,
+//! and the feature the bridge needs (`verbose2`, which every `go` these tests
+//! send takes). The rest of the environment is this test's own, `RUSTFLAGS`
 //! included, so the engine is compiled for the machines this test binary is.
 //! After the first test, cargo finds it fresh and the build is a check; tests
 //! that run at once wait on cargo's own lock.
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The features of the engine every test plays through the bridge.
-const ENGINE_FEATURES: &str = "yorkie/csa,yorkie/verbose2";
+const ENGINE_FEATURES: &str = "yorkie/verbose2";
 
 /// The config file named when this test binary was built, if any.
 const CONFIG: Option<&str> = option_env!("YORKIE_CONFIG");
@@ -89,7 +89,7 @@ pub fn require_test_config() {
 
 /// The engine, built from the config this test binary was built under.
 pub fn engine() -> PathBuf {
-    build_engine("selected", &[])
+    build_engine("selected", ENGINE_FEATURES, &[])
 }
 
 /// The engine, built from the config this test binary was built under with
@@ -97,10 +97,17 @@ pub fn engine() -> PathBuf {
 /// A tag names one set of overrides: two builds that share it would rebuild
 /// each other's binary.
 pub fn engine_with(tag: &str, overrides: &[(&str, &str)]) -> PathBuf {
-    build_engine(tag, overrides)
+    build_engine(tag, ENGINE_FEATURES, overrides)
 }
 
-fn build_engine(tag: &str, overrides: &[(&str, &str)]) -> PathBuf {
+/// [`engine_with`] for an engine built with `features` (a cargo `-F` list,
+/// which names at least the features the bridge needs) in place of the usual
+/// ones.
+pub fn engine_with_features(tag: &str, features: &str, overrides: &[(&str, &str)]) -> PathBuf {
+    build_engine(tag, features, overrides)
+}
+
+fn build_engine(tag: &str, features: &str, overrides: &[(&str, &str)]) -> PathBuf {
     let root = workspace_root();
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("bridged-engine")
@@ -121,7 +128,7 @@ fn build_engine(tag: &str, overrides: &[(&str, &str)]) -> PathBuf {
     let target = scratch.join("target");
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(&root)
-        .args(["build", "--offline", "-p", "yorkie", "-F", ENGINE_FEATURES])
+        .args(["build", "--offline", "-p", "yorkie", "-F", features])
         .arg("--target-dir")
         .arg(&target)
         .env("YORKIE_CONFIG", &config)
@@ -135,7 +142,7 @@ fn build_engine(tag: &str, overrides: &[(&str, &str)]) -> PathBuf {
     let output = cmd.output().expect("cargo can be started");
     assert!(
         output.status.success(),
-        "the engine behind the bridge ({ENGINE_FEATURES}, config {}) did not build:\n{}",
+        "the engine behind the bridge ({features}, config {}) did not build:\n{}",
         config.display(),
         String::from_utf8_lossy(&output.stderr)
     );

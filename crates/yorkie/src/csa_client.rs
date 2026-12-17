@@ -1,9 +1,9 @@
 //! The engine as a client of the CSA server protocol: it reads where to connect
 //! and who to log in as from the environment, then plays the games the server
 //! offers until the server or a `SIGTERM` ends the session — or, when it was
-//! built with `csa_after_game = "exit"`, until one game is over. It takes no
-//! arguments and reads nothing on standard input; its record of the session
-//! goes to standard error, or to the file `YORKIE_CSA_LOG` names.
+//! built with `csa_after_game = "exit"`, until one game is over. It reads
+//! nothing on standard input; its record of the session goes to standard
+//! error, or to the file `YORKIE_CSA_LOG` names.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -11,9 +11,11 @@ use std::process::ExitCode;
 use yorkie_protocol::csa::{AFTER_GAME_USAGE, CsaEngine, CsaSettings};
 use yorkie_state::TextWriter;
 
-const USAGE: &[u8] = b"\
-usage:
-  yorkie            # connect to the CSA server and play
+/// The client's line of the binary's usage.
+pub(crate) const USAGE_LINE: &[u8] =
+    b"  yorkie                # connect to the CSA server and play\n";
+
+const ENVIRONMENT: &[u8] = b"\
 environment:
   YORKIE_CSA_HOST      the server's host name or address
   YORKIE_CSA_PORT      its port
@@ -25,8 +27,6 @@ environment:
                        first connection
   YORKIE_CSA_AFTER_GAME_COMMAND
                        optional: a shell command run after each game
-This binary was built with the `csa` feature, which makes it the CSA client;
-build it without that feature for the USI engine.
 ";
 
 pub(crate) fn main() -> ExitCode {
@@ -49,20 +49,17 @@ pub(crate) fn main() -> ExitCode {
 }
 
 fn run(message: &mut TextWriter<'_>) -> ExitCode {
-    if std::env::args_os().len() > 1 {
-        message
-            .bytes(b"the CSA client takes no arguments\n")
-            .bytes(USAGE)
-            .bytes(AFTER_GAME_USAGE);
-        return ExitCode::from(2);
-    }
     // SAFETY: nothing has started a thread yet; the engine's are started by
     // `CsaEngine::new` below.
     let settings = match unsafe { CsaSettings::from_env() } {
         Ok(settings) => settings,
         Err(e) => {
             e.write_message(message);
-            message.byte(b'\n').bytes(USAGE).bytes(AFTER_GAME_USAGE);
+            message
+                .bytes(b"\nusage:\n")
+                .bytes(USAGE_LINE)
+                .bytes(ENVIRONMENT)
+                .bytes(AFTER_GAME_USAGE);
             return ExitCode::from(2);
         }
     };

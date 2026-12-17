@@ -16,13 +16,7 @@
 //! and nothing is shared between workers. Nothing here is read by the search:
 //! its decisions, node counts and best moves are those of a build without the
 //! feature.
-//!
-//! A `verbose3` build also has [`FirstFinish`]: the latch a measurement uses to
-//! end a fixed-depth search when the first of its workers, rather than the main
-//! one, has finished.
 
-#[cfg(feature = "verbose3")]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use yorkie_state::Move;
@@ -284,60 +278,6 @@ impl Default for Timeline {
     }
 }
 
-/// The latch that ends a fixed-depth measurement search when its first worker
-/// finishes, rather than its main one.
-///
-/// Every worker of such a search is handed the latch, and a worker that runs
-/// its iterative deepening to its end without being stopped calls
-/// [`Self::finish`]. The first to do so raises the search's stop flag, which
-/// ends every other worker inside the iteration it is in, and is the worker
-/// whose result the search reports. A search not handed the latch ends as it
-/// always does: when the main worker finishes, a helper that finished first
-/// waiting for it.
-#[cfg(feature = "verbose3")]
-#[derive(Debug)]
-pub struct FirstFinish {
-    /// The first worker to finish, or [`Self::NONE`].
-    winner: AtomicUsize,
-}
-
-#[cfg(feature = "verbose3")]
-impl FirstFinish {
-    const NONE: usize = usize::MAX;
-
-    /// A latch no worker has finished on.
-    pub const fn new() -> Self {
-        Self {
-            winner: AtomicUsize::new(Self::NONE),
-        }
-    }
-
-    /// Open the latch again, for the next search.
-    pub fn reset(&self) {
-        self.winner.store(Self::NONE, Ordering::Relaxed);
-    }
-
-    /// Worker `worker` finished: whether it is the first to.
-    pub fn finish(&self, worker: usize) -> bool {
-        self.winner
-            .compare_exchange(Self::NONE, worker, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    /// The first worker to finish, if one has.
-    pub fn winner(&self) -> Option<usize> {
-        let w = self.winner.load(Ordering::Acquire);
-        (w != Self::NONE).then_some(w)
-    }
-}
-
-#[cfg(feature = "verbose3")]
-impl Default for FirstFinish {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,109 +384,5 @@ mod tests {
             named.iter().map(|(_, n)| n).sum::<u64>() + it.split.rest,
             it.first_move_nodes + it.other_move_nodes
         );
-    }
-
-    /// One stub worker: how many ticks each of its iterations takes.
-    #[cfg(feature = "verbose3")]
-    struct Stub {
-        ticks: Vec<u32>,
-    }
-
-    /// Drive stub workers through a search to `depth` one tick at a time, the
-    /// way the coordinator drives real ones: every worker steps its iteration
-    /// on each tick until it has finished its depth or seen the stop, and the
-    /// search ends on the tick the main worker (worker 0) returns, the stop
-    /// raised for the others. With `latch`, a worker that finishes calls it,
-    /// and the first to finish raises the stop. Returns the tick the search
-    /// ended on, the worker it reports, and each worker's completed depth.
-    #[cfg(feature = "verbose3")]
-    fn run_stubs(
-        workers: &[Stub],
-        depth: usize,
-        latch: Option<&FirstFinish>,
-    ) -> (u32, usize, Vec<usize>) {
-        if let Some(l) = latch {
-            l.reset();
-        }
-        let mut done = vec![0usize; workers.len()];
-        let mut spent = vec![0u32; workers.len()];
-        let mut finished = vec![false; workers.len()];
-        let mut stop = false;
-        let mut tick = 0;
-        loop {
-            tick += 1;
-            for (w, stub) in workers.iter().enumerate() {
-                if finished[w] || stop {
-                    continue;
-                }
-                spent[w] += 1;
-                if spent[w] == stub.ticks[done[w]] {
-                    done[w] += 1;
-                    spent[w] = 0;
-                    if done[w] == depth {
-                        finished[w] = true;
-                        if latch.is_some_and(|l| l.finish(w)) {
-                            stop = true;
-                        }
-                    }
-                }
-            }
-            if finished[0] || stop {
-                let chosen = latch.and_then(FirstFinish::winner).unwrap_or(0);
-                return (tick, chosen, done);
-            }
-        }
-    }
-
-    #[cfg(feature = "verbose3")]
-    #[test]
-    fn stopping_at_the_first_worker_ends_no_later_than_at_the_main_one() {
-        let latch = FirstFinish::new();
-        // The helper is faster: under the main rule it finishes and waits; under
-        // the first rule its finish ends the search, the main worker stopped
-        // inside its last iteration.
-        let fast_helper = [
-            Stub {
-                ticks: vec![2, 4, 8],
-            },
-            Stub {
-                ticks: vec![1, 2, 4],
-            },
-        ];
-        let (main_end, main_chosen, main_done) = run_stubs(&fast_helper, 3, None);
-        let (first_end, first_chosen, first_done) = run_stubs(&fast_helper, 3, Some(&latch));
-        assert_eq!((main_end, main_chosen, main_done), (14, 0, vec![3, 3]));
-        assert_eq!((first_end, first_chosen, first_done), (7, 1, vec![2, 3]));
-
-        // The main worker is faster: both rules end on its finish.
-        let fast_main = [
-            Stub {
-                ticks: vec![1, 1, 1],
-            },
-            Stub {
-                ticks: vec![2, 2, 2],
-            },
-        ];
-        let main = run_stubs(&fast_main, 3, None);
-        let first = run_stubs(&fast_main, 3, Some(&latch));
-        assert_eq!(main, (3, 0, vec![3, 1]));
-        assert_eq!(first, main);
-
-        for stubs in [&fast_helper[..], &fast_main[..]] {
-            assert!(run_stubs(stubs, 3, Some(&latch)).0 <= run_stubs(stubs, 3, None).0);
-        }
-    }
-
-    #[cfg(feature = "verbose3")]
-    #[test]
-    fn the_latch_takes_the_first_finish_only() {
-        let latch = FirstFinish::new();
-        assert_eq!(latch.winner(), None);
-        assert!(latch.finish(3));
-        assert!(!latch.finish(0));
-        assert_eq!(latch.winner(), Some(3));
-        latch.reset();
-        assert!(latch.finish(0));
-        assert_eq!(latch.winner(), Some(0));
     }
 }

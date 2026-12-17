@@ -1,30 +1,30 @@
-//! Driver-level session tests for thinking ahead: once the engine has answered
-//! a clocked `go`, it searches the position its own move reached until the next
-//! command arrives, and that search never produces a second `bestmove`.
+//! Session tests for thinking ahead: once the engine has played a clocked move,
+//! it searches the position its own move reached until the server relays the
+//! opponent's move or ends the game, and that search never sends a move.
 //!
-//! Each test drives a full session in-process against a synthetic all-zero
-//! network staged at the compiled-in `EvalDir`, so they are hermetic. The
-//! search is watched through the two markers a `verbose1` build prints when one
-//! starts and ends.
+//! Each test plays games against the test server in this process
+//! (`common::server`) on a synthetic all-zero network, so they are hermetic.
+//! The search is watched through the two notes a `verbose1` build logs when one
+//! starts and ends, and the moves through the lines the client logs as sent.
 //!
 //! Whether the engine thinks ahead at all is a compile-time constant, so each
 //! test asserts what the value this build carries implies: with it off the
 //! assertion is that nothing starts, which is the guarantee a measurement run
 //! relies on.
 //!
-//! Gated on `verbose2`, which contains `verbose1`: the markers come from the
-//! first and the fixed-depth `go` clauses from the second.
+//! Gated on `verbose1` for the notes; the games under a search limit need
+//! `verbose2` as well.
 
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
-#![cfg(feature = "verbose2")]
+#![cfg(feature = "verbose1")]
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{StreamHarness, bestmove_lines, legal, parse, stage_configured_eval_dir};
+use common::server::{TestServer, clocks, usi_text};
+use common::{bestmove_lines, legal, parse, stage_configured_eval_dir};
 use yorkie_protocol::config;
+use yorkie_usi::clock::Clocks;
 mod text_str;
 
 use text_str::parse_usi_move;
@@ -40,293 +40,269 @@ const MATE_IN_1_BLACK: &str = "k8/9/G1N6/9/9/9/9/9/8K b G 1";
 /// move reaches is therefore a mate the search proves and then stops on.
 const MATED_IN_2_BLACK: &str = "8k/9/9/9/4P4/9/g1n6/9/K8 b g 1";
 
-/// Black to move and checkmated: no legal move, so the reply is `resign`.
+/// Black to move and checkmated: no legal move, so the reply is a resignation.
 const MATED_BLACK: &str = "4K4/3ggg3/4k4/9/9/9/9/9/9 b - 1";
 
-/// A CSA-27-point-declarable position for the side to move, whose reply is the
-/// bare `win` token.
+/// A CSA-27-point-declarable position for the side to move, whose reply is a
+/// declaration of the win.
 const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P 1";
 
-/// A game clock small enough that the reply arrives promptly: the budget is
+/// A game clock small enough that the move comes promptly: the budget is
 /// clamped to what is left after the network delay, which is the floor.
-const GAME_CLOCK: &str = "go btime 1000 wtime 1000";
+fn game_clock() -> Clocks {
+    clocks(1000, 1000, [0, 0], 0)
+}
 
 const PONDER_START: &str = "info string ponder start";
 const PONDER_STOP: &str = "info string ponder stop";
 
-/// Stage the synthetic network, start a session, and block until `readyok`.
-fn start_ready() -> StreamHarness {
+/// Stage the synthetic network and start a client on it, in a process that
+/// runs the test named `test` alone; `None` where this call has run it in one
+/// ([`common::in_own_process`]).
+fn start(test: &str) -> Option<TestServer> {
+    if !common::in_own_process(test) {
+        return None;
+    }
     stage_configured_eval_dir();
-    let h = StreamHarness::start();
-    h.send("usi");
-    h.send("isready");
-    assert!(
-        h.wait_until(30_000, |o| o.contains("readyok")),
-        "network must load and ack readyok"
-    );
-    h
+    Some(TestServer::start_default())
 }
 
-/// Block until the engine has answered `n` times.
-fn wait_for_replies(h: &StreamHarness, n: usize) {
-    assert!(
-        h.wait_until(30_000, |o| bestmove_lines(o).len() >= n),
-        "expected {n} bestmove(s) in:\n{}",
-        h.output()
-    );
+/// How many times the client has logged `note`.
+fn logged(server: &TestServer, note: &str) -> usize {
+    server.notices().iter().filter(|n| *n == note).count()
 }
 
-/// The USI move token of the `n`th `bestmove` line, which is the whole payload.
-fn bestmove(h: &StreamHarness, n: usize) -> String {
-    let out = h.output();
-    bestmove_lines(&out)[n].to_string()
+/// Whether the client logs `note` for the `n`th time within `ms`.
+fn logged_within(server: &TestServer, ms: u64, note: &str, n: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if logged(server, note) >= n {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
-/// Whether a search announced itself, waiting long enough for one that was
-/// going to start to have done so.
-fn started_thinking_ahead(h: &StreamHarness) -> bool {
-    h.wait_until(2_000, |o| o.contains(PONDER_START))
+/// The moves (and resignations and declarations) the client has sent, as it
+/// logged them.
+fn sent_moves(server: &TestServer) -> Vec<String> {
+    server
+        .log()
+        .lines()
+        .filter_map(|l| l.split_once(" > ").map(|(_, sent)| sent))
+        .filter(|sent| sent.starts_with(['+', '-', '%']))
+        .map(str::to_owned)
+        .collect()
 }
 
-/// Assert the engine is thinking ahead, in a build that does that at all.
-fn assert_thinking_ahead(h: &StreamHarness) {
+/// Assert the client has sent exactly `n` moves, letting a move that was going
+/// to come do so.
+fn assert_sent_moves(server: &TestServer, n: usize, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sent_moves(server).len() < n && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sent_moves(server).len(), n, "{why}:\n{}", server.log());
+}
+
+/// The one move in a transcript.
+fn only_move(transcript: &str) -> String {
+    let moves = bestmove_lines(transcript);
+    assert_eq!(moves.len(), 1, "one move per search:\n{transcript}");
+    moves[0].to_owned()
+}
+
+/// Whether the `n`th search after a reply announced itself, waiting long enough
+/// for one that was going to start to have done so.
+fn started_thinking_ahead(server: &TestServer, n: usize) -> bool {
+    logged_within(server, 2_000, PONDER_START, n)
+}
+
+/// Assert the engine is thinking ahead for the `n`th time, in a build that does
+/// that at all.
+fn assert_thinking_ahead(server: &TestServer, n: usize) {
     assert_eq!(
-        started_thinking_ahead(h),
+        started_thinking_ahead(server, n),
         config::PONDER,
-        "a build with ponder = {} must {}start a search after its reply:\n{}",
+        "a build with ponder = {} must {}start a search after its move:\n{}",
         config::PONDER,
         if config::PONDER { "" } else { "not " },
-        h.output()
+        server.log()
     );
 }
 
-/// Assert no search was started after the reply, whatever this build's setting.
-fn assert_no_search_after_the_reply(h: &StreamHarness, why: &str) {
+/// Assert no search was started after the move, whatever this build's setting.
+fn assert_no_search_after_the_move(server: &TestServer, why: &str) {
     assert!(
-        !started_thinking_ahead(h),
+        !started_thinking_ahead(server, 1),
         "nothing may be searched after {why}:\n{}",
-        h.output()
+        server.log()
     );
 }
 
-// 1. A clocked `go`: the engine answers, keeps searching, and the next
-//    `position` + `go` ends that search and produces exactly one more reply.
+// 1. A clocked move: the engine keeps searching, and the opponent's move ends
+//    that search and is answered with exactly one more move.
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn a_clocked_go_is_followed_by_a_search_the_next_command_ends() {
+fn a_clocked_move_is_followed_by_a_search_the_opponents_move_ends() {
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    let first = bestmove(&h, 0);
-    assert_thinking_ahead(&h);
-    assert_eq!(
-        bestmove_lines(&h.output()).len(),
-        1,
-        "the search after a reply never answers:\n{}",
-        h.output()
-    );
+    let Some(mut server) = start("a_clocked_move_is_followed_by_a_search_the_opponents_move_ends")
+    else {
+        return;
+    };
+    server.position("startpos");
+    let first = only_move(&server.search_and_keep(None, Some(&game_clock())));
+    assert_thinking_ahead(&server, 1);
+    assert_sent_moves(&server, 1, "the search after a move never sends one");
 
-    h.send(&format!("position startpos moves {first}"));
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 2);
-    let out = h.quit_join();
+    let mut pos = parse(STARTPOS);
+    pos.do_move(parse_usi_move(&first, &pos).expect("a USI move"));
+    let reply = legal(&pos)[0];
+    pos.do_move(reply);
+    let second = only_move(&server.reply(&usi_text(reply), 0, 0));
     if config::PONDER {
         assert!(
-            out.contains(PONDER_STOP),
-            "the next command must end the search:\n{out}"
+            logged_within(&server, 30_000, PONDER_STOP, 1),
+            "the opponent's move must end the search:\n{}",
+            server.log()
         );
     }
-    assert_eq!(
-        bestmove_lines(&out).len(),
-        2,
-        "one reply per `go`, and none from anything else:\n{out}"
-    );
-    // Each reply is legal in the position its own `go` was given.
-    for (n, moves) in [(0usize, &[][..]), (1, &[first.as_str()])] {
-        let mut pos = parse(STARTPOS);
-        for m in moves {
-            let mv = parse_usi_move(m, &pos).expect("legal setup move");
-            pos.do_move(mv);
-        }
-        let token = bestmove_lines(&out)[n];
-        let mv = parse_usi_move(token, &pos)
-            .unwrap_or_else(|_| panic!("bestmove {token:?} is not a well-formed USI move"));
-        assert!(legal(&pos).contains(&mv), "bestmove {token:?} is not legal");
-    }
+    assert_sent_moves(&server, 2, "one move per turn, and none from anything else");
+    let mv = parse_usi_move(&second, &pos)
+        .unwrap_or_else(|_| panic!("{second:?} is not a well-formed USI move"));
+    assert!(legal(&pos).contains(&mv), "{second:?} is not legal");
+    server.finish();
 }
 
 // 2. A search bounded by something other than the clock is an analysis, and
 //    nothing follows it — which is what keeps a measurement run's output the
 //    same whatever this setting says.
 
+#[cfg(feature = "verbose2")]
 #[cfg_attr(miri, ignore)]
 #[test]
-fn a_fixed_depth_or_node_go_is_not_followed_by_a_search() {
+fn a_fixed_depth_or_node_search_is_not_followed_by_a_search() {
+    use common::server::Limit;
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send("go depth 2");
-    wait_for_replies(&h, 1);
-    assert_no_search_after_the_reply(&h, "a `go depth`");
+    let Some(mut server) = start("a_fixed_depth_or_node_search_is_not_followed_by_a_search") else {
+        return;
+    };
+    server.position("startpos");
+    only_move(&server.search_and_keep(Some(Limit::Depth(2)), None));
+    assert_no_search_after_the_move(&server, "a depth-limited search");
+    server.end_game();
 
-    h.send("position startpos");
-    h.send("go nodes 500");
-    wait_for_replies(&h, 2);
-    assert_no_search_after_the_reply(&h, "a `go nodes`");
-    assert_eq!(bestmove_lines(&h.quit_join()).len(), 2);
+    server.position("startpos");
+    only_move(&server.search_and_keep(Some(Limit::Nodes(500)), None));
+    assert_no_search_after_the_move(&server, "a node-limited search");
+    assert_sent_moves(&server, 2, "one move per game");
+    server.finish();
 }
 
 // 3. A search that ends by itself — here by proving the mate its own move walked
-//    into — says so and emits nothing.
+//    into — says so and sends nothing.
 //
 //    A build whose `ResignValue` is reachable resigns this position instead of
 //    playing into the mate, and then there is nothing to search past at all.
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn a_search_that_proves_a_mate_ends_by_itself_and_says_nothing() {
+fn a_search_that_proves_a_mate_ends_by_itself_and_sends_nothing() {
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send(&format!("position sfen {MATED_IN_2_BLACK}"));
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
+    let Some(mut server) = start("a_search_that_proves_a_mate_ends_by_itself_and_sends_nothing")
+    else {
+        return;
+    };
+    server.position(&format!("sfen {MATED_IN_2_BLACK}"));
+    let played = only_move(&server.search_and_keep(None, Some(&game_clock())));
     if config::RESIGN_VALUE < 99_999 {
         assert_eq!(
-            bestmove(&h, 0),
-            "resign",
+            played, "resign",
             "a reachable ResignValue resigns a lost position"
         );
-        assert_no_search_after_the_reply(&h, "a resignation");
-        h.quit_join();
+        assert_no_search_after_the_move(&server, "a resignation");
+        server.finish();
         return;
     }
-    assert_eq!(bestmove(&h, 0), "5e5d", "the only legal move is 5e5d");
-    assert_thinking_ahead(&h);
+    assert_eq!(played, "5e5d", "the only legal move is 5e5d");
+    assert_thinking_ahead(&server, 1);
     if config::PONDER {
         assert!(
-            h.wait_until(30_000, |o| o.contains(PONDER_STOP)),
-            "a proved mate ends the search without a command:\n{}",
-            h.output()
+            logged_within(&server, 30_000, PONDER_STOP, 1),
+            "a proved mate ends the search with nothing from the server:\n{}",
+            server.log()
         );
     }
-    assert_eq!(
-        bestmove_lines(&h.quit_join()).len(),
+    assert_sent_moves(
+        &server,
         1,
-        "a search that ends by itself still answers nothing"
+        "a search that ends by itself still sends nothing",
     );
+    server.finish();
 }
 
-// 4. `stop` ends it with nothing to say; `gameover` and `quit` end it too.
+// 4. The end of the game ends it, and so does the end of the session: the
+//    client's thread joins, which is what `finish` waits for — a search left
+//    running would hang there rather than fail.
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn stop_ends_the_search_after_a_reply_and_emits_nothing() {
+fn the_end_of_the_game_ends_the_search_after_a_move() {
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_thinking_ahead(&h);
+    let Some(mut server) = start("the_end_of_the_game_ends_the_search_after_a_move") else {
+        return;
+    };
+    server.position("startpos");
+    only_move(&server.search_and_keep(None, Some(&game_clock())));
+    assert_thinking_ahead(&server, 1);
 
-    h.send("stop");
+    server.end_game();
     if config::PONDER {
         assert!(
-            h.wait_until(30_000, |o| o.contains(PONDER_STOP)),
-            "`stop` must end the search:\n{}",
-            h.output()
+            logged_within(&server, 30_000, PONDER_STOP, 1),
+            "the end of the game must end the search:\n{}",
+            server.log()
         );
     }
-    // Nothing follows the stop: the same single reply the `go` produced.
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        bestmove_lines(&h.quit_join()).len(),
-        1,
-        "`stop` during a search that has already answered says nothing"
-    );
+    assert_sent_moves(&server, 1, "the end of the game sends nothing");
+    server.finish();
 }
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn gameover_ends_the_search_after_a_reply() {
+fn the_end_of_the_session_ends_the_search_after_a_move() {
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_thinking_ahead(&h);
-
-    h.send("gameover lose");
-    if config::PONDER {
-        assert!(
-            h.wait_until(30_000, |o| o.contains(PONDER_STOP)),
-            "`gameover` must end the search:\n{}",
-            h.output()
-        );
-    }
-    assert_eq!(bestmove_lines(&h.quit_join()).len(), 1);
+    let Some(mut server) = start("the_end_of_the_session_ends_the_search_after_a_move") else {
+        return;
+    };
+    server.position("startpos");
+    only_move(&server.search_and_keep(None, Some(&game_clock())));
+    assert_thinking_ahead(&server, 1);
+    server.finish();
 }
 
-/// `quit` ends it too: the session thread joins, which is what `quit_join`
-/// waits for — a search left running would hang here rather than fail.
-#[cfg_attr(miri, ignore)]
-#[test]
-fn quit_ends_the_search_after_a_reply() {
-    let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_thinking_ahead(&h);
-    assert_eq!(bestmove_lines(&h.quit_join()).len(), 1);
-}
-
-// 5. `isready` answers once the engine is idle again.
-
-#[cfg_attr(miri, ignore)]
-#[test]
-fn isready_answers_after_the_search_has_ended() {
-    let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_thinking_ahead(&h);
-
-    h.send("isready");
-    assert!(
-        h.wait_until(30_000, |o| o.matches("readyok").count() == 2),
-        "`isready` must be answered:\n{}",
-        h.output()
-    );
-    let out = h.quit_join();
-    if config::PONDER {
-        let stop = out.find(PONDER_STOP).expect("the search ended");
-        let second_readyok = out.rfind("readyok").expect("two readyok lines");
-        assert!(
-            stop < second_readyok,
-            "the search must end before `readyok`:\n{out}"
-        );
-    }
-    assert_eq!(bestmove_lines(&out).len(), 1);
-}
-
-// 6. Nothing is searched past a reply that ends the game, nor past a move that
+// 5. Nothing is searched past a move that ends the game, nor past a move that
 //    leaves the opponent without one.
 
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_resigned_position_is_not_searched_past() {
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send(&format!("position sfen {MATED_BLACK}"));
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_eq!(bestmove(&h, 0), "resign");
-    assert_no_search_after_the_reply(&h, "a resignation");
-    h.quit_join();
+    let Some(mut server) = start("a_resigned_position_is_not_searched_past") else {
+        return;
+    };
+    server.position(&format!("sfen {MATED_BLACK}"));
+    assert_eq!(
+        only_move(&server.search_and_keep(None, Some(&game_clock()))),
+        "resign"
+    );
+    assert_no_search_after_the_move(&server, "a resignation");
+    server.finish();
 }
 
 #[cfg_attr(miri, ignore)]
@@ -339,107 +315,75 @@ fn a_declared_win_is_not_searched_past() {
         "this fixture is 27-point declarable; another configured rule needs \
          another fixture"
     );
-    let h = start_ready();
-    h.send(&format!("position sfen {DECLARABLE_SFEN}"));
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_eq!(bestmove(&h, 0), "win");
-    assert_no_search_after_the_reply(&h, "a declared win");
-    h.quit_join();
+    let Some(mut server) = start("a_declared_win_is_not_searched_past") else {
+        return;
+    };
+    server.position(&format!("sfen {DECLARABLE_SFEN}"));
+    assert_eq!(
+        only_move(&server.search_and_keep(None, Some(&game_clock()))),
+        "win"
+    );
+    assert_no_search_after_the_move(&server, "a declared win");
+    server.finish();
 }
 
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_mating_move_is_not_searched_past() {
     let _session = common::serial_session();
-    let h = start_ready();
-    h.send(&format!("position sfen {MATE_IN_1_BLACK}"));
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    let played = bestmove(&h, 0);
+    let Some(mut server) = start("a_mating_move_is_not_searched_past") else {
+        return;
+    };
+    server.position(&format!("sfen {MATE_IN_1_BLACK}"));
+    let played = only_move(&server.search_and_keep(None, Some(&game_clock())));
 
     let mut pos = parse(MATE_IN_1_BLACK);
-    let mv = parse_usi_move(&played, &pos).expect("the reply is a USI move");
+    let mv = parse_usi_move(&played, &pos).expect("the move is a USI move");
     pos.do_move(mv);
     assert!(
         legal(&pos).is_empty(),
         "this fixture is mate in 1, and {played} must deliver it"
     );
-    assert_no_search_after_the_reply(&h, "a move that leaves no legal reply");
-    h.quit_join();
+    assert_no_search_after_the_move(&server, "a move that leaves no legal reply");
+    server.finish();
 }
 
-// 7. The two commands a pondering GUI would send: a `go` carrying the `ponder`
-//    token is the plain `go`, and `ponderhit` selects nothing.
+// 6. How wide the search after a move reads its root is that search's own
+//    setting: once a new game has ended it and cleared what it left behind, a
+//    node-limited search answers exactly as one in a game that followed no
+//    search past a move, which is the single-line search every move runs.
+//    (A process runs one client, so both games are played in its session; the
+//    first is the session's first game.)
 
+#[cfg(feature = "verbose2")]
 #[cfg_attr(miri, ignore)]
 #[test]
-fn a_go_ponder_is_answered_like_a_plain_go_and_ponderhit_changes_nothing() {
-    let _session = common::serial_session();
-    let h = start_ready();
-    h.send("position startpos");
-    h.send("go ponder btime 1000 wtime 1000");
-    // Not held: the token selects nothing, so the reply comes as it would for
-    // the same `go` without it.
-    wait_for_replies(&h, 1);
-    assert_thinking_ahead(&h);
-
-    h.send("ponderhit");
-    std::thread::sleep(Duration::from_millis(100));
-    let out = h.output();
-    assert_eq!(
-        bestmove_lines(&out).len(),
-        1,
-        "`ponderhit` answers nothing:\n{out}"
-    );
-    if config::PONDER {
-        assert!(
-            !out.contains(PONDER_STOP),
-            "`ponderhit` does not end the search either:\n{out}"
-        );
-    }
-    assert_eq!(bestmove_lines(&h.quit_join()).len(), 1);
-}
-
-// 8. How wide the search after a reply reads its root is that search's own
-//    setting: once `usinewgame` has ended it and cleared what it left behind, a
-//    node-limited `go` answers exactly as one in a session that never searched
-//    past a reply, which is the single-line search every `go` runs.
-
-#[cfg_attr(miri, ignore)]
-#[test]
-fn a_go_after_a_search_past_the_reply_answers_as_a_go_in_a_fresh_session() {
-    const POSITION: &str = "position startpos moves 7g7f";
-    const NODES: &str = "go nodes 3000";
+fn a_search_after_thinking_ahead_answers_as_one_in_a_fresh_game() {
+    use common::server::Limit;
+    const POSITION: &str = "startpos moves 7g7f";
+    const NODES: Limit = Limit::Nodes(3000);
     if !common::evaluation_is_noise_free() {
-        eprintln!("skipped: this build's evaluation noise differs between the two sessions");
+        eprintln!("{}", common::NOISY_EVALUATION);
         return;
     }
     let _session = common::serial_session();
+    let Some(mut server) = start("a_search_after_thinking_ahead_answers_as_one_in_a_fresh_game")
+    else {
+        return;
+    };
+    server.position(POSITION);
+    let expected = only_move(&server.search_limited(NODES));
+    assert_no_search_after_the_move(&server, "a node-limited search");
 
-    let fresh = start_ready();
-    fresh.send("usinewgame");
-    fresh.send(POSITION);
-    fresh.send(NODES);
-    wait_for_replies(&fresh, 1);
-    let expected = bestmove(&fresh, 0);
-    fresh.quit_join();
-
-    let h = start_ready();
-    h.send("usinewgame");
-    h.send("position startpos");
-    h.send(GAME_CLOCK);
-    wait_for_replies(&h, 1);
-    assert_thinking_ahead(&h);
-    h.send("usinewgame");
-    h.send(POSITION);
-    h.send(NODES);
-    wait_for_replies(&h, 2);
+    server.position("startpos");
+    only_move(&server.search_and_keep(None, Some(&game_clock())));
+    assert_thinking_ahead(&server, 1);
+    server.position(POSITION);
+    let transcript = server.search_limited(NODES);
     assert_eq!(
-        bestmove(&h, 1),
+        only_move(&transcript),
         expected,
-        "the `go` answers as it does in a fresh session:\n{}",
-        h.output()
+        "the search answers as it does in a fresh game:\n{transcript}"
     );
-    h.quit_join();
+    server.finish();
 }

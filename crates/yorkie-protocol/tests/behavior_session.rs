@@ -1,40 +1,26 @@
-//! Driver-level session tests for the behaviour group: the compiled-in
-//! `DrawValueBlack` / `DrawValueWhite` and `ResignValue`, and the `go mate`
-//! limit.
+//! Session tests for the behaviour group: the compiled-in `DrawValueBlack` /
+//! `DrawValueWhite` and `ResignValue`.
 //!
-//! Each test drives a full `usi → isready → position → go` session in-process
-//! against a synthetic all-zero network staged at the compiled-in `EvalDir`, so
-//! they are hermetic. Searches run on a worker thread, so the harness waits for
-//! the `bestmove` before comparing or quitting.
+//! The CSA client in this process plays each search as a game the test server
+//! (`common::server`) offers under a depth limit, against a synthetic all-zero
+//! network staged at the compiled-in `EvalDir`, so the tests are hermetic.
 //!
 //! The behaviour settings are compile-time constants, so each test asserts what
 //! the value it was *built* with implies, branching on the constant, and stays
 //! meaningful under either checked-in config.
 //!
-//! Gated on `verbose2`: these sessions drive analysis-only `go` clauses, which
-//! a build without that feature refuses rather than reinterprets, and the
-//! assertions read a search `info` line.
+//! Gated on `verbose2`: a search limit is what a build without that feature
+//! refuses, and the assertions read a search `info` line.
 
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;
+mod late_ply;
 
-use common::{StreamHarness, bestmove_lines, stage_configured_eval_dir};
+use common::server::{Limit, TestServer};
+use common::{bestmove_lines, stage_configured_eval_dir};
+use late_ply::position_at_ply;
 use yorkie_protocol::config;
-
-/// Standard startpos, at a high game ply so a `MaxMovesToDraw` below it
-/// adjudicates an immediate draw at every child node — the reported root score
-/// then collapses to the draw contempt for the root side.
-const STARTPOS_PLY_100_BLACK: &str =
-    "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 100";
-const STARTPOS_PLY_100_WHITE: &str =
-    "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 100";
-
-/// Black to move with a mate-in-1: `G*8a` mates the White king on 9a
-/// (`limit_session.rs`'s `MATE_AT_PLY_100`, at ply 1). Used for `go mate`.
-const MATE_IN_1_BLACK: &str = "k8/9/G1N6/9/9/9/9/9/8K b G 1";
 
 /// Black to move, forced mated-in-2 by White: the Black king on 9i is boxed in
 /// (every escape covered by the White gold on 9g / knight on 7g), and Black's
@@ -63,29 +49,10 @@ fn draw_horizon_reached_at_ply_100() -> bool {
     h != 0 && h < 100
 }
 
-/// Stage the synthetic network, start a session, and block until `readyok`.
-fn start_ready() -> StreamHarness {
+/// Stage the synthetic network and start a client on it.
+fn start() -> TestServer {
     stage_configured_eval_dir();
-    let h = StreamHarness::start();
-    h.send("usi");
-    h.send("isready");
-    assert!(
-        h.wait_until(30_000, |o| o.contains("readyok")),
-        "network must load and ack readyok"
-    );
-    h
-}
-
-/// Send `position` then `go`, and block until the transcript holds
-/// `expect_bestmoves` total `bestmove` lines (i.e. this search has finished).
-fn go_and_wait(h: &StreamHarness, position: &str, go: &str, expect_bestmoves: usize) {
-    h.send(position);
-    h.send(go);
-    assert!(
-        h.wait_until(30_000, |o| bestmove_lines(o).len() == expect_bestmoves),
-        "search `{go}` must finish (expected {expect_bestmoves} bestmoves):\n{}",
-        h.output()
-    );
+    TestServer::start_default()
 }
 
 // DrawValueBlack / DrawValueWhite.
@@ -94,7 +61,8 @@ fn go_and_wait(h: &StreamHarness, position: &str, go: &str, expect_bestmoves: us
 #[test]
 fn the_configured_draw_contempt_shows_up_in_the_root_side_score() {
     let _session = common::serial_session();
-    // At ply 100 with the draw horizon behind us, every child adjudicates a
+    // At ply 100 with the draw horizon behind us — a quiet position of two
+    // kings and a gold, reached by moves — every child adjudicates a
     // draw, so the root reports the root side's draw contempt: `value * Pawn /
     // 100`. A quiet default (`-2` ⇒ `-1 cp`) reports a small non-positive cp; a
     // loud one (`500` ⇒ `450`) reports around `+500 cp`. The other colour's value
@@ -103,21 +71,14 @@ fn the_configured_draw_contempt_shows_up_in_the_root_side_score() {
         eprintln!("skipped: this build's MaxMovesToDraw is not below the fixture's ply");
         return;
     }
-    let h = start_ready();
+    let mut server = start();
 
-    for (position, own) in [
-        (STARTPOS_PLY_100_BLACK, config::DRAW_VALUE_BLACK),
-        (STARTPOS_PLY_100_WHITE, config::DRAW_VALUE_WHITE),
+    for (black_to_move, own) in [
+        (true, config::DRAW_VALUE_BLACK),
+        (false, config::DRAW_VALUE_WHITE),
     ] {
-        let before = h.output();
-        h.send("usinewgame");
-        go_and_wait(
-            &h,
-            &format!("position sfen {position}"),
-            "go depth 2",
-            bestmove_lines(&before).len() + 1,
-        );
-        let leg = h.output()[before.len()..].to_string();
+        server.position(&position_at_ply(100, black_to_move, "9", "-"));
+        let leg = server.search_limited(Limit::Depth(2));
         let cp = last_score_cp(&leg).expect("a cp score for an adjudicated-draw root");
         let want = own * 90 / 100;
         assert!(
@@ -125,7 +86,7 @@ fn the_configured_draw_contempt_shows_up_in_the_root_side_score() {
             "root score {cp} must track the configured contempt {want} in:\n{leg}"
         );
     }
-    h.quit_join();
+    server.finish();
 }
 
 // ResignValue.
@@ -138,19 +99,11 @@ fn a_lost_position_is_resigned_exactly_when_the_configured_threshold_is_reachabl
     // the search's decisive negative score drops below `-value cp`, so the reply
     // is `bestmove resign`; with the unreachable default it plays its one legal
     // move instead.
-    let h = start_ready();
-    go_and_wait(
-        &h,
-        &format!("position sfen {MATED_IN_2_BLACK}"),
-        "go depth 3",
-        1,
-    );
-    let out = h.quit_join();
-    let bm = bestmove_lines(&out)[0]
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
+    let mut server = start();
+    server.position(&format!("sfen {MATED_IN_2_BLACK}"));
+    let out = server.search_limited(Limit::Depth(3));
+    server.finish();
+    let bm = bestmove_lines(&out)[0].to_string();
 
     if config::RESIGN_VALUE >= 99_999 {
         assert_ne!(
@@ -169,7 +122,7 @@ fn a_lost_position_is_resigned_exactly_when_the_configured_threshold_is_reachabl
             config::RESIGN_VALUE
         );
         // The final PV must precede `bestmove resign` (in the reference: the
-        // PV-output condition includes `|| resign_by_value`), so the GUI can
+        // PV-output condition includes `|| resign_by_value`), so the host can
         // see the score the resignation was decided on.
         let before_bestmove = out
             .split_once("bestmove")
@@ -182,106 +135,4 @@ fn a_lost_position_is_resigned_exactly_when_the_configured_threshold_is_reachabl
             "resigning by value must print the deciding PV first:\n{out}"
         );
     }
-}
-
-// Go mate.
-
-#[cfg_attr(miri, ignore)]
-#[test]
-fn go_mate_finds_the_mate_and_terminates_on_quiet() {
-    let _session = common::serial_session();
-    // `go mate 5000` on a mate-in-1 replies the mating move within the budget
-    // (the mate-found stop fires at depth 1); `go mate 2000` on a quiet position
-    // terminates by the budget with a legal bestmove (no hang).
-    let h = start_ready();
-
-    // Mate-in-1: replies the mating drop, and quickly (well under the budget).
-    go_and_wait(
-        &h,
-        &format!("position sfen {MATE_IN_1_BLACK}"),
-        "go mate 5000",
-        1,
-    );
-    let mate_out = h.output();
-    assert_eq!(
-        bestmove_lines(&mate_out)[0].split_whitespace().next(),
-        Some("G*8a"),
-        "go mate must play the mating drop:\n{mate_out}"
-    );
-
-    // Quiet position: no mate exists, so the search runs to whichever bound this
-    // build gives it — the 2000 ms budget, or a compiled-in `DepthLimit` /
-    // `NodesLimit` ceiling that is reached first — and still returns a legal
-    // bestmove (not resign, not a hang). Which bound ends it does not matter
-    // here; that it ends, with a playable move, does.
-    h.send("usinewgame");
-    go_and_wait(&h, "position startpos", "go mate 2000", 2);
-    let end = h.quit_join();
-    let quiet_leg = end[mate_out.len()..].to_string();
-    let quiet_bm = bestmove_lines(&quiet_leg)[0]
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
-    assert_ne!(quiet_bm, "resign", "quiet go mate must not resign");
-    assert_ne!(quiet_bm, "win", "quiet go mate must not declare a win");
-}
-
-#[cfg_attr(miri, ignore)]
-#[test]
-fn go_mate_infinite_releases_on_stop() {
-    let _session = common::serial_session();
-    // `go mate infinite` carries no time bound, but whether it is unbounded at
-    // all is decided by the build: `go mate` names no depth / nodes token, so
-    // `DepthLimit` / `NodesLimit` seed it like any other search, and unlike
-    // `go infinite` it sets no `limits.infinite`, so it has no reply-holding
-    // loop to sit in once a seeded ceiling is reached.
-    let seeded = config::DEPTH_LIMIT != 0 || config::NODES_LIMIT != 0;
-    let h = start_ready();
-    h.send("position startpos");
-    h.send("go mate infinite");
-
-    if seeded {
-        // The seeded ceiling terminates the search on its own, so the reply
-        // arrives without a `stop`.
-        assert!(
-            h.wait_until(30_000, |o| bestmove_lines(o).len() == 1),
-            "a go mate seeded with DepthLimit {} / NodesLimit {} must terminate by \
-             itself:\n{}",
-            config::DEPTH_LIMIT,
-            config::NODES_LIMIT,
-            h.output()
-        );
-        // A `stop` for a search that already finished is inert: no second reply,
-        // no error line, and the session still quits.
-        h.send("stop");
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let out = h.quit_join();
-        assert_eq!(
-            bestmove_lines(&out).len(),
-            1,
-            "the self-terminated go mate must reply exactly once in:\n{out}"
-        );
-        assert!(
-            !out.contains("unknown command"),
-            "a late stop must not be an unknown command in:\n{out}"
-        );
-        return;
-    }
-
-    // No ceiling: nothing bounds this search, so it emits no bestmove until
-    // `stop`, which then releases a single reply promptly.
-    std::thread::sleep(std::time::Duration::from_millis(80));
-    assert!(
-        !h.output().contains("bestmove"),
-        "an unbounded go mate must not reply before stop:\n{}",
-        h.output()
-    );
-    h.send("stop");
-    assert!(
-        h.wait_until(30_000, |o| bestmove_lines(o).len() == 1),
-        "stop must release the go mate reply:\n{}",
-        h.output()
-    );
-    h.quit_join();
 }

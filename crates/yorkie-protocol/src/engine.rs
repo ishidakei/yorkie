@@ -30,9 +30,8 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use yorkie_search::book::{GAME_PATH, GAME_PATH_LEN};
-// The engine waits on a clock in two places: the hold of a `go infinite` reply,
-// a clause that arrives with `verbose2`, and the bounded wait for a
-// low-priority worker.
+// The engine waits on a clock in two places: a `verbose2` build's PV interval,
+// and the bounded wait for a low-priority worker.
 #[cfg(any(feature = "verbose2", low_priority_worker))]
 use std::time::Duration;
 use std::time::Instant;
@@ -231,48 +230,25 @@ pub enum PositionSfen<'a> {
     Sfen([&'a [u8]; 4]),
 }
 
-/// Everything that bounds one search, captured verbatim — including what a
-/// given build does not act on, so a protocol layer's parse is lossless.
+/// Everything that bounds one search: the clock, or a node count or depth in
+/// place of it.
 ///
-/// Six of the bounds are `verbose2`: `depth`, `nodes`, `movetime`, `infinite`,
-/// `mate` and `rtime`. A build without that feature has no source for any of
-/// them — the two config keys that seed the first two need the same feature —
-/// so the fields carry it rather than standing unfillable.
+/// `depth` and `nodes` are `verbose2`: a build without that feature has no
+/// source for either — the two config keys that seed them need the same
+/// feature — so the fields carry it rather than standing unfillable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GoParams {
     #[cfg(feature = "verbose2")]
     pub depth: Option<u32>,
     #[cfg(feature = "verbose2")]
     pub nodes: Option<u64>,
-    #[cfg(feature = "verbose2")]
-    pub movetime: Option<u64>,
     pub wtime: Option<u64>,
     pub btime: Option<u64>,
     pub winc: Option<u64>,
     pub binc: Option<u64>,
     pub byoyomi: Option<u64>,
-    #[cfg(feature = "verbose2")]
-    pub infinite: bool,
-    /// Mate-search mode with a time budget in milliseconds, where
-    /// [`MATE_UNLIMITED_MS`] stands for unlimited.
-    #[cfg(feature = "verbose2")]
-    pub mate: Option<u64>,
-    /// A randomised minimum-thinking-time budget used for self-play variety.
-    /// `init_` seeds all three time bounds from it (plus a decaying random bump)
-    /// and returns early. `None` means no such budget.
-    #[cfg(feature = "verbose2")]
-    pub rtime: Option<u64>,
 }
 
-/// The unlimited mate-search budget (`limits.mate = INT32_MAX`).
-#[cfg(feature = "verbose2")]
-pub const MATE_UNLIMITED_MS: u64 = i32::MAX as u64;
-/// The evaluation-noise seed a `bench` runs under. What the command reports is a
-/// node count two runs — and two processes — have to agree on, so the clean
-/// starting state it builds for itself fixes the seed as well as the table and
-/// the histories. A game draws its own.
-#[cfg(all(feature = "verbose3", feature = "random"))]
-const BENCH_RANDOM_SEED: u64 = 0;
 /// `Eval::PawnValue` / `NormalizeToPawnValue`.
 pub(crate) const PAWN_VALUE: Value = 90;
 
@@ -461,9 +437,9 @@ struct SearchState {
 /// every pool a game runs, and the number of workers whose tables the build
 /// lays out in static storage ([`yorkie_search::worker_block::WORKER_BLOCKS`]).
 ///
-/// No pool is larger, in any build: the measurement command's own worker count
-/// is refused beyond it, and a measurement of more workers is run on a build
-/// configured for that many. A unit test gets pools of at most this size too.
+/// No pool is larger, in any build: a measurement of more workers is run on a
+/// build configured for that many. A unit test gets pools of at most this size
+/// too.
 const POOL_CAPACITY: usize = config::THREADS as usize;
 
 const _: () = assert!(POOL_CAPACITY >= 1);
@@ -562,12 +538,6 @@ static HELPER_TIDS: [AtomicI32; POOL_CAPACITY - 1] =
 /// [`STOP`] is already set by the time the reply is out, both by the
 /// coordinator ending its helpers and by a search that stopped itself.
 static PONDER_STOP: AtomicBool = AtomicBool::new(false);
-
-/// The latch a `bench` run asked to stop at the first worker hands every worker
-/// of each of its searches; no other search is handed one.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-static FIRST_FINISH: yorkie_search::timeline::FirstFinish =
-    yorkie_search::timeline::FirstFinish::new();
 
 /// Raised by the coordinator while it is thinking ahead, so the command that
 /// ends that search knows to join the coordinator rather than leave it running.
@@ -829,11 +799,16 @@ pub trait EngineSink: Clone + Send + 'static {
 
     /// The main worker's search is over, and `sink` holds what it wrote. The
     /// CSA client takes from it the line the comment on its move is composed
-    /// from, and the USI engine hands back to its output whatever the sink
-    /// kept rather than wrote; it is called before [`Self::pv_block`] and
-    /// [`Self::reply`].
+    /// from; it is called before [`Self::pv_block`] and [`Self::reply`].
     #[cfg(feature = "verbose2")]
     fn searched(&self, sink: PvSink);
+
+    /// The breakdown of the search the next reply ends, for a measurement that
+    /// reads how parallel workers repeated each other's work: `results` holds
+    /// what each of its workers left, and is empty for a reply that searched
+    /// nothing. Called right before the reply, or before a book hit's lines.
+    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+    fn breakdown(&self, results: &[WorkerResult]);
 }
 
 /// The engine: the position, the pool, the search and everything they need,
@@ -891,8 +866,8 @@ pub struct Engine<P: EngineSink> {
     /// The generator [`Self::new_game`] draws the yorkie book from, seeded from
     /// the session seed so [`Engine::with_book_seed`] pins it too.
     yorkie_prng: Prng,
-    /// A session-scoped seed advanced per `go`, driving both the book-selection
-    /// PRNG and the `rtime` PRNG. Seeded from process entropy by default; tests
+    /// A session-scoped seed advanced per `go`, driving the book-selection
+    /// PRNG. Seeded from process entropy by default; tests
     /// pin it via [`Engine::with_book_seed`].
     book_seed: u64,
     /// The evaluation-noise seed for the game in progress. Drawn from the
@@ -949,11 +924,6 @@ pub struct Engine<P: EngineSink> {
     /// helper threads, each parked until a `go` dispatches it a job. The main
     /// worker is the per-`go` coordinator thread [`Self::go`] spawns.
     pool: ThreadPool,
-    /// The pool size the next (re)build uses. Always the `threads` config
-    /// constant, except while a `verbose3` `bench` runs its own thread count
-    /// — the one command that carries a worker count as an argument. Nothing
-    /// on the match path ever writes it.
-    pool_threads: usize,
     /// The NUMA layout of the machine this binary was built for, rebuilt at
     /// construction from the compiled constants — no `/sys` read, and no
     /// topology decision, on any path a game touches. Never replaced: the layout
@@ -996,16 +966,16 @@ pub struct Engine<P: EngineSink> {
 }
 
 impl<P: EngineSink> Engine<P> {
-    /// An engine whose book / `rtime` PRNG stream is seeded from process
-    /// entropy, so every process run differs. Callers wanting reproducible book
-    /// selection or `rtime` budgets construct via [`Self::with_book_seed`].
+    /// An engine whose book PRNG stream is seeded from process entropy, so
+    /// every process run differs. Callers wanting reproducible book selection
+    /// construct via [`Self::with_book_seed`].
     pub fn new(sink: P) -> Self {
         Self::with_book_seed(sink, Prng::random_seed())
     }
 
     /// An engine with an explicit book-PRNG session seed. The entropy default
     /// ([`Self::new`]) delegates here with [`Prng::random_seed`]; tests inject a
-    /// fixed seed for deterministic book / `rtime` behaviour.
+    /// fixed seed for deterministic book behaviour.
     pub fn with_book_seed(sink: P, book_seed: u64) -> Self {
         // Read first, on the thread that will read commands and before that
         // thread is pinned to the shared CPU ([`Self::pin_to_shared_cpu`]), so
@@ -1086,7 +1056,6 @@ impl<P: EngineSink> Engine<P> {
             legal_buf: Vec::with_capacity(MAX_LEGAL_MOVES),
             pseudo_buf: Vec::with_capacity(MAX_LEGAL_MOVES),
             pool,
-            pool_threads: threads,
             numa_layout,
             worker_plan,
             worker_shared,
@@ -1210,42 +1179,6 @@ impl<P: EngineSink> Engine<P> {
         self.startup_affinity = cpus;
     }
 
-    /// Install `pos` as the search root directly, for the measurement command
-    /// that walks a list of positions rather than replaying a game.
-    #[cfg(feature = "verbose3")]
-    pub fn set_search_position(&mut self, pos: Position) {
-        self.pos = pos;
-    }
-
-    /// Fix the evaluation-noise seed for a measurement run, whose reported node
-    /// count two runs — and two processes — have to agree on.
-    #[cfg(all(feature = "verbose3", feature = "random"))]
-    pub fn set_bench_random_seed(&mut self) {
-        self.random_seed = BENCH_RANDOM_SEED;
-    }
-
-    /// Rebuild the worker pool at `threads` workers — the one value a
-    /// measurement command carries that still means something here. At most
-    /// [`Self::pool_capacity`].
-    #[cfg(feature = "verbose3")]
-    pub fn resize_pool(&mut self, threads: usize) {
-        self.pool_threads = threads;
-        self.rebuild_pool();
-    }
-
-    /// The most workers [`Self::resize_pool`] can be asked for: the room this
-    /// build holds for a pool's flags, counters and helper slots.
-    #[cfg(feature = "verbose3")]
-    pub fn pool_capacity() -> usize {
-        POOL_CAPACITY
-    }
-
-    /// Append `"Using N thread[s] on CPUs <list>"` for the live pool to `out`.
-    #[cfg(feature = "verbose3")]
-    pub fn write_thread_allocation_information(&self, out: &mut TextWriter<'_>) {
-        write_thread_allocation_information(self.pool.size(), &self.worker_plan, out);
-    }
-
     /// If a search worker is running, request its stop and join it, reclaiming
     /// the session-owned state. Idempotent: a no-op when idle.
     ///
@@ -1353,7 +1286,7 @@ impl<P: EngineSink> Engine<P> {
     /// Callers must have joined any running search first, since a resize
     /// destroys and recreates the helper threads.
     fn rebuild_pool(&mut self) {
-        let requested = self.pool_threads;
+        let requested = self.settings.threads();
         self.worker_plan = WorkerPlan::of(
             self.settings.worker_cpus(),
             self.settings.worker_system_nodes(),
@@ -1533,8 +1466,8 @@ impl<P: EngineSink> Engine<P> {
                 Ok(book) => book,
                 Err(e) => return Ok(Some((choice.name.clone(), e))),
             };
-            // The report names the file as the `usinewgame` line does, so the
-            // counts of the book a game draws can be read off the transcript.
+            // The report names the file as the new game's draw does, so the
+            // counts of the book a game draws can be read off the log.
             let mut bytes = [0u8; NOTICE_BYTES];
             let mut out = TextWriter::new(&mut bytes);
             out.bytes(b"yorkie book loaded : ")
@@ -2009,14 +1942,8 @@ impl<P: EngineSink> Engine<P> {
         // Build the coordinator job (option-seeded limits, all per-`go`
         // snapshots). `None` means no network is loaded, which is the caller's
         // to answer.
-        let Some(job) = self.prepare_coordinator_job(
-            params,
-            received,
-            credit,
-            ponder_after_reply,
-            #[cfg(feature = "verbose2")]
-            false,
-        ) else {
+        let Some(job) = self.prepare_coordinator_job(params, received, credit, ponder_after_reply)
+        else {
             return GoOutcome::NoNetwork;
         };
 
@@ -2054,26 +1981,20 @@ impl<P: EngineSink> Engine<P> {
         }
     }
 
-    /// Build the [`CoordinatorJob`] for one search — the shared preamble of both
-    /// `go` and `bench`.
+    /// Build the [`CoordinatorJob`] for one search.
     ///
     /// Returns `None` when no network is loaded; the caller emits the resign or
     /// notice appropriate to its context. `received` is the instant the request
     /// arrived, which is where its clock starts, and `credit_ms` the time that
     /// clock counts as spent before it ([`TimeManagement::set_credit`]).
     /// `ponder_after_reply` asks the
-    /// coordinator to keep searching once it has replied — never for a
-    /// measurement run, which has to end when its position does.
-    /// `disable_pv_interval` forces the per-iteration PV interval to zero so
-    /// every iteration prints, and is set only by `bench`; there is no such
-    /// interval to force below `verbose2`.
+    /// coordinator to keep searching once it has replied.
     fn prepare_coordinator_job(
         &mut self,
         limits: GoParams,
         received: Instant,
         credit_ms: i64,
         ponder_after_reply: bool,
-        #[cfg(feature = "verbose2")] disable_pv_interval: bool,
     ) -> Option<CoordinatorJob<P>> {
         // Nothing propagates the NNUE fixed-point scale here: the reference's
         // mutable global `NNUE::FV_SCALE` is a compile-time constant in the
@@ -2105,40 +2026,22 @@ impl<P: EngineSink> Engine<P> {
             limits
         };
 
-        // No network loaded (a non-compliant host `go`, or a measurement run
-        // whose readiness handshake never succeeded). The caller answers for
+        // No network loaded (a non-compliant host `go`). The caller answers for
         // this position.
         self.eval.as_ref()?;
 
         // Map the `go` limits + time options onto the reference
-        // `TimeManagement`. `use_time_management()` is true only for a real
-        // clock / `go rtime`; a `TimeControl` is installed on the main worker
-        // for those and for `go movetime`, and is `None` otherwise (fixed depth
-        // / nodes / infinite / mate), where the search runs unbounded by time.
+        // `TimeManagement`. A `TimeControl` is installed on the main worker
+        // for a search on the clock, and is `None` for one bounded by depth or
+        // nodes, which runs unbounded by time.
         let us = self.pos.side_to_move();
         let now = received;
         // Every `go` a build without `verbose2` can be given is bounded by the
-        // clock: the six clauses that bound a search any other way, and the two
-        // config keys that seed two of them, all need that feature. Such a build
-        // has nothing to classify, so it carries no classification at all.
+        // clock: the two bounds that limit a search any other way, and the two
+        // config keys that seed them, need that feature. Such a build has
+        // nothing to classify, so it carries no classification at all.
         #[cfg(feature = "verbose2")]
-        let use_time_management = limits.depth.is_none()
-            && limits.nodes.is_none()
-            && limits.mate.is_none()
-            && limits.movetime.is_none()
-            && !limits.infinite;
-        // DELIBERATE DIVERGENCE (see [`GoParams::mate`]): the reference
-        // leaves `go mate`'s enforcement to a separate mate engine, but this port has
-        // none, so a concrete `go mate <ms>` budget is mapped onto a `movetime`-style
-        // time bound. A bare / `infinite` `go mate` (the `MATE_UNLIMITED_MS`
-        // sentinel) carries no bound and runs until `stop`.
-        #[cfg(feature = "verbose2")]
-        let mate_budget = match limits.mate {
-            Some(m) if m != MATE_UNLIMITED_MS => Some(m as i64),
-            _ => None,
-        };
-        #[cfg(feature = "verbose2")]
-        let movetime = limits.movetime.map(|m| m as i64).or(mate_budget);
+        let use_time_management = limits.depth.is_none() && limits.nodes.is_none();
 
         // Side-flip continuity: when the side to move alternated between the
         // last completed search and this one — an odd
@@ -2158,42 +2061,25 @@ impl<P: EngineSink> Engine<P> {
             a => a,
         };
 
-        // A `go movetime` (or the `go mate <ms>` budget mapped onto one) still
-        // needs a `TimeManagement` even though it switches dynamic management
-        // off. Neither clause exists without `verbose2`, where every `go` is
-        // clock-managed and so gets one unconditionally; the label is the early
-        // exit only a `verbose2` build has.
+        // Only a `verbose2` build has a search bounded otherwise than by the
+        // clock; the label is the early exit only that build has.
         #[cfg_attr(not(feature = "verbose2"), allow(unused_labels))]
         let time = 'time: {
             #[cfg(feature = "verbose2")]
-            if !(use_time_management || movetime.is_some()) {
+            if !use_time_management {
                 break 'time None;
             }
             let (time_opt, inc_opt) = match us {
                 yorkie_state::Color::Black => (limits.btime, limits.binc),
                 yorkie_state::Color::White => (limits.wtime, limits.winc),
             };
-            // A distinct PRNG stream from the book selection, so `go rtime`'s
-            // randomised budget never perturbs (or is perturbed by) book choice.
-            // `go rtime` is the stream's only consumer, so it is drawn only in a
-            // build that has the clause.
-            #[cfg(feature = "verbose2")]
-            let mut prng = Prng::new(self.book_seed ^ 0xA5A5_5A5A_1234_5678);
-            let mut tm = TimeManagement::init(
-                &TimeInput {
-                    time_us: time_opt.unwrap_or(0) as i64,
-                    inc_us: inc_opt.unwrap_or(0) as i64,
-                    byoyomi_us: limits.byoyomi.unwrap_or(0) as i64,
-                    #[cfg(feature = "verbose2")]
-                    movetime: movetime.unwrap_or(0),
-                    #[cfg(feature = "verbose2")]
-                    rtime: limits.rtime.unwrap_or(0) as i64,
-                    ply: self.pos.ply() as i32,
-                    start_time: now,
-                },
-                #[cfg(feature = "verbose2")]
-                &mut prng,
-            );
+            let mut tm = TimeManagement::init(&TimeInput {
+                time_us: time_opt.unwrap_or(0) as i64,
+                inc_us: inc_opt.unwrap_or(0) as i64,
+                byoyomi_us: limits.byoyomi.unwrap_or(0) as i64,
+                ply: self.pos.ply() as i32,
+                start_time: now,
+            });
             tm.set_credit(credit_ms);
             #[cfg(feature = "verbose1")]
             if tm.mtg_error {
@@ -2202,10 +2088,6 @@ impl<P: EngineSink> Engine<P> {
             }
             Some(TimeControl {
                 tm,
-                #[cfg(feature = "verbose2")]
-                use_time_management,
-                #[cfg(feature = "verbose2")]
-                movetime,
                 best_previous_score: best_prev_score,
                 best_previous_average_score: best_prev_average_score,
                 previous_time_reduction: self.previous_time_reduction,
@@ -2244,24 +2126,18 @@ impl<P: EngineSink> Engine<P> {
         let multi_pv = (self.settings.multi_pv().max(1)) as usize;
 
         // `get_best_thread` is consulted only when no explicit `depth` was
-        // given AND `MultiPV == 1` AND this is not a `go mate` search
-        // (`MultiPV == 1 && !limits.depth && !limits.mate`). A `go depth N` or
-        // any MultiPV > 1 always reports the main worker: a fixed-depth result
-        // stays reproducible, and under MultiPV the vote is off so every PV
-        // line shows. Under `go mate` the vote is off too — a mate proof lives
-        // on the main worker's own line.
+        // given AND `MultiPV == 1`. A `go depth N` or any MultiPV > 1 always
+        // reports the main worker: a fixed-depth result stays reproducible, and
+        // under MultiPV the vote is off so every PV line shows. Without
+        // `verbose2` neither can be set — there is no depth ceiling and no
+        // MultiPV — so there is nothing to decide and the coordinator consults
+        // the vote unconditionally.
         #[cfg(feature = "verbose2")]
-        let mate_mode = limits.mate.is_some();
-        // Without `verbose2` none of the three can be set — there is no depth
-        // ceiling, no MultiPV and no mate mode — so there is nothing to decide
-        // and the coordinator consults the vote unconditionally.
-        #[cfg(feature = "verbose2")]
-        let use_voting = limits.depth.is_none() && multi_pv == 1 && !mate_mode;
+        let use_voting = limits.depth.is_none() && multi_pv == 1;
 
         // PV-output config snapshot for this `go`. `computed_pv_interval` is
-        // `0` (never suppress — every iteration prints) under `go infinite`,
-        // `ConsiderationMode`, or the bench-only `disablePvInterval`; else the
-        // `PvInterval` option [ms].
+        // `0` (never suppress — every iteration prints) under
+        // `ConsiderationMode`; else the `PvInterval` option [ms].
         //
         // Everything here decides which PV lines get printed and nothing else —
         // `MultiPV`, which shapes the search, is passed separately above — so a
@@ -2270,12 +2146,11 @@ impl<P: EngineSink> Engine<P> {
         #[cfg(feature = "verbose2")]
         let pv_config = {
             let consideration_mode = self.settings.consideration_mode();
-            let computed_pv_interval =
-                if disable_pv_interval || limits.infinite || consideration_mode {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(self.settings.pv_interval().max(0) as u64)
-                };
+            let computed_pv_interval = if consideration_mode {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(self.settings.pv_interval().max(0) as u64)
+            };
             PvOutputConfig {
                 pv_interval: computed_pv_interval,
                 consideration_mode,
@@ -2317,11 +2192,6 @@ impl<P: EngineSink> Engine<P> {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1);
         let book_seed = self.book_seed;
-        // Whether the coordinator holds its reply (book or searched) until
-        // `stop`: `go infinite` (the SKIP_SEARCH wait loop), which is the only
-        // request that holds one and arrives with `verbose2`.
-        #[cfg(feature = "verbose2")]
-        let infinite = limits.infinite;
 
         // The per-worker counters of this pool, cleared by `arm_search` above.
         let pool_workers = workers;
@@ -2369,11 +2239,7 @@ impl<P: EngineSink> Engine<P> {
             path_skip: self.yorkie_path_skip,
             book_seed,
             ponder,
-            #[cfg(feature = "verbose2")]
-            infinite,
             entering_king,
-            #[cfg(feature = "verbose2")]
-            mate_mode,
             #[cfg(feature = "random")]
             random_seed: self.random_seed,
             #[cfg(feature = "verbose2")]
@@ -2381,53 +2247,7 @@ impl<P: EngineSink> Engine<P> {
             #[cfg(feature = "verbose2")]
             pv_config,
             sink,
-            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-            stop_first: false,
         })
-    }
-
-    /// Run one measurement position synchronously on the calling thread and
-    /// return its total searched node count across all workers.
-    ///
-    /// Only the driving is synchronous — a measurement run needs each position's
-    /// node total before moving on. `None` means no network is loaded, which is
-    /// the caller's to answer, exactly as for [`Self::go`].
-    ///
-    /// `stop_first`, in a `dupstats` build, ends each search when the first of
-    /// its workers finishes rather than when the main one does, and reports
-    /// that worker's result. A `dupstats` build also appends to `timelines`
-    /// what each worker of the search kept of it: when it finished each
-    /// iteration, and where its nodes were.
-    #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-    pub(crate) fn bench_run_one(
-        &mut self,
-        params: GoParams,
-        #[cfg(feature = "dupstats")] stop_first: bool,
-        #[cfg(feature = "dupstats")] timelines: &mut Vec<crate::stats::BenchWorker>,
-    ) -> Option<u64> {
-        // The measurement command is `verbose3`, so the PV interval it disables
-        // always exists. A measurement position is answered and left: a search
-        // that outlived it would be measured into the next one.
-        let job = self.prepare_coordinator_job(params, Instant::now(), 0, false, true)?;
-        #[cfg(feature = "dupstats")]
-        let job = CoordinatorJob { stop_first, ..job };
-        let node = self.worker_plan.system_node(0);
-        let outcome = with_eval_network!(node, |net| run_coordinated(net, job));
-        // Return the session state the job borrowed (the async path reclaims
-        // this on join; here we hand it straight back). Bench uses fixed
-        // depth / nodes / movetime, so `time_state` is irrelevant to it.
-        #[cfg(feature = "dupstats")]
-        if outcome.searched {
-            timelines.extend(outcome.vote_buffers.results.iter().map(|r| {
-                crate::stats::BenchWorker {
-                    timeline: r.timeline.clone(),
-                    node_hist: r.node_hist.clone(),
-                }
-            }));
-        }
-        self.histories = Some(outcome.histories);
-        self.vote_buffers = Some(outcome.vote_buffers);
-        Some(outcome.nodes)
     }
 
     /// Ask the running search to abort promptly, releasing a held reply.
@@ -2469,12 +2289,7 @@ fn is_a_game_move(params: &GoParams) -> bool {
     // arrive with `verbose2`; without it a `go` naming a clock is a game move
     // and there is nothing further to ask.
     #[cfg(feature = "verbose2")]
-    let clocked = clocked
-        && params.depth.is_none()
-        && params.nodes.is_none()
-        && params.mate.is_none()
-        && params.movetime.is_none()
-        && !params.infinite;
+    let clocked = clocked && params.depth.is_none() && params.nodes.is_none();
     clocked
 }
 
@@ -2635,25 +2450,10 @@ fn resolve_book_filename_with_ybb_fallback(requested: &Path) -> PathBuf {
     requested.to_path_buf()
 }
 
-/// The SKIP_SEARCH hold, shared by the book-hit and the searched reply: a `go
-/// infinite` withholds its reply until `stop`, reusing the async-stop machinery
-/// rather than busy-waiting.
-///
-/// `go infinite` is the only request that holds a reply and it arrives with
-/// `verbose2`, so a build without that feature never waits here at all.
-#[cfg(feature = "verbose2")]
-fn hold_reply(stop: &AtomicBool, infinite: bool) {
-    while infinite && !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Answer a book hit the way the reference does on `search_skipped`: the
-/// surviving candidates first, then — after the `go infinite` hold — the
-/// terminal reply.
+/// surviving candidates first, then the terminal reply.
 ///
-/// `time_ms` is stamped once, when the book answered, so the hold does not
-/// inflate the elapsed time attributed to the reply.
+/// `time_ms` is stamped once, when the book answered.
 ///
 /// The candidate report is `verbose2`; the reply is not, so a default build
 /// answers a book hit with the move and nothing else.
@@ -2662,15 +2462,10 @@ fn emit_book_hit<P: EngineSink>(
     hit: &BookHit,
     #[cfg(feature = "verbose2")] hashfull: u32,
     #[cfg(feature = "verbose2")] time_ms: u64,
-    #[cfg(feature = "verbose2")] infinite: bool,
-    #[cfg(feature = "verbose2")] stop: &AtomicBool,
 ) {
     // Reported immediately, like the reference's in-probe isRoot block.
     #[cfg(feature = "verbose2")]
     sink.book_candidates(hit, hashfull, time_ms);
-
-    #[cfg(feature = "verbose2")]
-    hold_reply(stop, infinite);
 
     sink.book_reply(
         hit,
@@ -2715,10 +2510,6 @@ struct HelperJob {
     pool_workers: usize,
     /// The entering-king declaration thresholds snapshot for this `go`.
     entering_king: EnteringKingConfig,
-    /// `go mate` mode — disable early mate break, enable mate-found stop. Only
-    /// a `verbose2` build can parse the clause that sets it.
-    #[cfg(feature = "verbose2")]
-    mate_mode: bool,
     /// The game's evaluation-noise seed, the same one every worker of this `go`
     /// gets, so they agree on each position's offset.
     #[cfg(feature = "random")]
@@ -2736,10 +2527,6 @@ struct HelperJob {
     /// from.
     #[cfg(feature = "dupstats")]
     search_start: Instant,
-    /// Whether the search ends at the first worker to finish ([`FIRST_FINISH`]),
-    /// which only a `bench` run asks for.
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    first_finish: bool,
 }
 
 /// A helper slot's state: idle, waiting for a job. Zero, so that the slots
@@ -3111,8 +2898,6 @@ fn helper_loop<N: NetworkParams>(
             qs.set_best_move_tally(worker, job.pool_workers);
             qs.set_entering_king(job.entering_king);
             qs.set_thinking_ahead(job.thinking_ahead);
-            #[cfg(feature = "verbose2")]
-            qs.set_mate_mode(job.mate_mode);
             #[cfg(feature = "random")]
             qs.set_random(RANDOM_AMPLITUDE, job.random_seed);
             // Helpers run the MultiPV loop too, but with no sink they never emit.
@@ -3121,10 +2906,6 @@ fn helper_loop<N: NetworkParams>(
             qs.set_root_width(job.root_width);
             #[cfg(feature = "dupstats")]
             qs.set_search_start(job.search_start);
-            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-            if job.first_finish {
-                qs.set_first_finish(&FIRST_FINISH);
-            }
             // A ceiling below the search's own maximum has two sources, `go
             // depth N` and the `DepthLimit` key, and both need `verbose2`.
             #[cfg(feature = "verbose2")]
@@ -3166,7 +2947,7 @@ impl ThreadPool {
     /// this process's own affinity gives it — the pool unit tests use this, so
     /// they never pin a test thread to a CPU the test runner may not use. No job
     /// is dispatched to such a pool, so its helpers are handed no shared tables.
-    #[cfg(all(test, not(feature = "csa")))]
+    #[cfg(test)]
     fn new(size: usize) -> Self {
         Self::with_binding(size, WorkerPlan::of_allowed_cpus(size), &[])
     }
@@ -3187,7 +2968,7 @@ impl ThreadPool {
 
     /// Resize to `size` slots over this process's own CPUs — used only by the
     /// pool unit tests.
-    #[cfg(all(test, not(feature = "csa")))]
+    #[cfg(test)]
     fn set(&mut self, size: usize) {
         self.set_with_binding(size, WorkerPlan::of_allowed_cpus(size), &[]);
     }
@@ -3206,8 +2987,7 @@ impl ThreadPool {
     /// [`helper_loop`]'s lazy allocation land node-locally, and it is per-thread,
     /// so the shared transposition table's interleave is untouched.
     ///
-    /// `size` is at most [`POOL_CAPACITY`]: the measurement command, the one
-    /// caller with a size of its own, refuses a larger one before it gets here.
+    /// `size` is at most [`POOL_CAPACITY`].
     fn set_with_binding(&mut self, size: usize, plan: WorkerPlan, shared: &[SharedHistories]) {
         self.shutdown();
         let size = size.max(1);
@@ -3393,7 +3173,7 @@ impl WorkerPlan {
     /// A plan over the CPUs this process is actually allowed on, all of them on
     /// one node — what a unit test spawning a pool needs, so its helper threads
     /// pin themselves somewhere the test runner permits.
-    #[cfg(all(test, not(feature = "csa")))]
+    #[cfg(test)]
     fn of_allowed_cpus(requested: usize) -> Self {
         // A plan borrows its lists for the life of the process, so the test's
         // are kept in a static: leaked instead, they would be a leak to miri.
@@ -3677,35 +3457,6 @@ fn shared_node_counts(
     counts
 }
 
-// The thread-allocation diagnostic is emitted by the `verbose3` `bench`
-// command and nowhere else, since that is the only command that can change the
-// worker count; everything else about the assignment is a compile-time constant.
-/// `"Using N thread[s] on CPUs <list>"` — the pool size, and the CPUs its
-/// workers are pinned to; `"Using N thread[s] unpinned"` in a build that pins
-/// none.
-#[cfg(feature = "verbose3")]
-fn write_thread_allocation_information(
-    threads_size: usize,
-    plan: &WorkerPlan,
-    out: &mut TextWriter<'_>,
-) {
-    out.bytes(b"Using ")
-        .u64(threads_size as u64)
-        .byte(b' ')
-        .bytes(if threads_size > 1 {
-            &b"threads"[..]
-        } else {
-            &b"thread"[..]
-        })
-        .byte(b' ');
-    if plan.pinned() {
-        out.bytes(b"on CPUs ");
-        write_cpu_list(&plan.distinct_cpus(), out);
-    } else {
-        out.bytes(b"unpinned");
-    }
-}
-
 /// Thinking ahead: what the coordinator searches once it has answered, and the
 /// workers that search runs on.
 ///
@@ -3839,8 +3590,6 @@ impl PonderJob {
                     thinking_ahead: true,
                     pool_workers: self.pool_workers,
                     entering_king,
-                    #[cfg(feature = "verbose2")]
-                    mate_mode: false,
                     #[cfg(feature = "random")]
                     random_seed: self.random_seed,
                     #[cfg(feature = "verbose2")]
@@ -3848,8 +3597,6 @@ impl PonderJob {
                     root_width: PONDER_ROOT_WIDTH,
                     #[cfg(feature = "dupstats")]
                     search_start: started,
-                    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-                    first_finish: false,
                 }
             };
         }
@@ -3862,7 +3609,7 @@ impl PonderJob {
 
         let mut qs = QSearch::with_histories(net, histories);
         // No clock and no ceiling: the stop flag is the whole of this search's
-        // control, exactly as `go infinite` is.
+        // control.
         qs.set_control(SearchControl {
             stop: Some(&PONDER_STOP),
             #[cfg(feature = "verbose2")]
@@ -3876,8 +3623,6 @@ impl PonderJob {
         // The engine's side is the one that just moved, not the one to move at
         // this root.
         qs.set_thinking_ahead(true);
-        #[cfg(feature = "verbose2")]
-        qs.set_mate_mode(false);
         #[cfg(feature = "random")]
         qs.set_random(RANDOM_AMPLITUDE, self.random_seed);
         #[cfg(feature = "verbose2")]
@@ -3988,17 +3733,8 @@ struct CoordinatorJob<P: EngineSink> {
     book_seed: u64,
     /// What this coordinator keeps searching on once its reply is out.
     ponder: PonderJob,
-    /// `limits.infinite` — hold the reply until `stop` regardless of the clock
-    /// (the SKIP_SEARCH wait loop). Only a `verbose2` build can parse the
-    /// clause that sets it.
-    #[cfg(feature = "verbose2")]
-    infinite: bool,
     /// The entering-king declaration thresholds snapshot for this `go`.
     entering_king: EnteringKingConfig,
-    /// `go mate` mode — disables the early mate break and enables the mate-found
-    /// stop rule. Only a `verbose2` build can parse the clause that sets it.
-    #[cfg(feature = "verbose2")]
-    mate_mode: bool,
     /// The evaluation-noise seed for the game this `go` belongs to. Every worker
     /// this coordinator dispatches is given the same one.
     #[cfg(feature = "random")]
@@ -4015,34 +3751,19 @@ struct CoordinatorJob<P: EngineSink> {
     /// Where this search's progress and reply go: a handle to the session's own
     /// output, cloned for the thread that will emit through it.
     sink: P,
-    /// Whether the search ends at the first worker to finish rather than at the
-    /// main worker, and reports that worker's result. Only `bench` sets it.
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    stop_first: bool,
 }
 
 /// The Lazy-SMP coordinator — the reference main worker's `start_searching`,
 /// running on the per-`go` thread [`Engine::go`] spawns.
 ///
-/// Hands back the main worker's histories for the engine to reclaim, the
-/// aggregate searched-node total (0 for the short-circuits, and what `bench`
-/// accumulates), and the time-management carry-forward, whose third element is
-/// `None` for a short-circuited `go`.
+/// Hands back the main worker's histories for the engine to reclaim and the
+/// time-management carry-forward, whose third element is `None` for a
+/// short-circuited `go`.
 struct CoordinatedOutcome {
     histories: WorkerHistories,
     /// The collection buffers this search filled, on their way back to the
     /// session that lent them.
     vote_buffers: VoteBuffers,
-    /// `bench` is the only reader (the async `go` path takes its node total off
-    /// the wire), and `bench` is a `verbose3` command of the USI engine, so
-    /// neither a build below that feature nor the CSA client carries the total.
-    #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-    nodes: u64,
-    /// Whether [`Self::vote_buffers`] holds this search's own workers' results:
-    /// not for a search that never started its workers, whose buffers still
-    /// hold the last search's. `bench` reads the timelines off them.
-    #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-    searched: bool,
     time_state: Option<(Value, Value, Option<f64>)>,
     /// What the search past the reply left, if one ran.
     ponder: Option<PonderRecord>,
@@ -4098,11 +3819,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         path_skip,
         book_seed,
         ponder,
-        #[cfg(feature = "verbose2")]
-        infinite,
         entering_king,
-        #[cfg(feature = "verbose2")]
-        mate_mode,
         #[cfg(feature = "random")]
         random_seed,
         #[cfg(feature = "verbose2")]
@@ -4110,8 +3827,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         #[cfg(feature = "verbose2")]
         pv_config,
         sink,
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-        stop_first,
     } = job;
     #[cfg(feature = "verbose2")]
     let multi_pv = multi_pv.max(1);
@@ -4134,6 +3849,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // dispatched, exactly as `start_searching` exits before `threads.start_searching()`.
     let root_moves = generate_root_moves(&pos);
     if root_moves.is_empty() {
+        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+        sink.breakdown(&[]);
         sink.reply(
             Reply::Resign,
             // Nothing was searched and no rule was consulted: the position
@@ -4144,10 +3861,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         return CoordinatedOutcome {
             histories,
             vote_buffers,
-            #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-            nodes: 0,
-            #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-            searched: false,
             time_state: skip_search_carry(-MATE_IN_ONE),
             ponder: None,
         };
@@ -4164,6 +3877,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         } else {
             Reply::BestMove { mv }
         };
+        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+        sink.breakdown(&[]);
         sink.reply(
             declared,
             // The reply *is* the declaration rule's outcome, so it carries that
@@ -4178,10 +3893,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         return CoordinatedOutcome {
             histories,
             vote_buffers,
-            #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-            nodes: 0,
-            #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-            searched: false,
             time_state: skip_search_carry(MATE_IN_ONE),
             ponder: None,
         };
@@ -4190,8 +3901,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // Opening-book probe — once, on the coordinator, BEFORE any helper starts
     // (the on-the-fly read path is not thread-safe by design). The
     // `USI_OwnBook` gate and a loaded book — yorkie or `.ybb` — are both
-    // required. On a hit we emit and return without searching, holding the
-    // reply for `go infinite`.
+    // required. On a hit we emit and return without searching.
     if own_book && (book.is_some() || yorkie.is_some()) {
         let mut prng = Prng::new(book_seed);
         let probed = probe_book(
@@ -4232,6 +3942,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 .saturating_duration_since(pv_config.start_time)
                 .as_millis() as u64)
                 .max(1);
+            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+            sink.breakdown(&[]);
             emit_book_hit(
                 &sink,
                 &hit,
@@ -4239,10 +3951,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 TranspositionTable::shared().hashfull(0),
                 #[cfg(feature = "verbose2")]
                 book_time_ms,
-                #[cfg(feature = "verbose2")]
-                infinite,
-                #[cfg(feature = "verbose2")]
-                &STOP,
             );
             // A book move is thought past like any other: the opponent's reply
             // may leave the book, and a warm table costs nothing.
@@ -4250,24 +3958,15 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             return CoordinatedOutcome {
                 histories,
                 vote_buffers,
-                #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-                nodes: 0,
-                #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-                searched: false,
                 time_state: skip_search_carry(book_value(hit.value)),
                 ponder,
             };
         }
     }
 
-    // One clock for every worker of this search, and a fresh latch when it ends
-    // at the first worker to finish.
+    // One clock for every worker of this search.
     #[cfg(feature = "dupstats")]
     let search_start = Instant::now();
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    if stop_first {
-        FIRST_FINISH.reset();
-    }
 
     // Dispatch a job to every helper.
     macro_rules! go_job {
@@ -4281,8 +3980,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 thinking_ahead: false,
                 pool_workers,
                 entering_king,
-                #[cfg(feature = "verbose2")]
-                mate_mode,
                 #[cfg(feature = "random")]
                 random_seed,
                 #[cfg(feature = "verbose2")]
@@ -4290,8 +3987,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 root_width: RootWidth::SINGLE_LINE,
                 #[cfg(feature = "dupstats")]
                 search_start,
-                #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-                first_finish: stop_first,
             }
         };
     }
@@ -4314,8 +4009,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     qs.set_node_tally(WorkerIndex::MAIN, pool_workers);
     qs.set_best_move_tally(WorkerIndex::MAIN, pool_workers);
     qs.set_entering_king(entering_king);
-    #[cfg(feature = "verbose2")]
-    qs.set_mate_mode(mate_mode);
     #[cfg(feature = "random")]
     qs.set_random(RANDOM_AMPLITUDE, random_seed);
     #[cfg(feature = "verbose2")]
@@ -4324,10 +4017,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     qs.set_pv_output(pv_config);
     #[cfg(feature = "dupstats")]
     qs.set_search_start(search_start);
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    if stop_first {
-        qs.set_first_finish(&FIRST_FINISH);
-    }
     // As in the helper loop: without `verbose2` no `go` carries a ceiling below
     // the search's own maximum, because neither source of one exists.
     #[cfg(not(feature = "verbose2"))]
@@ -4341,12 +4030,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     };
     #[cfg(not(feature = "verbose2"))]
     let main_result = qs.run_worker(&pos, root_moves, depth);
-
-    // The `go infinite` hold (the SKIP_SEARCH wait loop): the reply waits for
-    // `stop`, which catches the search that ended by itself — a mate found, the
-    // depth ceiling reached — before one arrived.
-    #[cfg(feature = "verbose2")]
-    hold_reply(&STOP, infinite);
 
     // Signal the helpers the search is over, then wait for and collect each one.
     // They observe the shared stop at their next checkpoint and finish promptly.
@@ -4374,9 +4057,9 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     #[cfg(feature = "dupstats")]
     crate::stats::add_spread(&results);
 
-    // Aggregated node count for the `info` line and for `bench` — every worker's
-    // exact final count (the reference `threads.nodes_searched()`). Both readers
-    // are gated, so a build with neither does not sum.
+    // Aggregated node count for the `info` line — every worker's exact final
+    // count (the reference `threads.nodes_searched()`). Its reader is gated, so
+    // a build without it does not sum.
     #[cfg(feature = "verbose2")]
     let total_nodes: u64 = results.iter().map(|r| r.nodes).sum();
 
@@ -4386,11 +4069,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // early exit only a `verbose2` build has.
     #[cfg_attr(not(feature = "verbose2"), allow(unused_labels))]
     let chosen = 'vote: {
-        // A search that ended at its first worker to finish reports that one.
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-        if stop_first && let Some(w) = FIRST_FINISH.winner().filter(|&w| w < results.len()) {
-            break 'vote w;
-        }
         #[cfg(feature = "verbose2")]
         if !use_voting {
             break 'vote 0;
@@ -4460,6 +4138,8 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         Reply::BestMove { mv: best.mv }
     };
 
+    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+    sink.breakdown(&results);
     sink.reply(
         reply,
         // The chosen worker's root move, whose score the reply plays on — a
@@ -4484,10 +4164,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     CoordinatedOutcome {
         histories,
         vote_buffers: VoteBuffers { results, votes },
-        #[cfg(all(feature = "verbose3", not(feature = "csa")))]
-        nodes: total_nodes,
-        #[cfg(all(feature = "dupstats", feature = "verbose3", not(feature = "csa")))]
-        searched: true,
         time_state: Some((
             out_best_previous_score,
             out_best_previous_average_score,
@@ -4499,20 +4175,72 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     }
 }
 
-// The engine's own tests drive it through the USI sink, which a `csa` build
-// does not compile; the build without `csa` runs them.
-#[cfg(all(test, not(feature = "csa")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::usi::UsiSink;
-    use crate::{Buffer, king_shuffle, serial_session};
+    use crate::serial_session;
 
-    /// An engine writing into a buffer nothing reads back — for the state a test
-    /// drives directly rather than through a session. The caller holds
+    /// The output of an engine a test drives directly rather than through a
+    /// session: these tests read the engine's state, never what it emitted,
+    /// so the sink drops everything.
+    #[derive(Clone)]
+    struct QuietSink;
+
+    impl EngineSink for QuietSink {
+        fn notice(&self, _msg: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        #[cfg(feature = "verbose1")]
+        fn diagnostic(&self, _msg: &[u8]) {}
+
+        fn reply(&self, _reply: Reply, #[cfg(feature = "verbose3")] _marks: ReplyMarks) {}
+
+        #[cfg(feature = "verbose2")]
+        fn book_candidates(&self, _hit: &BookHit, _hashfull: u32, _time_ms: u64) {}
+
+        fn book_reply(
+            &self,
+            _hit: &BookHit,
+            #[cfg(feature = "verbose2")] _hashfull: u32,
+            #[cfg(feature = "verbose2")] _time_ms: u64,
+        ) {
+        }
+
+        #[cfg(feature = "verbose2")]
+        fn pv_block(&self, _infos: &[PvInfo]) {}
+
+        #[cfg(feature = "verbose2")]
+        fn pv_sink(&self) -> PvSink {
+            PvSink::default()
+        }
+
+        #[cfg(feature = "verbose2")]
+        fn searched(&self, _sink: PvSink) {}
+
+        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
+        fn breakdown(&self, _results: &[WorkerResult]) {}
+    }
+
+    /// An engine for the state a test drives directly. The caller holds
     /// [`serial_session`], since the engine's pool and flags are the process's.
-    fn idle_engine() -> Engine<UsiSink<Buffer>> {
-        Engine::new(UsiSink::new(Buffer::default()))
+    fn idle_engine() -> Engine<QuietSink> {
+        Engine::new(QuietSink)
+    }
+
+    /// `n` plies of both kings stepping forward and back from the initial
+    /// position: a legal move list of any length.
+    fn king_shuffle(n: usize) -> String {
+        const CYCLE: [&str; 4] = ["5i5h", "5a5b", "5h5i", "5b5a"];
+        let mut line = String::new();
+        for i in 0..n {
+            if i > 0 {
+                line.push(' ');
+            }
+            line.push_str(CYCLE[i % CYCLE.len()]);
+        }
+        line
     }
 
     /// Whether this build runs a pool of `workers`. A test that needs more
@@ -4523,6 +4251,7 @@ mod tests {
     /// when it names one, so that a test skipped here is seen running in a
     /// build of more workers: one tab-separated line of package, test binary,
     /// test, workers needed, workers built, and `ran` or `skipped`.
+    #[cfg(low_priority_worker)]
     fn build_runs(workers: usize) -> bool {
         use std::io::Write;
         let runs = workers <= POOL_CAPACITY;
@@ -4659,7 +4388,7 @@ mod tests {
     /// The game path a `go` reads.
     /// The caller holds `serial_session()`, which every test that writes the
     /// path holds.
-    fn game_path(engine: &Engine<UsiSink<Buffer>>) -> Vec<PackedSfen> {
+    fn game_path(engine: &Engine<QuietSink>) -> Vec<PackedSfen> {
         engine.fill_game_path();
         // SAFETY: the caller's lock keeps every other writer out.
         let len = unsafe { GAME_PATH_LEN };
@@ -5155,22 +4884,6 @@ mod tests {
         assert!(msg.contains("node 0 in the layout"), "message: {msg}");
     }
 
-    #[cfg(feature = "verbose3")]
-    #[test]
-    fn info_strings_exact_formats() {
-        let rendered = |threads: usize, plan: &WorkerPlan| {
-            let mut bytes = [0u8; NOTICE_BYTES];
-            let mut out = TextWriter::new(&mut bytes);
-            write_thread_allocation_information(threads, plan, &mut out);
-            out.as_bytes().to_vec()
-        };
-        // Singular and plural, and the CPU list in the shortened form.
-        let one = WorkerPlan::of(&[5], &[0], 1);
-        assert_eq!(rendered(1, &one), b"Using 1 thread on CPUs 5");
-        let four = WorkerPlan::of(&[0, 1, 2, 8], &[0, 0, 0, 1], 4);
-        assert_eq!(rendered(4, &four), b"Using 4 threads on CPUs 0-2,8");
-    }
-
     /// A job for helper 1 of a two-worker search, which no test searches.
     fn idle_job() -> HelperJob {
         let pos = Position::startpos();
@@ -5183,8 +4896,6 @@ mod tests {
             stop: &STOP,
             thinking_ahead: false,
             pool_workers: 2,
-            #[cfg(feature = "verbose2")]
-            mate_mode: false,
             #[cfg(feature = "random")]
             random_seed: 0,
             #[cfg(feature = "verbose2")]
@@ -5192,8 +4903,6 @@ mod tests {
             root_width: RootWidth::SINGLE_LINE,
             #[cfg(feature = "dupstats")]
             search_start: Instant::now(),
-            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-            first_finish: false,
         }
     }
 

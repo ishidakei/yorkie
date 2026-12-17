@@ -537,8 +537,8 @@ spsa_config = "configs/spsa/yorkie.toml"
 # CSA client
 # ---------------------------------------------------------------------------
 
-# What the CSA client (a build with the `csa` feature) does once a game it
-# played is over and its after-game command, if any, has run.
+# What the CSA client does once a game it played is over and its after-game
+# command, if any, has run.
 #
 # "reconnect": it stays in the process and waits for the next game on the same
 # connection, or on a new one when the server closes it, until the server or a
@@ -548,6 +548,5 @@ spsa_config = "configs/spsa/yorkie.toml"
 # again in either build: only a game that was played ends the process.
 #
 # The choice is compiled in: an "exit" build carries no reconnection after a
-# played game, and a "reconnect" build no exit. The USI engine reads nothing
-# here.
+# played game, and a "reconnect" build no exit.
 csa_after_game = "reconnect"

@@ -1,7 +1,6 @@
-//! The `info` lines a book hit is reported with, as USI writes them: one for
-//! each surviving candidate, and one for the move played. The USI engine prints
-//! them; the CSA client sends them to a server that asks for its search to be
-//! reported.
+//! The `info` lines a book hit is reported with, in USI form: one for each
+//! surviving candidate, and one for the move played. The CSA client sends them
+//! to a server that asks for its search to be reported.
 //!
 //! Each function writes a line's body, the text after `info `.
 

@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish = false
 
 # The USI bridge: a USI engine to whoever starts it, and the CSA server of the
-# one client it starts, a `csa` build of `yorkie`. It searches nothing itself;
+# one client it starts, the engine `yorkie`. It searches nothing itself;
 # it carries a USI session over the client's connection.
 #
 # The library holds every part of it, so its tests and its documentation reach

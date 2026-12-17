@@ -1,28 +1,31 @@
 //! `bench`: the engine's measurement command, run by the bridge as one limited
 //! search per position, all in one game the client is given back from each
-//! next position, so that its table carries from one position to the next as
-//! in the engine's own `bench`.
+//! next position, so that its table carries from one position to the next.
 //!
 //! ```text
-//! bench [ttSizeMB] [threads] [limit] [default|default:<i>|current|<fenFile>] [limitType] [stop]
+//! bench [ttSizeMB] [threads] [limit] [default|default:<i>|current|<fenFile>] [limitType]
 //! ```
 //!
-//! The arguments are the engine's own, with its defaults. The table size is
-//! read and dropped, as the engine drops it: the table's size is fixed when
-//! the engine is built. The thread count cannot reach the engine over its
+//! The arguments are those of the reference engine's `bench`, with its
+//! defaults; anything after the fifth is ignored, as the reference ignores it.
+//! The table size is read and dropped: the table's size is fixed when the
+//! engine is built. The thread count cannot reach the engine over its
 //! connection, so a search runs on the workers the engine was built with, and
 //! every run says so. Searches are bounded by `depth` or `nodes`; `movetime`
 //! has no counterpart over the connection. `default:<i>` is the default list's
-//! position `<i>` (from 0) alone. `stop` is `main` (the default): a search over
-//! the connection ends when the engine's main worker finishes, so `first`,
-//! which ends it at whichever worker finishes first, is refused.
+//! position `<i>` (from 0) alone. Each search ends when the engine's main
+//! worker finishes its depth or its nodes.
+//!
+//! After the summary line and the totals of the statistics lines comes, for an
+//! engine built with `dupstats` and `verbose3`, the breakdown of how its
+//! parallel workers repeated each other's work ([`Breakdown`]).
 
 use yorkie_state::TextWriter;
 use yorkie_state::text::{atoi_i64, atoi_u64};
 
 use crate::usi::Limit;
 
-/// The engine's default bench positions, in its order.
+/// The default bench positions: the reference engine's, in its order.
 pub const DEFAULT_POSITIONS: [&[u8]; 4] = [
     b"lnsgkgsnl/1r7/p1ppp1bpp/1p3pp2/7P1/2P6/PP1PPPP1P/1B3S1R1/LNSGKG1NL b - 9",
     b"l4S2l/4g1gs1/5p1p1/pr2N1pkp/4Gn3/PP3PPPP/2GPP4/1K7/L3r+s2L w BS2N5Pb 1",
@@ -34,8 +37,8 @@ pub const DEFAULT_POSITIONS: [&[u8]; 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source<'a> {
     Default,
-    /// One position of the default list, named by `default:<i>`.
-    DefaultOne(&'static [u8]),
+    /// One position of the default list, named by `default:<i>`: its index.
+    DefaultOne(usize),
     Current,
     File(&'a [u8]),
 }
@@ -59,10 +62,6 @@ pub enum BenchError<'a> {
     UnsupportedLimitType(&'a [u8]),
     /// A `default:<i>` source whose `<i>` is not an index of the default list.
     NoSuchDefault(&'a [u8]),
-    /// `stop first`, which the connection cannot ask for.
-    StopFirst,
-    /// A `stop` argument other than `main` or `first`.
-    UnsupportedStop(&'a [u8]),
 }
 
 impl BenchError<'_> {
@@ -84,14 +83,6 @@ impl BenchError<'_> {
                 .bytes(b"` (the default list has ")
                 .u64(DEFAULT_POSITIONS.len() as u64)
                 .bytes(b", from 0)"),
-            Self::StopFirst => out.bytes(
-                b"stop `first` is not available through the USI bridge: a search over the \
-                  connection ends when the engine's main worker finishes; no search started",
-            ),
-            Self::UnsupportedStop(t) => out
-                .bytes(b"unsupported stop `")
-                .bytes(t)
-                .bytes(b"` (supported through the USI bridge: main)"),
         };
     }
 }
@@ -104,11 +95,6 @@ pub fn parse(args: &[u8]) -> Result<Bench<'_>, BenchError<'_>> {
     let limit = tokens.next().unwrap_or(b"15000");
     let source = tokens.next().unwrap_or(b"default");
     let kind = tokens.next().unwrap_or(b"movetime");
-    match tokens.next().unwrap_or(b"main") {
-        b"main" => {}
-        b"first" => return Err(BenchError::StopFirst),
-        other => return Err(BenchError::UnsupportedStop(other)),
-    }
     if atoi_i64(tt).is_none() {
         return Err(BenchError::InvalidTtSize(tt));
     }
@@ -126,13 +112,13 @@ pub fn parse(args: &[u8]) -> Result<Bench<'_>, BenchError<'_>> {
         b"current" => Source::Current,
         one if one.starts_with(b"default:") => {
             let index = &one[b"default:".len()..];
-            let sfen = atoi_u64(index)
+            let i = atoi_u64(index)
                 .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| DEFAULT_POSITIONS.get(i));
-            let Some(sfen) = sfen else {
+                .filter(|&i| i < DEFAULT_POSITIONS.len());
+            let Some(i) = i else {
                 return Err(BenchError::NoSuchDefault(index));
             };
-            Source::DefaultOne(sfen)
+            Source::DefaultOne(i)
         }
         path => Source::File(path),
     };
@@ -207,6 +193,190 @@ impl Totals {
     }
 }
 
+/// What every breakdown line the engine reports starts with.
+pub const BREAKDOWN_LEAD: &[u8] = b"dupstats ";
+
+/// The breakdown of a `bench` run on an engine built with `dupstats` and
+/// `verbose3`, gathered from the lines the engine reports before each move
+/// (each after [`BREAKDOWN_LEAD`]) and printed after the run's totals.
+///
+/// The engine reports, for each search: `posstats<items>`, its search counts
+/// without the allocations; its `duphist` histogram lines; each worker's
+/// `iter worker=<w> …` lines; each worker's `nodehist worker=<w> …` line. A
+/// search names no position, so the lines are kept under the index of the
+/// position the bridge was searching (its place in the run's list, from the
+/// `default:<i>` index for one default position), and printed as:
+///
+/// - the `duphist` lines over the whole run, each the sum of the positions'
+///   lines of the same key;
+/// - `iter pos=<p> worker=<w> …`, every position, worker and iteration;
+/// - for each position, `posstats pos=<p> time_ms=<t> bench_nodes=<n><items>`,
+///   its own `pos=<p> duphist …` lines, and `nodehist pos=<p> worker=<w> …` for
+///   each worker.
+///
+/// An engine without the feature reports none of it, and nothing is printed.
+#[derive(Default)]
+pub struct Breakdown {
+    positions: Vec<PositionLines>,
+    /// The position being searched, until its move is in.
+    current: Option<PositionLines>,
+}
+
+/// One position's breakdown lines.
+#[derive(Default)]
+struct PositionLines {
+    index: u64,
+    time_ms: u64,
+    nodes: u64,
+    /// The `posstats` items, from the space before the first.
+    items: Vec<u8>,
+    hist: Vec<Vec<u8>>,
+    /// The `iter` lines, each from `worker=`.
+    iters: Vec<Vec<u8>>,
+    /// The `nodehist` lines, each from `worker=`.
+    node_hists: Vec<Vec<u8>>,
+    /// Whether the engine reported anything for it.
+    reported: bool,
+}
+
+impl Breakdown {
+    /// The search of position `index` starts.
+    pub fn start(&mut self, index: u64) {
+        self.current = Some(PositionLines {
+            index,
+            ..PositionLines::default()
+        });
+    }
+
+    /// A breakdown line of the search under way, after its lead.
+    pub fn line(&mut self, line: &[u8]) {
+        let Some(pos) = &mut self.current else {
+            return;
+        };
+        pos.reported = true;
+        if let Some(items) = line.strip_prefix(b"posstats") {
+            pos.items = items.to_vec();
+        } else if line.starts_with(b"duphist ") {
+            pos.hist.push(line.to_vec());
+        } else if let Some(rest) = line.strip_prefix(b"iter ") {
+            pos.iters.push(rest.to_vec());
+        } else if let Some(rest) = line.strip_prefix(b"nodehist ") {
+            pos.node_hists.push(rest.to_vec());
+        }
+    }
+
+    /// The search under way answered, after `time_ms` and `nodes` nodes.
+    pub fn finish(&mut self, time_ms: u64, nodes: u64) {
+        if let Some(mut pos) = self.current.take()
+            && pos.reported
+        {
+            pos.time_ms = time_ms;
+            pos.nodes = nodes;
+            self.positions.push(pos);
+        }
+    }
+
+    /// Hand `emit` each line to print after `info string `, in order.
+    pub fn write_lines<E>(&self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        if self.positions.is_empty() {
+            return Ok(());
+        }
+        let mut run: Vec<Vec<u8>> = Vec::new();
+        for pos in &self.positions {
+            for (i, line) in pos.hist.iter().enumerate() {
+                match run.get_mut(i) {
+                    Some(sum) => add_counts(sum, line),
+                    None => run.push(line.clone()),
+                }
+            }
+        }
+        for line in &run {
+            emit(line)?;
+        }
+        let mut out = Vec::new();
+        for pos in &self.positions {
+            for rest in &pos.iters {
+                out.clear();
+                out.extend_from_slice(b"iter pos=");
+                push_u64(&mut out, pos.index);
+                out.push(b' ');
+                out.extend_from_slice(rest);
+                emit(&out)?;
+            }
+        }
+        for pos in &self.positions {
+            out.clear();
+            out.extend_from_slice(b"posstats pos=");
+            push_u64(&mut out, pos.index);
+            out.extend_from_slice(b" time_ms=");
+            push_u64(&mut out, pos.time_ms);
+            out.extend_from_slice(b" bench_nodes=");
+            push_u64(&mut out, pos.nodes);
+            out.extend_from_slice(&pos.items);
+            emit(&out)?;
+            for line in &pos.hist {
+                out.clear();
+                out.extend_from_slice(b"pos=");
+                push_u64(&mut out, pos.index);
+                out.push(b' ');
+                out.extend_from_slice(line);
+                emit(&out)?;
+            }
+            for rest in &pos.node_hists {
+                out.clear();
+                out.extend_from_slice(b"nodehist pos=");
+                push_u64(&mut out, pos.index);
+                out.push(b' ');
+                out.extend_from_slice(rest);
+                emit(&out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_u64(out: &mut Vec<u8>, n: u64) {
+    let mut bytes = [0u8; 20];
+    let mut text = TextWriter::new(&mut bytes);
+    text.u64(n);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// Add the counts of the histogram line `line` to `sum`, a line of the same
+/// key and shape: each `name=<n>,<n>,…` whose values are all numbers is summed
+/// value by value; anything else (the key, the bucket labels) is kept.
+fn add_counts(sum: &mut Vec<u8>, line: &[u8]) {
+    let mut out = Vec::with_capacity(sum.len());
+    let mut theirs = yorkie_state::text::tokens(line);
+    for (i, ours) in yorkie_state::text::tokens(sum).enumerate() {
+        if i != 0 {
+            out.push(b' ');
+        }
+        let other = theirs.next().unwrap_or(b"");
+        let split = |t: &[u8]| -> Option<(Vec<u8>, Vec<u64>)> {
+            let eq = t.iter().position(|&b| b == b'=')?;
+            let values: Option<Vec<u64>> =
+                t[eq + 1..].split(|&b| b == b',').map(atoi_u64).collect();
+            Some((t[..=eq].to_vec(), values?))
+        };
+        match (split(ours), split(other)) {
+            (Some((name, a)), Some((other_name, b)))
+                if name == other_name && a.len() == b.len() =>
+            {
+                out.extend_from_slice(&name);
+                for (j, (x, y)) in a.iter().zip(&b).enumerate() {
+                    if j != 0 {
+                        out.push(b',');
+                    }
+                    push_u64(&mut out, x + y);
+                }
+            }
+            _ => out.extend_from_slice(ours),
+        }
+    }
+    *sum = out;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,35 +419,22 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_argument_is_main_and_first_is_refused() {
-        assert!(parse(b"16 1 5 default depth").is_ok());
-        assert!(parse(b"16 1 5 default depth main").is_ok());
+    fn arguments_past_the_fifth_are_ignored() {
         assert_eq!(
             parse(b"16 1 5 default depth first"),
-            Err(BenchError::StopFirst)
-        );
-        assert_eq!(
-            parse(b"16 1 5 default depth last"),
-            Err(BenchError::UnsupportedStop(b"last"))
-        );
-        let mut bytes = [0u8; 256];
-        let mut out = TextWriter::new(&mut bytes);
-        BenchError::UnsupportedStop(b"last").write_message(&mut out);
-        assert_eq!(
-            out.as_bytes(),
-            b"unsupported stop `last` (supported through the USI bridge: main)"
+            parse(b"16 1 5 default depth")
         );
     }
 
     #[test]
     fn a_default_index_names_one_default_position() {
-        for (i, sfen) in DEFAULT_POSITIONS.iter().enumerate() {
+        for i in 0..DEFAULT_POSITIONS.len() {
             let mut bytes = [0u8; 32];
             let mut arg = TextWriter::new(&mut bytes);
             arg.bytes(b"16 1 5 default:").u64(i as u64).bytes(b" depth");
             assert_eq!(
                 parse(arg.as_bytes()).map(|b| b.source),
-                Ok(Source::DefaultOne(sfen))
+                Ok(Source::DefaultOne(i))
             );
         }
         for bad in [&b"4"[..], b"", b"x", b"-1"] {
@@ -313,26 +470,66 @@ mod tests {
         assert_eq!(t.get(b"nodes"), 150);
     }
 
-    /// The positions are the engine's: its source is read for them.
+    /// The breakdown of two positions, as the engine reports it for each
+    /// search, comes out in the order and form the measurement reads: the
+    /// run's histograms summed, every `iter` line, then each position's lines.
     #[test]
-    #[cfg_attr(miri, ignore)]
-    fn the_default_positions_are_the_engines() {
-        let text = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../yorkie-protocol/src/bench.rs"
-        ))
-        .expect("the engine's bench source");
-        let block = &text[text.find("pub const BENCH_DEFAULT_POSITIONS").unwrap()..];
-        let block = &block[..block.find("\n];").unwrap()];
-        let engine: Vec<&str> = block
-            .split("b\"")
-            .skip(1)
-            .map(|s| &s[..s.find('"').unwrap()])
-            .collect();
-        let ours: Vec<&str> = DEFAULT_POSITIONS
-            .iter()
-            .map(|p| std::str::from_utf8(p).unwrap())
-            .collect();
-        assert_eq!(ours, engine);
+    fn the_breakdown_names_each_position_and_sums_the_run() {
+        let mut b = Breakdown::default();
+        for (index, nodes, hist) in [(2, 30, "1,0"), (3, 12, "4,5")] {
+            b.start(index);
+            b.line(b"posstats nodes=7 st_new=1");
+            b.line(b"duphist buckets depth=1-2,3-5");
+            b.line(format!("duphist st_new depth={hist}").as_bytes());
+            b.line(b"iter worker=0 depth=1 done=1");
+            b.line(b"iter worker=1 depth=1 done=0");
+            b.line(b"nodehist worker=0 nodes=5 ply=5");
+            b.line(b"nodehist worker=1 nodes=2 ply=2");
+            b.finish(9, nodes);
+        }
+        // A search the engine reported nothing for leaves no position.
+        b.start(4);
+        b.finish(1, 1);
+        let mut lines = Vec::new();
+        b.write_lines::<()>(|l| {
+            lines.push(String::from_utf8(l.to_vec()).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            lines,
+            [
+                "duphist buckets depth=1-2,3-5",
+                "duphist st_new depth=5,5",
+                "iter pos=2 worker=0 depth=1 done=1",
+                "iter pos=2 worker=1 depth=1 done=0",
+                "iter pos=3 worker=0 depth=1 done=1",
+                "iter pos=3 worker=1 depth=1 done=0",
+                "posstats pos=2 time_ms=9 bench_nodes=30 nodes=7 st_new=1",
+                "pos=2 duphist buckets depth=1-2,3-5",
+                "pos=2 duphist st_new depth=1,0",
+                "nodehist pos=2 worker=0 nodes=5 ply=5",
+                "nodehist pos=2 worker=1 nodes=2 ply=2",
+                "posstats pos=3 time_ms=9 bench_nodes=12 nodes=7 st_new=1",
+                "pos=3 duphist buckets depth=1-2,3-5",
+                "pos=3 duphist st_new depth=4,5",
+                "nodehist pos=3 worker=0 nodes=5 ply=5",
+                "nodehist pos=3 worker=1 nodes=2 ply=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_engine_without_the_breakdown_prints_none() {
+        let mut b = Breakdown::default();
+        b.start(0);
+        b.finish(5, 100);
+        let mut called = false;
+        b.write_lines::<()>(|_| {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!called);
     }
 }

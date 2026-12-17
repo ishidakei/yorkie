@@ -81,7 +81,7 @@ impl Log {
     }
 
     /// Each line of `text` as a note — for the statistics and PV lines, which
-    /// are rendered as the USI engine renders them.
+    /// are rendered in USI form.
     #[cfg(feature = "verbose1")]
     pub fn notes(&self, text: &[u8]) {
         for line in text.split(|&b| b == b'\n') {

@@ -128,7 +128,7 @@ impl Prng {
     /// A fresh process-entropy seed, mixing the wall clock, an ASLR-varied
     /// stack address, and a process-monotonic counter so two seeds drawn in the
     /// same nanosecond still differ. Dependency-free entropy is sufficient:
-    /// book and `rtime` randomness is not security-sensitive.
+    /// book randomness is not security-sensitive.
     pub fn random_seed() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};

@@ -18,10 +18,9 @@ usage:
   yorkie-usi [--engine PATH]   # speak USI on standard input and output
   yorkie-usi [--engine PATH] --print-engine
                                # print the engine binary's path and exit
-The engine is a `yorkie` binary built with the `csa` feature and with at least
-`verbose1` (with `verbose2` for `go nodes`, `go depth`, `go infinite` and
-`bench`), for example:
-  cargo build --release -p yorkie -F csa,verbose2
+The engine is a `yorkie` binary built with at least `verbose1` (with
+`verbose2` for `go nodes`, `go depth`, `go infinite` and `bench`), for example:
+  cargo build --release -p yorkie -F verbose2
 By default it is the `yorkie` beside this binary; --engine, or the environment
 variable YORKIE_USI_ENGINE, names another.
 environment:
@@ -103,8 +102,8 @@ fn write_refusal(out: &mut impl Write, lead: &[u8], path: &[u8], why: &str) -> i
     out.write_all(b" cannot be driven: ")?;
     out.write_all(why.as_bytes())?;
     out.write_all(
-        b". The engine must be a `yorkie` built with the `csa` feature and at least \
-          `verbose1`, for example `cargo build --release -p yorkie -F csa,verbose2`\n",
+        b". The engine must be a `yorkie` built with at least `verbose1`, for example \
+          `cargo build --release -p yorkie -F verbose2`\n",
     )?;
     out.flush()
 }

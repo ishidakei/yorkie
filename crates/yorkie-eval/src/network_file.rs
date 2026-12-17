@@ -231,8 +231,8 @@ pub fn read_header(path: &Path) -> Result<Header, NnueError> {
 /// ([`REGION_COUNT`] of them); naming one it does not is a compile error.
 ///
 /// The region has to have been filled first, by [`map_shared`] or
-/// [`load_into_region`]; that is `isready`'s job and it finishes before any
-/// search thread exists, so nothing here asks whether it happened.
+/// [`load_into_region`]; that is the engine's readiness step, which finishes
+/// before any search thread exists, so nothing here asks whether it happened.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Region<const SLOT: usize>;
 

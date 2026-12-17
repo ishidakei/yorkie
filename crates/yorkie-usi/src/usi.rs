@@ -1,5 +1,4 @@
-//! The USI commands the bridge reads, parsed the way the engine's own USI
-//! front end parses them: the same commands, the same clauses, and the same
+//! The USI commands the bridge reads: the commands, their clauses, and the
 //! lines refused as unknown.
 
 use yorkie_state::text::{atoi_u32, atoi_u64, split_token};

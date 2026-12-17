@@ -19,8 +19,6 @@
 
 use std::time::Instant;
 
-#[cfg(feature = "verbose2")]
-use crate::book::Prng;
 use crate::params;
 
 /// The raw inputs [`TimeManagement::init`] needs, extracted by the Protocol
@@ -41,14 +39,6 @@ pub struct TimeInput {
     pub inc_us: i64,
     /// `limits.byoyomi[us]` — the side-to-move's byoyomi in ms.
     pub byoyomi_us: i64,
-    /// `limits.movetime` in ms (`0` when not a `go movetime`). `go movetime` and
-    /// `go mate <ms>`, its only two sources, are `verbose2` clauses.
-    #[cfg(feature = "verbose2")]
-    pub movetime: i64,
-    /// `limits.rtime` in ms (`0` when not a `go rtime`). `go rtime` is a
-    /// `verbose2` clause and nothing else seeds it.
-    #[cfg(feature = "verbose2")]
-    pub rtime: i64,
     /// `ply` — the root's game ply (`rootPos.game_ply()`; 1 at the hirate start).
     pub ply: i32,
     /// The instant the `go` arrived (`limits.startTime`), the origin for
@@ -123,32 +113,17 @@ pub struct TimeManagement {
 const _: () = assert!(size_of::<TimeManagement>() == 80);
 
 impl TimeManagement {
-    /// Compute the think-time budget for one `go`. The PRNG draws the decaying
-    /// bump on top of a `go rtime` budget and is consulted nowhere else, so it
-    /// is a parameter only where that clause exists.
-    pub fn init(input: &TimeInput, #[cfg(feature = "verbose2")] prng: &mut Prng) -> TimeManagement {
-        Self::init_with(
-            input,
-            &COMPILED,
-            #[cfg(feature = "verbose2")]
-            prng,
-        )
+    /// Compute the think-time budget for one `go`.
+    pub fn init(input: &TimeInput) -> TimeManagement {
+        Self::init_with(input, &COMPILED)
     }
 
     /// [`Self::init`] against an explicit settings half.
-    fn init_with(
-        input: &TimeInput,
-        settings: &TimeSettings,
-        #[cfg(feature = "verbose2")] prng: &mut Prng,
-    ) -> TimeManagement {
+    fn init_with(input: &TimeInput, settings: &TimeSettings) -> TimeManagement {
         let &TimeInput {
             time_us,
             inc_us,
             byoyomi_us,
-            #[cfg(feature = "verbose2")]
-            movetime,
-            #[cfg(feature = "verbose2")]
-            rtime,
             ply,
             start_time,
         } = input;
@@ -182,32 +157,6 @@ impl TimeManagement {
         let mut remain_time = time_us + byoyomi_us - network_delay2;
         remain_time = remain_time.max(if round_up_to_fullsecond { 100 } else { 1 });
         tm.remain_time = remain_time;
-
-        // `go rtime`: a randomised minimum-think budget, decaying with ply,
-        // used for self-play variety.
-        #[cfg(feature = "verbose2")]
-        if rtime != 0 {
-            let mut r = rtime;
-            if ply != 0 {
-                let bound = (r as f32 * 0.5).min(r as f32 * 10.0 / ply as f32) as i64;
-                r += prng.rand(bound.max(0) as u64) as i64;
-            }
-            tm.remain_time = r;
-            tm.minimum_time = r;
-            tm.optimum_time = r;
-            tm.maximum_time = r;
-            return tm;
-        }
-
-        // `go movetime`: spend exactly the given time.
-        #[cfg(feature = "verbose2")]
-        if movetime != 0 {
-            tm.remain_time = movetime;
-            tm.minimum_time = movetime;
-            tm.optimum_time = movetime;
-            tm.maximum_time = movetime;
-            return tm;
-        }
 
         // Time-forfeit (sudden death): neither increment nor byoyomi.
         let time_forfeit = inc_us == 0 && byoyomi_us == 0;
@@ -388,10 +337,6 @@ mod tests {
             time_us: 0,
             inc_us: 0,
             byoyomi_us: 0,
-            #[cfg(feature = "verbose2")]
-            movetime: 0,
-            #[cfg(feature = "verbose2")]
-            rtime: 0,
             ply: 1,
             start_time: Instant::now(),
         }
@@ -419,28 +364,7 @@ mod tests {
     /// answers a setting is a property of the arithmetic, not of the one value
     /// this binary happens to carry.
     fn init_settings(input: &TimeInput, settings: &TimeSettings) -> TimeManagement {
-        #[cfg(feature = "verbose2")]
-        let mut prng = Prng::new(1);
-        TimeManagement::init_with(
-            input,
-            settings,
-            #[cfg(feature = "verbose2")]
-            &mut prng,
-        )
-    }
-
-    /// `go movetime` exists only from `verbose2` up, so the budget it pins does
-    /// too.
-    #[cfg(feature = "verbose2")]
-    #[test]
-    fn movetime_sets_all_three_to_movetime() {
-        let tm = init(&TimeInput {
-            movetime: 3000,
-            ..base()
-        });
-        assert_eq!(tm.minimum(), 3000);
-        assert_eq!(tm.optimum(), 3000);
-        assert_eq!(tm.maximum(), 3000);
+        TimeManagement::init_with(input, settings)
     }
 
     #[test]
@@ -638,37 +562,6 @@ mod tests {
         // optimum doubles (t1.min(remain) * 200/100), maximum unchanged.
         assert_eq!(slow.optimum(), baseline.optimum() * 2);
         assert_eq!(slow.maximum(), baseline.maximum());
-    }
-
-    /// `go rtime` exists only from `verbose2` up, so the budget it draws does
-    /// too.
-    #[cfg(feature = "verbose2")]
-    #[test]
-    fn rtime_result_within_bounds() {
-        // rtime r plus a decaying random increment in [0, min(r/2, r*10/ply)).
-        // ply 40 -> bound = min = 1000, so result in [4000, 5000).
-        let r: i64 = 4000;
-        let ply = 40;
-        for seed in 1..50u64 {
-            let mut prng = Prng::new(seed);
-            let tm = TimeManagement::init(
-                &TimeInput {
-                    rtime: r,
-                    ply,
-                    ..base()
-                },
-                &mut prng,
-            );
-            assert!(
-                tm.optimum() >= r && tm.optimum() < r + 1000,
-                "rtime out of bounds: {} not in [{}, {})",
-                tm.optimum(),
-                r,
-                r + 1000
-            );
-            assert_eq!(tm.minimum(), tm.optimum());
-            assert_eq!(tm.maximum(), tm.optimum());
-        }
     }
 
     /// A 3-minute (black) / 10-minute (white) clock with a 2-second increment
@@ -931,7 +824,7 @@ mod tests {
     /// The allocation with the reference's literals written in, where the
     /// engine reads its time parameters: what [`TimeManagement::init_with`]
     /// gives at the parameters' defaults, for a clock, the move-number terms
-    /// and the settings, outside `go movetime` and `go rtime`.
+    /// and the settings.
     fn literal_budget(input: &TimeInput, s: &TimeSettings) -> (i64, i64, i64) {
         let (time_us, inc_us, byoyomi_us, ply) =
             (input.time_us, input.inc_us, input.byoyomi_us, input.ply);

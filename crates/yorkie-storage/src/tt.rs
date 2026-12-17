@@ -1264,7 +1264,7 @@ impl TranspositionTable {
 
     /// Zero every entry and reset the generation (`TranspositionTable::clear`).
     ///
-    /// Runs over the whole table, which is what `usinewgame` asks for; there is
+    /// Runs over the whole table, which is what a new game asks for; there is
     /// no smaller region to clear, since the size is fixed for the process.
     pub fn clear(&self) {
         GENERATION8.store(0, REL);

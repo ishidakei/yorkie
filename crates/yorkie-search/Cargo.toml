@@ -101,24 +101,7 @@ yorkie-eval = { path = "../yorkie-eval", features = ["source-network"] }
 # parameter costs what the literal would. The engine never calls the module, and
 # no other build has it. Off by default.
 #
-# `csa` is the Protocol layer's feature of the same name, propagated down: the
-# build is the CSA client rather than the USI engine. A build speaks one
-# protocol, so the main worker's PV sink is one concrete type per build. Without
-# this feature, it writes each `verbose2` PV line to standard output; with it,
-# to the client's log (the `csa_log` module, which lives here for that reason)
-# and keeps the last first line for the comment on the client's move. Off by
-# default.
-#
-# `capture` adds a USI sink that keeps its PV lines in memory rather than
-# writing them, and hands them back once the search is over, so that the tests
-# of this crate's dependents can put them in a session's transcript with the
-# rest of its lines. Those tests turn it on through their dev-dependencies;
-# nothing a release build compiles turns it on, and a build that has it still
-# writes where the protocol says unless a test asks the sink to keep its lines.
-# This crate's own tests reach the same sink without it. Off by default.
 [features]
-capture = []
-csa = []
 lazy-smp-defer = []
 param-probes = []
 lazy-smp-spread = []

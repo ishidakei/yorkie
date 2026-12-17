@@ -1,9 +1,8 @@
 //! The CSA client against a server on the same machine that drives searches: the
 //! game summary asks for a search limit (`Yorkie_Search_Limit`) and for the
 //! search to be reported over the connection as it runs
-//! (`Yorkie_Search_Report`). The test is the server; the client is the one a
-//! `csa` build runs, in this process, searching with the synthetic all-zero
-//! network.
+//! (`Yorkie_Search_Report`). The test is the server; the client runs in this
+//! process, searching with the synthetic all-zero network.
 //!
 //! One process plays three games on one connection:
 //!
@@ -17,7 +16,6 @@
 //!
 //! Gated on `verbose2`, the build that has the limits.
 
-#![cfg(feature = "csa")]
 #![cfg(feature = "verbose2")]
 
 #[path = "common/network.rs"]
@@ -72,8 +70,14 @@ impl Server {
 }
 
 /// The summary of game `id`, Black to move and played by the client, with
-/// `top` among its top-level keys and `moves` after the position.
+/// `top` among its top-level keys and `moves` after the position. Its move
+/// limit is the build's, which the client plays as is (it refuses a game with
+/// none where the build has one).
 fn summary(id: &str, top: &str, moves: &str) -> String {
+    let max_moves = match yorkie_protocol::config::MAX_MOVES_TO_DRAW {
+        0 => String::new(),
+        n => format!("Max_Moves:{n}\n"),
+    };
     format!(
         "BEGIN Game_Summary\n\
          Protocol_Version:1.2\n\
@@ -84,6 +88,7 @@ fn summary(id: &str, top: &str, moves: &str) -> String {
          Name-:server\n\
          Your_Turn:+\n\
          To_Move:+\n\
+         {max_moves}\
          {top}\
          BEGIN Time\n\
          Time_Unit:1msec\n\
@@ -196,8 +201,11 @@ fn a_local_server_drives_limited_searches_and_sees_them_reported_as_they_run() {
         .filter(|l| l.starts_with("info depth "))
         .map(|l| l.split(' ').nth(2).expect("a depth"))
         .collect();
+    // A build with a configured node ceiling keeps it under a depth limit, and
+    // may stop before the third iteration completes.
+    let ceiling = yorkie_protocol::config::NODES_LIMIT != 0;
     assert!(
-        depths.contains(&"1") && depths.contains(&"3"),
+        depths.contains(&"1") && (ceiling || depths.contains(&"3")),
         "{reported:#?}"
     );
     assert!(!depths.contains(&"4"), "{reported:#?}");

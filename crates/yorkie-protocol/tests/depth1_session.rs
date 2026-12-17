@@ -1,10 +1,11 @@
 //! Session-level depth-1 parity test against the real network.
 //!
-//! Drives a full USI session in-process — `usi` → `isready` →
-//! `position startpos` → `go depth 1` — and asserts the emitted `bestmove`,
-//! `score` and `nodes` match the reference-captured fixture as one inseparable
-//! set: the `(nodes & 14)` root tie-break means a single-node drift can cascade
-//! into a different score and a flipped bestmove.
+//! The CSA client in this process plays a game from the initial position under
+//! a depth-1 search limit against the test server, which reads its search
+//! report and its move (`common::server`). The `bestmove`, `score` and `nodes`
+//! must match the reference-captured fixture as one inseparable set: the
+//! `(nodes & 14)` root tie-break means a single-node drift can cascade into a
+//! different score and a flipped bestmove.
 //!
 //! `EvalDir` is a compile-time constant, so the real network is reached by
 //! entering a fixture root whose `<EvalDir>` links to it.
@@ -13,18 +14,16 @@
 //! prints a notice and passes. The fixture is a single-PV capture, so the test
 //! also skips itself in a build whose compiled-in `MultiPV` is not 1.
 //!
-//! Gated on `verbose2`: these sessions drive analysis-only `go` clauses, which
-//! a build without that feature refuses rather than reinterprets, and the
-//! assertions read a search `info` line.
+//! Gated on `verbose2`: a search limit is what a build without that feature
+//! refuses, and the assertions read a search `info` line.
 
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;
 
 use std::path::PathBuf;
 
+use common::server::{Limit, TestServer};
 use common::stage_engine_eval_root;
 use serde::Deserialize;
 
@@ -95,18 +94,10 @@ fn depth1_session_matches_reference_startpos_fixture() {
     let raw = std::fs::read_to_string(fixture_path()).expect("read startpos fixture");
     let fixture: Fixture = serde_json::from_str(&raw).expect("parse startpos fixture");
 
-    let out = common::drive(
-        "usi\n\
-         isready\n\
-         position startpos\n\
-         go depth 1\n\
-         quit\n",
-    );
-
-    assert!(
-        out.contains("readyok\n"),
-        "real network must load (readyok), got:\n{out}"
-    );
+    let mut server = TestServer::start_default();
+    server.position("startpos");
+    let out = server.search_limited(Limit::Depth(1));
+    server.finish();
 
     // The reply line is the move and nothing after it.
     let bestmove_line = out

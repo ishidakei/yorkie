@@ -18,13 +18,10 @@ pub mod causes;
 #[cfg(feature = "dupstats")]
 pub mod channels;
 mod config;
-// The CSA client's log, which the main worker's PV lines are written to in a
-// `csa` build: only that build.
-#[cfg(feature = "csa")]
+// The CSA client's log, which the main worker's PV lines are written to.
 pub mod csa_log;
 // The CSA client's connection, which the main worker's PV lines are sent over
-// in a game that asks for its search to be reported: only a `csa` build.
-#[cfg(feature = "csa")]
+// in a game that asks for its search to be reported.
 pub mod csa_wire;
 // Parallel workers putting off a move another worker is searching: only a
 // build that asks for it, through the config or the feature.
@@ -91,8 +88,6 @@ pub use qsearch::{
 #[cfg(feature = "random")]
 pub use qsearch::{new_game_seed, noise};
 // The PV-output surface: only a build that prints a search `info` line has it.
-#[cfg(all(feature = "verbose2", not(feature = "csa")))]
-pub use pv_sink::PvOut;
 #[cfg(feature = "verbose2")]
 pub use pv_sink::{INFO_BYTES, PvSink, VALUE_DECISIVE, write_pv_info, write_score};
 #[cfg(feature = "verbose2")]

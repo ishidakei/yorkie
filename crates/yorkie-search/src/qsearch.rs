@@ -870,18 +870,6 @@ const _: () = assert!(size_of::<Option<NonZeroU64>>() == 8);
 pub struct TimeControl {
     /// The reference `TimeManagement` for this `go`.
     pub tm: TimeManagement,
-    /// `limits.use_time_management()`: true only for a real clock / `go rtime`,
-    /// i.e. not `movetime` / `depth` / `nodes` / `infinite` / `mate`. Gates the
-    /// dynamic optimum-time block and the `maximum()` stop. The five shapes it
-    /// excludes all need `verbose2`, so without that feature every `go` is
-    /// clock-managed and the classification does not exist.
-    #[cfg(feature = "verbose2")]
-    pub use_time_management: bool,
-    /// `limits.movetime` in ms (`Some` only for `go movetime`): `check_time` stops
-    /// the search once `elapsed >= movetime`. `go movetime` and `go mate <ms>`,
-    /// its only two sources, are `verbose2` clauses.
-    #[cfg(feature = "verbose2")]
-    pub movetime: Option<i64>,
     /// `main_manager()->bestPreviousScore` — the previous `go`'s reported score
     /// (`VALUE_INFINITE` for the first move of a game), used to seed
     /// `iterValue`.
@@ -957,10 +945,6 @@ pub struct QSearch<N: NetworkParams> {
     /// starts.
     #[cfg(feature = "dupstats")]
     search_start: Option<Instant>,
-    /// The latch that ends a measurement search at the first worker to
-    /// finish; `None` for every other search.
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    first_finish: Option<&'static crate::timeline::FirstFinish>,
     /// This worker's move-order spread: its duplicate count and the moves each
     /// ply has pulled out of its order without searching them yet.
     #[cfg(lazy_smp_spread)]
@@ -1117,14 +1101,6 @@ pub struct QSearch<N: NetworkParams> {
     /// snapshot. The driver installs it per `go` via
     /// [`Self::set_entering_king`].
     entering_king: EnteringKingConfig,
-    /// `go mate` mode (`limits.mate != 0`). When set, the iterative-deepening
-    /// early mate/mated break is disabled (the search keeps proving within its
-    /// time budget) and the mate-found stop rule is armed so a proven mate
-    /// terminates promptly. `false` on every non-mate `go`, so the parity path
-    /// is unchanged. Set per `go` via [`Self::set_mate_mode`]. Only a `verbose2`
-    /// build can parse the clause that sets it.
-    #[cfg(feature = "verbose2")]
-    mate_mode: bool,
     /// The reference `callsCnt` down-counter: `check_time` fires its real check
     /// once this reaches zero, then reloads it (see [`CHECK_INTERVAL`]).
     calls_cnt: i32,
@@ -1682,8 +1658,6 @@ impl<N: NetworkParams> QSearch<N> {
             channels: Box::default(),
             #[cfg(feature = "dupstats")]
             search_start: None,
-            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-            first_finish: None,
             #[cfg(lazy_smp_spread)]
             // Alone until a pool says otherwise (`set_best_move_tally`).
             spread: crate::spread::Spread::new(STACK_LEN, crate::config::LAZY_SMP_SPREAD, 1),
@@ -1723,8 +1697,6 @@ impl<N: NetworkParams> QSearch<N> {
             previous_pvs: Vec::new(),
             control: SearchControl::default(),
             entering_king: EnteringKingConfig::default(),
-            #[cfg(feature = "verbose2")]
-            mate_mode: false,
             calls_cnt: CHECK_INTERVAL,
             stopped: false,
             completed_depth: 0,
@@ -1939,15 +1911,6 @@ impl<N: NetworkParams> QSearch<N> {
         self.random_seed = seed;
     }
 
-    /// Install `go mate` mode for this `go`: disables the
-    /// iterative-deepening early mate/mated break and arms the mate-found stop
-    /// rule. Every worker gets the same flag; `false` (the default) leaves the
-    /// iterative-deepening loop bit-identical to the parity path.
-    #[cfg(feature = "verbose2")]
-    pub fn set_mate_mode(&mut self, mate: bool) {
-        self.mate_mode = mate;
-    }
-
     /// Seat this search as worker `worker` of a pool of `workers` in the
     /// Lazy-SMP shared node counters ([`NODE_TALLY`]), whose first `workers`
     /// slots are the pool's. Each `check_time` checkpoint publishes
@@ -2153,8 +2116,8 @@ impl<N: NetworkParams> QSearch<N> {
 
     /// The reference `SearchManager::check_time`: count down and, once per
     /// [`Self::calls_reset`] calls, consult the stop flag, then — only once the
-    /// first iteration has completed — the `movetime`, node and `search_end`
-    /// stops, or set `search_end` from `maximum()` under time management.
+    /// first iteration has completed — the node and `search_end` stops, or set
+    /// `search_end` from `maximum()`.
     fn check_time(&mut self) {
         if self.stopped {
             return;
@@ -2192,7 +2155,7 @@ impl<N: NetworkParams> QSearch<N> {
             return;
         }
 
-        // 3./4. movetime elapsed or node ceiling reached ⇒ stop immediately.
+        // 4. node ceiling reached ⇒ stop immediately.
         #[cfg(feature = "verbose2")]
         if let Some(limit) = self.control.node_limit
             && self.counted_nodes() >= limit.get()
@@ -2205,13 +2168,6 @@ impl<N: NetworkParams> QSearch<N> {
         };
         let now = Instant::now();
         let elapsed = tc.tm.elapsed_from(now);
-        #[cfg(feature = "verbose2")]
-        if let Some(movetime) = tc.movetime
-            && elapsed >= movetime
-        {
-            self.request_abort();
-            return;
-        }
         // 5. the TimeManagement-decided end time has arrived ⇒ stop immediately.
         if tc.tm.search_end != 0 {
             if tc.tm.search_end <= elapsed {
@@ -2220,16 +2176,11 @@ impl<N: NetworkParams> QSearch<N> {
             return;
         }
         // 1./2. the maximum think time is exceeded ⇒ round up to a whole second
-        // via set_search_end rather than stopping now. Every `go` a build
-        // without `verbose2` accepts is clock-managed, so there the budget alone
-        // decides. The budget is measured in credited time; the end time it
-        // fixes is real.
+        // via set_search_end rather than stopping now. A search with a
+        // `TimeControl` is one on the clock. The budget is measured in credited
+        // time; the end time it fixes is real.
         let credited = tc.tm.credited_elapsed_from(now);
-        #[cfg(feature = "verbose2")]
-        let past_budget = tc.use_time_management && credited > tc.tm.maximum();
-        #[cfg(not(feature = "verbose2"))]
-        let past_budget = credited > tc.tm.maximum();
-        if past_budget {
+        if credited > tc.tm.maximum() {
             self.control
                 .time
                 .as_mut()
@@ -2593,13 +2544,6 @@ impl<N: NetworkParams> QSearch<N> {
     #[cfg(feature = "dupstats")]
     pub fn set_search_start(&mut self, start: Instant) {
         self.search_start = Some(start);
-    }
-
-    /// End the search when the first of its workers finishes, through `latch`,
-    /// which every worker of the search is handed.
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    pub fn set_first_finish(&mut self, latch: &'static crate::timeline::FirstFinish) {
-        self.first_finish = Some(latch);
     }
 
     /// Who had stored the root of `pos` at `depth` or deeper, read before an
@@ -3783,13 +3727,8 @@ impl<N: NetworkParams> QSearch<N> {
 
             // Early mate / mated termination: stop once the search depth
             // outruns 2.5× the mate distance. Suppressed for MultiPV > 1, where
-            // one PV finding a mate must not stop the others, and under `go
-            // mate`, where the search keeps proving within its time budget.
-            #[cfg(feature = "verbose2")]
-            let break_on_mate = multi_pv == 1 && !self.mate_mode;
-            #[cfg(not(feature = "verbose2"))]
-            let break_on_mate = true;
-            if break_on_mate {
+            // one PV finding a mate must not stop the others.
+            if single_line {
                 if iter_best_value >= VALUE_TB_WIN_IN_MAX_PLY
                     && (VALUE_MATE - iter_best_value + 2) * 5 / 2 < root_depth
                 {
@@ -3802,30 +3741,11 @@ impl<N: NetworkParams> QSearch<N> {
                 }
             }
 
-            // The reference keeps its mate-found stop under `#if STOCKFISH`,
-            // deferring mate proofs to a separate engine. This port has none,
-            // so without this branch a bare `go mate` would hang. In USI
-            // `limits.mate` is a millisecond budget, so the reference's
-            // `VALUE_MATE - score <= 2 * limits.mate` distance bound is
-            // degenerate and reduces to stopping on a decisive score.
-            #[cfg(feature = "verbose2")]
-            if self.mate_mode && (is_win(iter_best_value) || is_loss(iter_best_value)) {
-                break;
-            }
-
             self.fold_best_move_changes(&mut tot_best_move_changes);
 
             // Whether there is time for another iteration. Only the main
-            // worker under active time management, and only until the end time
-            // is fixed. Without `verbose2` a `TimeControl` is only ever the
-            // active kind, so holding one is the whole condition.
-            #[cfg(feature = "verbose2")]
-            let time_managed = self
-                .control
-                .time
-                .as_ref()
-                .is_some_and(|tc| tc.use_time_management && tc.tm.search_end == 0);
-            #[cfg(not(feature = "verbose2"))]
+            // worker on the clock (the one holding a `TimeControl`), and only
+            // until the end time is fixed.
             let time_managed = self
                 .control
                 .time
@@ -3911,17 +3831,6 @@ impl<N: NetworkParams> QSearch<N> {
 
             iter_value[iter_idx] = root_moves[0].score;
             iter_idx = (iter_idx + 1) & 3;
-        }
-
-        // A worker that ran its deepening to its end, in a search that ends at
-        // the first worker to finish: the first one stops the others.
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-        if !self.stopped
-            && let Some(latch) = self.first_finish
-            && latch.finish(usize::from(self.dup_worker))
-            && let Some(stop) = self.control.stop
-        {
-            stop.store(true, Ordering::Relaxed);
         }
 
         #[cfg(feature = "dupstats")]

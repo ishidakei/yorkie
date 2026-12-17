@@ -6,8 +6,8 @@
 //!
 //! - `isready` starts the client and answers `readyok` once it has logged in
 //!   and has shown it can report its search (and whether it takes a search
-//!   limit). While it starts, a bare line goes out every 5 seconds, as the
-//!   engine's own USI front end sends them.
+//!   limit). While it starts, a bare line goes out every 5 seconds, so that a
+//!   host waiting on a slow start does not take the engine for hung.
 //! - A `go` with clocks plays one move of a CSA game. The first such `go`
 //!   after `usinewgame` offers the game: the summary states the position with
 //!   its moves, both clocks as `Time_Unit:1msec` totals, the increments and the
@@ -21,7 +21,7 @@
 //! - `go nodes`, `go depth`, `go infinite` and a `go` with no clause each play
 //!   a game of one move under the summary's search limit, which the bridge
 //!   ends once the move is in. After `go infinite` the move is held until
-//!   `stop`, as the engine holds it.
+//!   `stop`, as USI requires of `go infinite`.
 //! - `stop` answers `bestmove` with the first move of the last principal
 //!   variation the client reported (`resign` when there was none) and ends the
 //!   game.
@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use yorkie_state::{Color, Move, SfenBuf, TextWriter, format_sfen, parse_csa_move, write_usi_move};
 
-use crate::bench::{self, Totals};
+use crate::bench::{self, BREAKDOWN_LEAD, Breakdown, Totals};
 use crate::child;
 use crate::clock::{Clocks, GoClock};
 use crate::game::{Game, PositionReader, Refusal, Terms, write_move, write_summary};
@@ -171,7 +171,7 @@ pub struct Bridge {
     answer: Answer,
     /// The engine takes a search limit (`verbose2` and up).
     limits: bool,
-    /// The move limit to state: the engine's own.
+    /// The move limit to state: the one the engine is built with.
     max_moves: Option<u64>,
     positions: PositionReader,
     bench_positions: PositionReader,
@@ -191,6 +191,8 @@ pub struct Bridge {
     held_len: usize,
     /// The statistics lines of a `bench` run, while one runs.
     totals: Option<Totals>,
+    /// The breakdown lines of a `bench` run, while one runs.
+    breakdown: Option<Breakdown>,
     shutting_down: bool,
     send_buf: Vec<u8>,
 }
@@ -236,6 +238,7 @@ impl Bridge {
             held: [0; MOVE_TEXT],
             held_len: 0,
             totals: None,
+            breakdown: None,
             shutting_down: false,
             send_buf: Vec::with_capacity(64 * 1024),
         })
@@ -324,8 +327,8 @@ impl Bridge {
 
     /// Wait for whatever is ready first, at most `timeout`, and handle it. The
     /// host's input is read only when `input` is set: a command being handled
-    /// waits for the client without reading the next one, as the engine's own
-    /// front end does.
+    /// waits for the client without reading the next one, so commands are
+    /// handled in the order the host sent them.
     fn pump(&mut self, input: bool, timeout: Option<Duration>) -> Result<()> {
         let mut fds = [libc::pollfd {
             fd: -1,
@@ -602,8 +605,15 @@ impl Bridge {
     }
 
     /// A line the client reported: printed as it is, and kept from where a
-    /// later answer needs it.
+    /// later answer needs it. A breakdown line is kept for the `bench` run it
+    /// belongs to and printed at its end, and dropped outside one.
     fn report(&mut self, text: &[u8]) -> Result<()> {
+        if let Some(line) = text.strip_prefix(BREAKDOWN_LEAD) {
+            if let Some(breakdown) = &mut self.breakdown {
+                breakdown.line(line);
+            }
+            return Ok(());
+        }
         self.print(&[text])?;
         if text.starts_with(b"info string stats") {
             if let Some(totals) = &mut self.totals {
@@ -797,9 +807,9 @@ impl Bridge {
     /// from the next bench position: the connection is closed with the game
     /// under way, and once the client has logged in again the same game is
     /// offered from that position. The client takes a game given back as the
-    /// one it was playing and keeps its table and its histories, as the
-    /// engine's own `bench` keeps them from one position to the next; a new
-    /// game would clear them. Whether the client agreed.
+    /// one it was playing and keeps its table and its histories from one
+    /// position to the next; a new game would clear them. Whether the client
+    /// agreed.
     fn resume_bench_game(&mut self, limit: Limit) -> Result<bool> {
         self.game = None;
         self.reporting = false;
@@ -1100,11 +1110,16 @@ impl Bridge {
             }
         };
         let mut sfens: Vec<Vec<u8>> = Vec::new();
+        // The index the breakdown gives the first position.
+        let mut first_index = 0u64;
         match config.source {
             bench::Source::Default => {
                 sfens.extend(bench::DEFAULT_POSITIONS.iter().map(|s| s.to_vec()));
             }
-            bench::Source::DefaultOne(sfen) => sfens.push(sfen.to_vec()),
+            bench::Source::DefaultOne(i) => {
+                sfens.push(bench::DEFAULT_POSITIONS[i].to_vec());
+                first_index = i as u64;
+            }
             bench::Source::Current => {
                 let mut buf = SfenBuf::new();
                 sfens.push(format_sfen(&self.positions.current().pos, &mut buf).to_vec());
@@ -1147,13 +1162,14 @@ impl Bridge {
             b"` is not used; the engine runs on the workers it was built with",
         ])?;
         self.end_game()?;
-        // The engine's own `bench` clears its table once, before its clock
-        // starts; here that is at the first position's offer, which the client
-        // clears for before it agrees.
+        // A `bench` clears the table once, before its clock starts: at the
+        // first position's offer, which the client clears for before it
+        // agrees.
         let mut start: Option<Instant> = None;
         self.totals = Some(Totals::default());
+        self.breakdown = Some(Breakdown::default());
         let mut positions = 0u64;
-        for sfen in &sfens {
+        for (index, sfen) in sfens.iter().enumerate() {
             let fields: Vec<&[u8]> = yorkie_state::text::tokens(sfen).collect();
             let start_pos = match fields[..] {
                 [board, side, hands, ply] => Start::Sfen([board, side, hands, ply]),
@@ -1184,11 +1200,21 @@ impl Bridge {
                 continue;
             }
             start.get_or_insert_with(Instant::now);
+            let searched = Instant::now();
+            let nodes_before = self.totals.as_ref().map_or(0, |t| t.get(b"nodes"));
+            if let Some(breakdown) = &mut self.breakdown {
+                breakdown.start(first_index + index as u64);
+            }
             self.begin(Kind::Bench, None)?;
             self.wait_until(false, |b| b.owed == Owed::Nothing)?;
+            let nodes = self.totals.as_ref().map_or(0, |t| t.get(b"nodes")) - nodes_before;
+            if let Some(breakdown) = &mut self.breakdown {
+                breakdown.finish(searched.elapsed().as_millis() as u64, nodes);
+            }
         }
         self.end_game()?;
         let totals = self.totals.take().unwrap_or_default();
+        let breakdown = self.breakdown.take().unwrap_or_default();
         let nodes = totals.get(b"nodes");
         let time_ms = start.map_or(0, |t| t.elapsed().as_millis() as u64) + 1;
         let mut bytes = [0u8; 256];
@@ -1209,7 +1235,7 @@ impl Bridge {
             let len = out.len();
             self.print(&[&bytes[..len]])?;
         }
-        Ok(())
+        breakdown.write_lines(|line| self.info_string(&[line]))
     }
 
     // --- The end.

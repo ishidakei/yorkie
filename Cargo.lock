@@ -803,6 +803,7 @@ dependencies = [
  "yorkie-search",
  "yorkie-state",
  "yorkie-storage",
+ "yorkie-usi",
 ]
 
 [[package]]

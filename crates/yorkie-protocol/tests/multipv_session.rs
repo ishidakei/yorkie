@@ -1,28 +1,24 @@
-//! Driver-level session tests for the MultiPV + PV-output group: the real
-//! MultiPV loop, the PV-output path, and `ConsiderationMode`.
+//! Session tests for the MultiPV + PV-output group: the real MultiPV loop, the
+//! PV-output path, and `ConsiderationMode`.
 //!
-//! Each test drives a full `usi → isready → position → go` session in-process
-//! against a synthetic all-zero network staged at the compiled-in `EvalDir`, so
-//! they are hermetic. They wait for the `bestmove` before quitting: a MultiPV
-//! search runs many root searches per iteration, and `quit` sets the stop flag,
-//! so quitting early would abort it mid-iteration.
+//! The CSA client in this process plays each search as a game the test server
+//! (`common::server`) offers under a depth limit, against a synthetic all-zero
+//! network staged at the compiled-in `EvalDir`, so the tests are hermetic.
 //!
 //! `MultiPV`, `PvInterval` and `ConsiderationMode` are compile-time constants, so
 //! each test asserts what the value it was *built* with implies and skips itself
 //! when that value has nothing to show.
 //!
-//! Gated on `verbose2`: these sessions drive analysis-only `go` clauses, which
-//! a build without that feature refuses rather than reinterprets, and MultiPV is
-//! observed through the `info … multipv <i>` lines, which only a `verbose2`
-//! build emits.
+//! Gated on `verbose2`: a search limit is what a build without that feature
+//! refuses, and MultiPV is observed through the `info … multipv <i>` lines of
+//! the search report, which only a `verbose2` build emits.
 
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
 #![cfg(feature = "verbose2")]
 
 mod common;
 
-use common::{StreamHarness, bestmove_lines, legal, parse, stage_configured_eval_dir};
+use common::server::{Limit, TestServer};
+use common::{bestmove_lines, legal, parse, stage_configured_eval_dir};
 use yorkie_protocol::config;
 mod text_str;
 
@@ -36,7 +32,7 @@ use text_str::parse_usi_move;
 /// tree: an opening position searched several PVs wide can spend a ceiling's
 /// worth of nodes on one iteration under one seed and reach the requested depth
 /// under the next, so an assertion about a completed iteration would hold or not
-/// by luck of the draw. A `go depth 4` from this position stays under two
+/// by luck of the draw. A search to depth 4 from this position stays under two
 /// thousand nodes whatever the seed, which is inside every ceiling the suite
 /// builds with, so every iteration a test asks for is one the search completed.
 const FEW_LEGAL_MOVES: &str = "4k4/4p4/9/9/9/9/9/4P4/4K4 b - 1";
@@ -44,26 +40,16 @@ const FEW_LEGAL_MOVES: &str = "4k4/4p4/9/9/9/9/9/4P4/4K4 b - 1";
 /// checking gold on 5b (every other escape square is covered by that gold).
 const ONE_LEGAL_MOVE: &str = "4k4/4G4/9/9/9/9/9/9/4K4 w - 1";
 
-/// Stage the synthetic network, drive `position` + `go` on a stream harness, and
-/// wait for the `bestmove` so the search fully completes before `quit`. Returns
-/// the transcript.
-fn run_session(position: &str, go: &str) -> String {
+/// Stage the synthetic network, start a client, and play one game from
+/// `position` (the arguments of a USI `position` command) searched to `depth`.
+/// Returns the transcript.
+fn run_session(position: &str, depth: u32) -> String {
     stage_configured_eval_dir();
-    let h = StreamHarness::start();
-    h.send("usi");
-    h.send("isready");
-    assert!(
-        h.wait_until(30_000, |o| o.contains("readyok")),
-        "network must load and ack readyok"
-    );
-    h.send(position);
-    h.send(go);
-    assert!(
-        h.wait_until(30_000, |o| bestmove_lines(o).len() == 1),
-        "search `{go}` must finish (one bestmove):\n{}",
-        h.output()
-    );
-    h.quit_join()
+    let mut server = TestServer::start_default();
+    server.position(position);
+    let out = server.search_limited(Limit::Depth(depth));
+    server.finish();
+    out
 }
 
 /// The `multipv` index of an `info` line, if present.
@@ -134,6 +120,10 @@ fn last_multipv_block(out: &str) -> Vec<&str> {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn the_configured_multipv_emits_that_many_ranked_lines_per_iteration() {
+    if !common::in_own_process("the_configured_multipv_emits_that_many_ranked_lines_per_iteration")
+    {
+        return;
+    }
     let _session = common::serial_session();
     let want = config::MULTI_PV as usize;
     if want < 2 {
@@ -145,7 +135,7 @@ fn the_configured_multipv_emits_that_many_ranked_lines_per_iteration() {
         "the fixture must have at least MultiPV legal moves"
     );
 
-    let out = run_session(&format!("position sfen {FEW_LEGAL_MOVES}"), "go depth 3");
+    let out = run_session(&format!("sfen {FEW_LEGAL_MOVES}"), 3);
 
     // The last completed iteration emits exactly `want` ranked lines.
     let block = last_multipv_block(&out);
@@ -191,6 +181,9 @@ fn the_configured_multipv_emits_that_many_ranked_lines_per_iteration() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn multipv_clamps_to_the_legal_move_count() {
+    if !common::in_own_process("multipv_clamps_to_the_legal_move_count") {
+        return;
+    }
     let _session = common::serial_session();
     if config::MULTI_PV < 2 {
         eprintln!("skipped: this build compiled in MultiPV 1, which cannot exceed a move count");
@@ -201,7 +194,7 @@ fn multipv_clamps_to_the_legal_move_count() {
     assert_eq!(moves.len(), 1, "fixture must have exactly one legal move");
 
     // MultiPV above the legal-move count clamps to the legal-move count.
-    let out = run_session(&format!("position sfen {ONE_LEGAL_MOVE}"), "go depth 2");
+    let out = run_session(&format!("sfen {ONE_LEGAL_MOVE}"), 2);
     let block = last_multipv_block(&out);
     assert_eq!(
         block.len(),
@@ -219,12 +212,15 @@ fn multipv_clamps_to_the_legal_move_count() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn an_unthrottled_pv_interval_prints_every_iteration() {
+    if !common::in_own_process("an_unthrottled_pv_interval_prints_every_iteration") {
+        return;
+    }
     let _session = common::serial_session();
     if config::PV_INTERVAL != 0 {
         eprintln!("skipped: this build throttles the PV, so which iterations print is timing");
         return;
     }
-    let out = run_session(&format!("position sfen {FEW_LEGAL_MOVES}"), "go depth 3");
+    let out = run_session(&format!("sfen {FEW_LEGAL_MOVES}"), 3);
     for d in 1..=3 {
         assert!(
             out.lines()
@@ -237,13 +233,16 @@ fn an_unthrottled_pv_interval_prints_every_iteration() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_final_pv_always_precedes_bestmove() {
+    if !common::in_own_process("a_final_pv_always_precedes_bestmove") {
+        return;
+    }
     let _session = common::serial_session();
     // Which line carries the final PV depends on the compiled-in `MultiPV`: a
     // single-PV build emits one line per iteration, so the last one before
     // `bestmove` is it, but a `MultiPV N` iteration ends on its `multipv N`
     // line while the bestmove comes from the ranked-first `multipv 1`.
     let ranked = config::MULTI_PV >= 2;
-    let out = run_session(&format!("position sfen {FEW_LEGAL_MOVES}"), "go depth 3");
+    let out = run_session(&format!("sfen {FEW_LEGAL_MOVES}"), 3);
 
     let bm_pos = out
         .find("\nbestmove ")
@@ -274,6 +273,9 @@ fn a_final_pv_always_precedes_bestmove() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn a_consideration_mode_pv_replays_as_a_legal_sequence() {
+    if !common::in_own_process("a_consideration_mode_pv_replays_as_a_legal_sequence") {
+        return;
+    }
     let _session = common::serial_session();
     if !config::CONSIDERATION_MODE {
         eprintln!("skipped: this build did not compile ConsiderationMode in");
@@ -282,7 +284,7 @@ fn a_consideration_mode_pv_replays_as_a_legal_sequence() {
 
     // ConsiderationMode forces the interval to 0 internally, so per-iteration PVs
     // are emitted; the PV is collected from the transposition table.
-    let out = run_session(&format!("position sfen {FEW_LEGAL_MOVES}"), "go depth 4");
+    let out = run_session(&format!("sfen {FEW_LEGAL_MOVES}"), 4);
 
     let bms = bestmove_lines(&out);
     assert_eq!(

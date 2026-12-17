@@ -1,21 +1,16 @@
 //! Where the main worker's PV lines go while it searches, and how one is
 //! rendered.
 //!
-//! A build speaks one protocol, so it has one place for those lines, and
-//! [`PvSink`] is that one concrete type; the search calls it directly, with no
-//! trait object and no type parameter:
+//! The engine is a client of the CSA server protocol, so it has one place for
+//! those lines, and [`PvSink`] is that one concrete type; the search calls it
+//! directly, with no trait object and no type parameter. It writes each line as
+//! a note to the client's log (the `csa_log` module); in a game whose summary
+//! asks for the search to be reported, it also sends the line to the server at
+//! once (the `csa_wire` module). It keeps the last first line (`multipv 1`) it
+//! was handed, which is what the client composes the comment on its move from.
 //!
-//! - a build without the `csa` feature is the USI engine, and writes each line
-//!   to standard output, where the GUI reads it;
-//! - a `csa` build is the client of the CSA server protocol, and writes each
-//!   line as a note to the client's log (the `csa_log` module); in a game whose
-//!   summary asks for the search to be reported, it also sends the line to the
-//!   server at once (the `csa_wire` module). It keeps the last first line
-//!   (`multipv 1`) it was handed, which is what the client composes the
-//!   comment on its move from.
-//!
-//! Either way the line is a USI `info` line, rendered by [`write_pv_info`]: the
-//! CSA client's log records the search the way the USI engine prints it.
+//! The line is a USI `info` line, rendered by [`write_pv_info`]: the form a
+//! USI host reads, which is what a server that asks for the report relays.
 //!
 //! Only the main worker is handed a sink, through
 //! [`QSearch::run_worker_with_pv`](crate::qsearch::QSearch::run_worker_with_pv),
@@ -25,14 +20,10 @@
 
 use std::io::{self, Write};
 
-#[cfg(feature = "csa")]
-use yorkie_state::Move;
-use yorkie_state::{MAX_USI_MOVE_LEN, TextWriter, write_usi_move};
+use yorkie_state::{MAX_USI_MOVE_LEN, Move, TextWriter, write_usi_move};
 use yorkie_storage::Value;
 
-#[cfg(feature = "csa")]
 use crate::csa_log::LOG;
-#[cfg(feature = "csa")]
 use crate::csa_wire::WIRE;
 use crate::qsearch::{PAWN_VALUE, PvBound, PvInfo, VALUE_MATE, VALUE_MATE_FLAT};
 
@@ -44,62 +35,18 @@ pub const INFO_BYTES: usize = 128 + (MAX_USI_MOVE_LEN + 1) * 256;
 /// mate distance.
 pub const VALUE_DECISIVE: Value = yorkie_storage::tt::VALUE_DECISIVE;
 
-/// Where a USI engine's PV lines are written.
-#[cfg(not(feature = "csa"))]
-pub enum PvOut {
-    /// The process's standard output, which is what a USI session writes to.
-    Stdout,
-    /// The lines kept in memory rather than written anywhere, for a test to
-    /// read back: the sink is the main worker's alone while it searches, and
-    /// goes back whole to whoever made it once the search is over
-    /// ([`PvSink::into_out`]).
-    #[cfg(any(test, feature = "capture"))]
-    Memory(Vec<u8>),
-}
-
-/// The main worker's PV-line destination for one search. A `csa` build's sink
-/// writes to the client's log, and is made with `PvSink::default()`.
-#[cfg_attr(feature = "csa", derive(Default))]
+/// The main worker's PV-line destination for one search, made with
+/// `PvSink::default()`.
+#[derive(Default)]
 pub struct PvSink {
-    #[cfg(not(feature = "csa"))]
-    out: PvOut,
     /// The score and moves of the last `multipv 1` line handed over, once
     /// there is one.
-    #[cfg(feature = "csa")]
     first_line: Option<(Value, Vec<Move>)>,
 }
 
 impl PvSink {
-    /// A sink writing to `out`.
-    #[cfg(not(feature = "csa"))]
-    pub fn new(out: PvOut) -> Self {
-        Self { out }
-    }
-
-    /// Write one PV line. A failed write is dropped: the search goes on, and
-    /// the reply that follows is what the host waits for.
-    #[cfg(not(feature = "csa"))]
-    pub(crate) fn emit(&mut self, info: &PvInfo) {
-        match &mut self.out {
-            PvOut::Stdout => {
-                let _ = write_pv_info(&mut io::stdout().lock(), info);
-            }
-            #[cfg(any(test, feature = "capture"))]
-            PvOut::Memory(kept) => {
-                let _ = write_pv_info(kept, info);
-            }
-        }
-    }
-
-    /// Where the sink wrote, with whatever it kept.
-    #[cfg(not(feature = "csa"))]
-    pub fn into_out(self) -> PvOut {
-        self.out
-    }
-
     /// Log one PV line, send it to the server when the game asks for its
     /// search to be reported, and keep it when it is the first line.
-    #[cfg(feature = "csa")]
     pub(crate) fn emit(&mut self, info: &PvInfo) {
         if info.multipv == 1 {
             let (score, pv) = self.first_line.get_or_insert_with(|| (0, Vec::new()));
@@ -118,7 +65,6 @@ impl PvSink {
 
     /// The score and moves (the root move first) of the last `multipv 1` line
     /// this sink was handed, if any.
-    #[cfg(feature = "csa")]
     pub fn first_line(&self) -> Option<(Value, &[Move])> {
         self.first_line
             .as_ref()
@@ -205,9 +151,8 @@ pub fn write_pv_info<W: Write + ?Sized>(w: &mut W, info: &PvInfo) -> io::Result<
     w.flush()
 }
 
-/// How a test reads back what a sink wrote: a USI build's test sink keeps its
-/// lines in memory, and a `csa` build's sink writes to the client's log and
-/// keeps its first line itself.
+/// How a test reads back what a sink wrote: the sink writes to the client's
+/// log and keeps its first line itself.
 #[cfg(test)]
 pub(crate) struct Capture;
 
@@ -215,34 +160,16 @@ pub(crate) struct Capture;
 impl Capture {
     /// A sink whose lines this reads back.
     pub(crate) fn sink(&self) -> PvSink {
-        #[cfg(not(feature = "csa"))]
-        return PvSink::new(PvOut::Memory(Vec::new()));
-        #[cfg(feature = "csa")]
-        return PvSink::default();
+        PvSink::default()
     }
 
-    /// The first move of the last `multipv 1` line `sink` wrote, read in
-    /// `root`.
+    /// The first move of the last `multipv 1` line `sink` was handed.
     pub(crate) fn last_first_move(
         &self,
         sink: &PvSink,
-        root: &yorkie_state::Position,
+        _root: &yorkie_state::Position,
     ) -> Option<yorkie_state::Move> {
-        #[cfg(not(feature = "csa"))]
-        {
-            let PvOut::Memory(kept) = &sink.out else {
-                panic!("a test sink keeps its lines");
-            };
-            let text = String::from_utf8(kept.clone()).expect("ASCII");
-            let line = text.lines().rev().find(|l| l.contains(" multipv 1 "))?;
-            let first = line.split(" pv ").nth(1)?.split(' ').next()?;
-            yorkie_state::parse_usi_move(first.as_bytes(), root).ok()
-        }
-        #[cfg(feature = "csa")]
-        {
-            let _ = root;
-            sink.first_line().and_then(|(_, pv)| pv.first().copied())
-        }
+        sink.first_line().and_then(|(_, pv)| pv.first().copied())
     }
 }
 
@@ -370,7 +297,6 @@ mod tests {
     /// The CSA client's sink logs every line it is handed, and keeps the last
     /// first line for the comment on the move. Under Miri, which has no files
     /// to read the log back from, only the line kept is checked.
-    #[cfg(feature = "csa")]
     #[test]
     fn a_csa_sink_logs_each_line_and_keeps_the_last_first_line() {
         #[cfg(not(miri))]
