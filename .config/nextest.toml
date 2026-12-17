@@ -17,5 +17,5 @@
 # ends. The bounds stay what the tests state; only the neighbours go.
 
 [[profile.default.overrides]]
-filter = 'binary_id(yorkie::usi_time_management) | binary_id(yorkie-protocol::ponder_credit_session)'
+filter = 'binary_id(yorkie::usi_time_management) | binary_id(yorkie-usi::time_management) | binary_id(yorkie-protocol::ponder_credit_session)'
 threads-required = "num-test-threads"

@@ -1,32 +1,21 @@
-//! Integration test: a real-network self-play session against the built
-//! `yorkie` binary.
+//! Integration test: a real-network self-play session against the engine,
+//! played through the bridge.
 //!
 //! The network is staged locally and never committed; when it is absent the test
 //! prints a notice and passes.
 //!
-//! When present, it spawns the engine in a working directory whose `EvalDir`
-//! links to the staged network and drives a ~40-ply self-play loop over one live
-//! USI session. Every `bestmove` must be legal for the running position, the
-//! process must never crash, and it must exit cleanly on `quit`. A
-//! `bestmove resign` or `bestmove win` ends the loop early.
-//!
-//! Gated on `verbose2`: the session drives analysis-only `go` clauses, and the
-//! spawned `yorkie` binary has that feature only when the test binary does.
-
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
-#![cfg(feature = "verbose2")]
+//! When present, it starts the bridge on the engine and drives a ~40-ply
+//! self-play loop over one live USI session. Every `bestmove` must be legal for
+//! the running position, neither process may crash, and the bridge must exit
+//! cleanly on `quit`. A `bestmove resign` or `bestmove win` ends the loop early.
 
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
-use common::{engine_cwd, engine_has_network, engine_network_path};
-mod text_str;
-
-use text_str::parse_usi_move;
-use yorkie_state::{Move, Position};
+use common::engine_cwd;
+use yorkie_state::{Move, Position, parse_usi_move};
 
 const MAX_PLIES: usize = 40;
 
@@ -61,23 +50,19 @@ fn legal_moves(p: &Position) -> Vec<Move> {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn real_network_self_play_stays_legal_and_exits_cleanly() {
-    if !engine_has_network() {
-        eprintln!(
-            "skipping real_network_self_play_stays_legal_and_exits_cleanly: {} is not \
-             present (this build had no network to convert; it is obtained out-of-band)",
-            engine_network_path().display()
-        );
+    let Some(engine) =
+        common::engine_with_network("real_network_self_play_stays_legal_and_exits_cleanly")
+    else {
         return;
-    }
+    };
 
-    let exe = env!("CARGO_BIN_EXE_yorkie");
-    let mut child: Child = Command::new(exe)
+    let mut child: Child = common::bridge(&engine)
         .current_dir(engine_cwd())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
-        .expect("spawn engine");
+        .expect("spawn the bridge");
 
     let mut stdin = child.stdin.take().expect("stdin piped");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout piped"));
@@ -122,7 +107,7 @@ fn real_network_self_play_stays_legal_and_exits_cleanly() {
             break;
         }
 
-        let mv = parse_usi_move(&mv_str, &pos)
+        let mv = parse_usi_move(mv_str.as_bytes(), &pos)
             .unwrap_or_else(|e| panic!("ply {ply}: malformed bestmove {mv_str:?}: {e:?}"));
         assert!(
             legal_moves(&pos).contains(&mv),
@@ -134,6 +119,6 @@ fn real_network_self_play_stays_legal_and_exits_cleanly() {
 
     send(&mut stdin, "quit\n");
     drop(stdin);
-    let status = child.wait().expect("wait for engine");
-    assert!(status.success(), "engine exited non-zero: {status:?}");
+    let status = child.wait().expect("wait for the bridge");
+    assert!(status.success(), "the bridge exited non-zero: {status:?}");
 }

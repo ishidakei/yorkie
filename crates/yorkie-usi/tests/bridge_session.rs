@@ -81,8 +81,18 @@ fn stand_in_client() {
     };
     loop {
         line.clear();
-        if reader.read_line(&mut line).unwrap() == 0 {
-            return;
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            // As the engine does: a lost connection is made again, and the
+            // server may give the game back.
+            let Ok(stream) = TcpStream::connect(format!("{host}:{port}")) else {
+                return;
+            };
+            writeln!(record, "reconnected").unwrap();
+            out = stream.try_clone().unwrap();
+            out.write_all(b"LOGIN engine bridge\n").unwrap();
+            reader = BufReader::new(stream);
+            summary = None;
+            continue;
         }
         let l = line.trim_end_matches(['\r', '\n']).to_string();
         writeln!(record, "{l}").unwrap();
@@ -401,6 +411,71 @@ fn a_limited_search_is_a_game_of_one_move() {
         record[first..]
             .iter()
             .any(|l| l == "Yorkie_Search_Limit:depth 3")
+    );
+}
+
+/// The engine's own `bench` clears its table once and then searches every
+/// position on what the earlier ones left in it. A game offered by the bridge
+/// would have the client clear its table, so after the first position each one
+/// is the same game given back from the next position, over a new connection.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn bench_keeps_the_client_on_one_game_from_position_to_position() {
+    let mut s = Session::start("normal", "bench");
+    s.ready();
+    s.send("bench 16 1 1000 default nodes");
+    let lines = s.until(|l| l.starts_with("info string bench: positions="));
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("bestmove ")).count(),
+        4,
+        "{lines:?}"
+    );
+    assert!(
+        lines.last().unwrap().contains("positions=4 nodes=4 "),
+        "{lines:?}"
+    );
+    // The game's end is sent before the summary line, but `quit` ends the
+    // client at once; it is let read the end, on the last position's
+    // connection, first, so that the count below holds every end there was.
+    let ended = |record: &[String]| {
+        let last = record.iter().rposition(|l| l == "reconnected");
+        record[last.map_or(0, |i| i + 1)..]
+            .iter()
+            .any(|l| l == "#CHUDAN")
+    };
+    let waited = std::time::Instant::now();
+    while !ended(&s.record()) {
+        assert!(
+            waited.elapsed() < LINE_WAIT,
+            "the client never read the end: {:?}",
+            s.record()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.send("quit");
+    let (status, _, record) = s.wait();
+    assert!(status.success());
+    // After the two games offered and refused at start-up.
+    let first = record
+        .iter()
+        .rposition(|l| l.starts_with("REJECT:"))
+        .expect("the start-up tries");
+    let ids: Vec<&String> = record[first..]
+        .iter()
+        .filter(|l| l.starts_with("Game_ID:"))
+        .collect();
+    assert_eq!(ids.len(), 4, "{record:?}");
+    assert!(ids.iter().all(|id| *id == ids[0]), "{record:?}");
+    let bench = &record[first..];
+    assert_eq!(
+        bench.iter().filter(|l| *l == "reconnected").count(),
+        3,
+        "{record:?}"
+    );
+    assert_eq!(
+        bench.iter().filter(|l| *l == "#CHUDAN").count(),
+        1,
+        "one end, after the last position: {record:?}"
     );
 }
 

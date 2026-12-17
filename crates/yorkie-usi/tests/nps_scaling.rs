@@ -1,9 +1,13 @@
 //! NPS scaling measurement (Lazy SMP).
 //!
 //! Measures aggregate nodes-per-second at one and two workers for three
-//! positions. The worker count is a compile-time constant, so the measurement
-//! runs through `bench`, the one command that carries its own worker count as an
-//! argument.
+//! positions, through the bridge's `bench`. The worker count is a compile-time
+//! constant, and the bridge does not pass `bench`'s thread count on, so each
+//! worker count is an engine of its own: the selected config with `threads` set
+//! to it, and with no worker pinned, so two workers do not take turns on one
+//! CPU. A search over the bridge is bounded by nodes or depth, not by time, so
+//! each run searches a fixed number of nodes and the rate is the one `bench`
+//! reports.
 //!
 //! This is a **measurement, not a threshold**: it prints a table and never
 //! asserts a scaling factor. On a host whose two logical CPUs are SMT siblings a
@@ -14,28 +18,22 @@
 //! network is absent it prints a notice and passes. Run it in a release build:
 //!
 //! ```text
-//! cargo test --release -p yorkie --test nps_scaling -- --ignored --nocapture
+//! cargo test --release -p yorkie-usi --test nps_scaling -- --ignored --nocapture
 //! ```
-//!
-//! Gated on `verbose2`: the session drives analysis-only `go` clauses, and this
-//! is an NPS measurement payload that reads `nodes` back out of the engine's
-//! transcript — the feature that brings the whole measurement surface
-//! (per-iteration `info` lines included) a bench round reports on. The spawned
-//! `yorkie` binary has that feature only when the test binary does.
-
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
-#![cfg(feature = "verbose2")]
 
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
-use common::{engine_cwd, engine_has_network, engine_network_path};
+use common::engine_cwd;
 
-const MOVETIME_MS: u64 = 5000;
-/// The table size the bench runs allocate, in MiB.
+/// The nodes each run searches: about five seconds of one worker in a release
+/// build.
+const BENCH_NODES: u64 = 5_000_000;
+/// The table size `bench` is given, in MiB; read and dropped, as the table's
+/// size is the build's.
 const BENCH_TT_MB: u64 = 1024;
 const RUNS: usize = 3;
 
@@ -74,31 +72,26 @@ fn read_until<F: Fn(&str) -> bool>(reader: &mut BufReader<ChildStdout>, pred: F)
     }
 }
 
-/// Parse the `nodes=<N>` field out of a `bench:` summary line.
-fn parse_bench_nodes(summary: &str) -> Option<u64> {
+/// Parse the `nps=<N>` field out of a `bench:` summary line.
+fn parse_bench_nps(summary: &str) -> Option<u64> {
     summary
         .split_whitespace()
-        .find_map(|t| t.strip_prefix("nodes="))
+        .find_map(|t| t.strip_prefix("nps="))
         .and_then(|n| n.parse::<u64>().ok())
 }
 
-/// Run one `bench … <threads> … current movetime` for `sfen` and return the
-/// aggregated node count off its summary line.
-fn measure_nodes(
-    stdin: &mut ChildStdin,
-    reader: &mut BufReader<ChildStdout>,
-    sfen: &str,
-    threads: u32,
-) -> u64 {
+/// Run one `bench … current nodes` for `sfen` and return the rate off its
+/// summary line.
+fn measure_nps(stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, sfen: &str) -> u64 {
     send(stdin, &format!("position sfen {sfen}"));
     send(
         stdin,
-        &format!("bench {BENCH_TT_MB} {threads} {MOVETIME_MS} current movetime"),
+        &format!("bench {BENCH_TT_MB} 1 {BENCH_NODES} current nodes"),
     );
     let summary = read_until(reader, |l| l.contains("bench: positions="))
         .expect("a bench summary line must arrive");
-    parse_bench_nodes(&summary)
-        .unwrap_or_else(|| panic!("no nodes= field in bench summary: {summary:?}"))
+    parse_bench_nps(&summary)
+        .unwrap_or_else(|| panic!("no nps= field in bench summary: {summary:?}"))
 }
 
 fn median3(mut v: [u64; RUNS]) -> u64 {
@@ -106,62 +99,65 @@ fn median3(mut v: [u64; RUNS]) -> u64 {
     v[RUNS / 2]
 }
 
-fn start_engine() -> (Child, ChildStdin, BufReader<ChildStdout>) {
-    let exe = env!("CARGO_BIN_EXE_yorkie");
-    let mut child: Child = Command::new(exe)
+fn start_engine(engine: &Path) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+    let mut child: Child = common::bridge(engine)
         .current_dir(engine_cwd())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
-        .expect("spawn engine");
+        .expect("spawn the bridge");
     let mut stdin = child.stdin.take().expect("stdin piped");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout piped"));
 
     send(&mut stdin, "usi");
     read_until(&mut reader, |l| l == "usiok").expect("usiok");
     send(&mut stdin, "isready");
-    let ack = read_until(&mut reader, |l| {
-        l == "readyok" || l.starts_with("info string eval load failed")
-    })
-    .expect("readyok or load failure");
+    let ack = read_until(&mut reader, |l| l == "readyok").expect("readyok");
     assert_eq!(ack, "readyok", "real network must load");
     (child, stdin, reader)
+}
+
+/// The engine with `threads` workers.
+fn engine_of(threads: u32) -> PathBuf {
+    let value = threads.to_string();
+    common::engine_with(
+        &format!("threads{threads}"),
+        &[("threads", value.as_str()), ("cpu_assignment", "\"none\"")],
+    )
 }
 
 #[test]
 #[ignore = "spawns the engine and searches about 90 s; run explicitly"]
 fn nps_threads1_vs_threads2() {
-    if !engine_has_network() {
-        eprintln!(
-            "skipping nps_threads1_vs_threads2: {} is not present (this build had no \
-             network to convert; it is obtained out-of-band)",
-            engine_network_path().display()
-        );
+    let Some(engine1) =
+        common::engine_with_network_from("nps_threads1_vs_threads2", || engine_of(1))
+    else {
         return;
-    }
+    };
+    let engine2 = engine_of(2);
 
     // median NPS per (position index, threads-1 or threads-2).
     let mut medians: Vec<(&str, f64, f64)> = Vec::new();
 
     for &(label, sfen) in POSITIONS {
-        let nps_for = |threads: u32| -> f64 {
-            let (mut child, mut stdin, mut reader) = start_engine();
+        let nps_for = |engine: &Path| -> f64 {
+            let (mut child, mut stdin, mut reader) = start_engine(engine);
             let mut runs = [0u64; RUNS];
             for r in runs.iter_mut() {
-                *r = measure_nodes(&mut stdin, &mut reader, sfen, threads);
+                *r = measure_nps(&mut stdin, &mut reader, sfen);
             }
             send(&mut stdin, "quit");
             drop(stdin);
             let _ = child.wait();
-            median3(runs) as f64 / (MOVETIME_MS as f64 / 1000.0)
+            median3(runs) as f64
         };
-        let nps1 = nps_for(1);
-        let nps2 = nps_for(2);
+        let nps1 = nps_for(&engine1);
+        let nps2 = nps_for(&engine2);
         medians.push((label, nps1, nps2));
     }
 
-    eprintln!("\nNPS scaling (median of {RUNS} runs, bench movetime {MOVETIME_MS}):");
+    eprintln!("\nNPS scaling (median of {RUNS} runs, bench nodes {BENCH_NODES}):");
     eprintln!(
         "{:<20} {:>14} {:>14} {:>8}",
         "position", "1-worker NPS", "2-worker NPS", "ratio"

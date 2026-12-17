@@ -1,43 +1,38 @@
 //! Multi-thread self-play soak (Lazy SMP).
 //!
 //! With Lazy SMP live, several workers share the transposition table through
-//! relaxed atomics. This soak drives the built `yorkie` binary through a long
-//! stream of real self-play games and asserts nothing goes wrong: exactly one
-//! legal `bestmove` per `go`, no panic, no hang, and a clean `quit`.
+//! relaxed atomics. This soak drives the engine, through the bridge, through a
+//! long stream of real self-play games and asserts nothing goes wrong: exactly
+//! one legal `bestmove` per `go`, no panic, no hang, and a clean `quit`.
+//!
+//! The worker count is a compile-time constant, so the soak plays an engine of
+//! its own: the selected config with `threads = 2`, and with no worker pinned,
+//! so the two do not take turns on one CPU.
 //!
 //! `#[ignore]`-gated, and it needs the real network staged locally; when the
 //! network is absent it prints a notice and passes. Run it in a release build:
 //!
 //! ```text
-//! cargo test --release -p yorkie --test threads2_soak -- --ignored --nocapture
+//! cargo test --release -p yorkie-usi --test threads2_soak -- --ignored --nocapture
 //! ```
-//!
-//! The worker count is a compile-time constant, so the multi-worker point of the
-//! soak needs a build whose config carries more than one worker; the test prints
-//! a notice and passes when `threads` is 1.
 //!
 //! Duration defaults to ~10 minutes; override with `SOAK_SECS`:
 //!
 //! ```text
-//! SOAK_SECS=120 cargo test --release -p yorkie --test threads2_soak -- --ignored --nocapture
+//! SOAK_SECS=120 cargo test --release -p yorkie-usi --test threads2_soak -- --ignored --nocapture
 //! ```
-
-// A USI session: only the build without `csa` speaks the protocol.
-#![cfg(not(feature = "csa"))]
 
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{engine_cwd, engine_has_network, engine_network_path};
-mod text_str;
-
-use text_str::parse_usi_move;
-use yorkie_state::{Move, Position};
+use common::engine_cwd;
+use yorkie_state::{Move, Position, parse_usi_move};
 
 /// Default soak duration when `SOAK_SECS` is unset (~10 minutes).
 const DEFAULT_SOAK_SECS: u64 = 600;
@@ -65,7 +60,7 @@ fn send(stdin: &mut ChildStdin, cmd: &str) {
     stdin.flush().expect("flush engine stdin");
 }
 
-/// A spawned engine plus a background reader that funnels every stdout line into
+/// The bridge on a spawned engine, plus a background reader that funnels every stdout line into
 /// a channel, so the soak loop can apply a `recv_timeout` watchdog to each move.
 struct Session {
     child: Child,
@@ -74,15 +69,17 @@ struct Session {
 }
 
 impl Session {
-    fn start(cwd: &std::path::Path) -> Option<Session> {
-        let exe = env!("CARGO_BIN_EXE_yorkie");
-        let mut child: Child = Command::new(exe)
+    fn start(engine: &Path, cwd: &Path) -> Option<Session> {
+        // The bridge's notes (a new game offered when the clocks cannot follow,
+        // as they cannot here) go to its standard error, which nothing reads
+        // over a soak this long.
+        let mut child: Child = common::bridge(engine)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
-            .expect("spawn engine");
+            .expect("spawn the bridge");
 
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
@@ -137,21 +134,16 @@ impl Session {
 #[test]
 #[ignore = "long-running multi-thread soak; run explicitly"]
 fn threads2_self_play_soak_stays_legal_and_stable() {
-    if yorkie_protocol::config::THREADS < 2 {
-        eprintln!(
-            "skipping threads2_self_play_soak_stays_legal_and_stable: this build compiled in {} worker(s); build with a config whose `threads` is at least 2",
-            yorkie_protocol::config::THREADS
-        );
+    let Some(engine) =
+        common::engine_with_network_from("threads2_self_play_soak_stays_legal_and_stable", || {
+            common::engine_with(
+                "threads2",
+                &[("threads", "2"), ("cpu_assignment", "\"none\"")],
+            )
+        })
+    else {
         return;
-    }
-    if !engine_has_network() {
-        eprintln!(
-            "skipping threads2_self_play_soak_stays_legal_and_stable: {} is not present \
-             (this build had no network to convert; it is obtained out-of-band)",
-            engine_network_path().display()
-        );
-        return;
-    }
+    };
 
     let soak_secs = std::env::var("SOAK_SECS")
         .ok()
@@ -160,7 +152,7 @@ fn threads2_self_play_soak_stays_legal_and_stable() {
     let deadline = Instant::now() + Duration::from_secs(soak_secs);
 
     let cwd = engine_cwd();
-    let mut sess = Session::start(&cwd).expect("engine session");
+    let mut sess = Session::start(&engine, &cwd).expect("engine session");
 
     send(&mut sess.stdin, "usi");
     sess.read_until(|l| l == "usiok");
@@ -210,7 +202,7 @@ fn threads2_self_play_soak_stays_legal_and_stable() {
                 break;
             }
 
-            let mv = parse_usi_move(&mv_str, &pos).unwrap_or_else(|e| {
+            let mv = parse_usi_move(mv_str.as_bytes(), &pos).unwrap_or_else(|e| {
                 panic!("game {games} ply {ply}: malformed bestmove {mv_str:?}: {e:?}")
             });
             assert!(
@@ -226,8 +218,8 @@ fn threads2_self_play_soak_stays_legal_and_stable() {
     // Clean shutdown: the engine must exit on `quit`.
     send(&mut sess.stdin, "quit");
     drop(sess.stdin);
-    let status = sess.child.wait().expect("wait for engine");
-    assert!(status.success(), "engine exited non-zero: {status:?}");
+    let status = sess.child.wait().expect("wait for the bridge");
+    assert!(status.success(), "the bridge exited non-zero: {status:?}");
 
     let elapsed = start.elapsed();
     eprintln!(

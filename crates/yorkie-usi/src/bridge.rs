@@ -348,7 +348,9 @@ impl Bridge {
         {
             fds[LOG].fd = client.stderr.as_raw_fd();
         }
-        if let Some(l) = &self.listener {
+        if let Some(l) = &self.listener
+            && self.conn.is_none()
+        {
             fds[LISTEN].fd = l.as_raw_fd();
         }
         if input && !self.input_closed {
@@ -544,7 +546,7 @@ impl Bridge {
     }
 
     fn accept(&mut self) -> Result<()> {
-        let Some(listener) = self.listener.take() else {
+        let Some(listener) = &self.listener else {
             return Ok(());
         };
         let (stream, _) = listener.accept()?;
@@ -666,6 +668,11 @@ impl Bridge {
                     game.held = Some(m);
                 }
             }
+            // `bench` gives the game back from its next position, or ends it.
+            (Kind::Bench, Some(_)) => {
+                self.owed = Owed::Nothing;
+                self.print(&[b"bestmove ", text])?;
+            }
             _ => {
                 self.owed = Owed::Nothing;
                 self.print(&[b"bestmove ", text])?;
@@ -733,7 +740,20 @@ impl Bridge {
     ) -> Result<()> {
         self.end_game()?;
         self.games += 1;
-        let id = self.games;
+        if self.propose(kind, limit, clocks)? {
+            self.begin(kind, clocks)?;
+        }
+        Ok(())
+    }
+
+    /// Offer game [`Self::games`] from the current position (or the bench
+    /// one), the client to move; whether the client agreed to it.
+    fn propose(
+        &mut self,
+        kind: Kind,
+        limit: Option<Limit>,
+        clocks: Option<Clocks>,
+    ) -> Result<bool> {
         let bench = kind == Kind::Bench;
         let client = if bench {
             self.bench_positions.current().side_to_move()
@@ -741,7 +761,7 @@ impl Bridge {
             self.positions.current().side_to_move()
         };
         let terms = Terms {
-            id,
+            id: self.games,
             client,
             clocks: clocks.as_ref(),
             limit,
@@ -751,9 +771,15 @@ impl Bridge {
         if self.offer(&terms, bench)? == Answer::Rejected {
             self.note(&[b"the engine refused the game; its log says why"]);
             self.info_string(&[b"the engine refused the game; no search started"])?;
-            return Ok(());
+            return Ok(false);
         }
-        let spec = if bench {
+        Ok(true)
+    }
+
+    /// Start the game the client agreed to: it owes a move of `kind`.
+    fn begin(&mut self, kind: Kind, clocks: Option<Clocks>) -> Result<()> {
+        let id = self.games;
+        let spec = if kind == Kind::Bench {
             self.bench_positions.current()
         } else {
             self.positions.current()
@@ -765,6 +791,24 @@ impl Bridge {
         self.send_buf.clear();
         let _ = writeln!(self.send_buf, "START:usi-{id}");
         self.send_composed()
+    }
+
+    /// Give the client the bench game it played the last position in back,
+    /// from the next bench position: the connection is closed with the game
+    /// under way, and once the client has logged in again the same game is
+    /// offered from that position. The client takes a game given back as the
+    /// one it was playing and keeps its table and its histories, as the
+    /// engine's own `bench` keeps them from one position to the next; a new
+    /// game would clear them. Whether the client agreed.
+    fn resume_bench_game(&mut self, limit: Limit) -> Result<bool> {
+        self.game = None;
+        self.reporting = false;
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+        }
+        self.logged_in = false;
+        self.wait_until(false, |b| b.logged_in)?;
+        self.propose(Kind::Bench, Some(limit), None)
     }
 
     /// End the game in progress, if there is one.
@@ -1103,7 +1147,10 @@ impl Bridge {
             b"` is not used; the engine runs on the workers it was built with",
         ])?;
         self.end_game()?;
-        let start = Instant::now();
+        // The engine's own `bench` clears its table once, before its clock
+        // starts; here that is at the first position's offer, which the client
+        // clears for before it agrees.
+        let mut start: Option<Instant> = None;
         self.totals = Some(Totals::default());
         let mut positions = 0u64;
         for sfen in &sfens {
@@ -1127,12 +1174,23 @@ impl Bridge {
                 continue;
             }
             positions += 1;
-            self.open_game(Kind::Bench, Some(config.limit), None)?;
+            let agreed = if self.game.is_some() {
+                self.resume_bench_game(config.limit)?
+            } else {
+                self.games += 1;
+                self.propose(Kind::Bench, Some(config.limit), None)?
+            };
+            if !agreed {
+                continue;
+            }
+            start.get_or_insert_with(Instant::now);
+            self.begin(Kind::Bench, None)?;
             self.wait_until(false, |b| b.owed == Owed::Nothing)?;
         }
+        self.end_game()?;
         let totals = self.totals.take().unwrap_or_default();
         let nodes = totals.get(b"nodes");
-        let time_ms = start.elapsed().as_millis() as u64 + 1;
+        let time_ms = start.map_or(0, |t| t.elapsed().as_millis() as u64) + 1;
         let mut bytes = [0u8; 256];
         let mut out = TextWriter::new(&mut bytes);
         out.bytes(b"bench: positions=")

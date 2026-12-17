@@ -1,5 +1,7 @@
 //! `bench`: the engine's measurement command, run by the bridge as one limited
-//! search per position.
+//! search per position, all in one game the client is given back from each
+//! next position, so that its table carries from one position to the next as
+//! in the engine's own `bench`.
 //!
 //! ```text
 //! bench [ttSizeMB] [threads] [limit] [default|default:<i>|current|<fenFile>] [limitType] [stop]

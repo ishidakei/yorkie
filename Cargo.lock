@@ -837,6 +837,9 @@ name = "yorkie-usi"
 version = "3.4.0"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
+ "yorkie-eval",
  "yorkie-state",
 ]
 
