@@ -87,9 +87,6 @@ impl Accumulator {
     /// The feature list is scanned into a local of fixed width, so seeding a
     /// worker's root accumulator — the one place a search reaches this — costs
     /// no allocation.
-    ///
-    /// # Panics
-    /// Panics if `pos` is missing either king.
     pub fn refresh<N: NetworkParams>(&mut self, net: N, pos: &Position) {
         let mut feats = FeatureList::new();
         for color in [Color::Black, Color::White] {
@@ -109,9 +106,6 @@ impl Accumulator {
     /// `pos` must be the pre-move position, and is left unchanged: this does
     /// its own `do_move` / `undo_move` internally to read the post-move active
     /// features, so the caller applies the real move itself afterwards.
-    ///
-    /// # Panics
-    /// Panics if `pos`, before or after `mv`, is missing either king.
     pub fn update_after_move<N: NetworkParams>(
         &self,
         net: N,
@@ -173,9 +167,6 @@ impl Accumulator {
     ///
     /// `post_pos` must be the position **after** the move, and is read only to
     /// full-refresh a perspective whose own king moved.
-    ///
-    /// # Panics
-    /// Panics if `post_pos` is missing either king.
     pub fn derive_into<N: NetworkParams>(
         src: &Accumulator,
         dst: &mut Accumulator,
@@ -217,9 +208,6 @@ impl Accumulator {
     /// The reference ships its finny tables dormant behind an undefined
     /// `USE_FINNY_TABLES`; this adopts them for the speed. It is
     /// value-invariant, so it changes no search behaviour and no node count.
-    ///
-    /// # Panics
-    /// Panics if `post_pos` is missing either king.
     pub fn derive_into_cached<N: NetworkParams>(
         src: &Accumulator,
         dst: &mut Accumulator,
@@ -271,9 +259,6 @@ impl Accumulator {
     /// leaving the other half as it is — the arm of
     /// [`Accumulator::derive_into_cached`] that a perspective whose own king
     /// moved takes.
-    ///
-    /// # Panics
-    /// Panics if `pos` is missing `color`'s king.
     #[inline]
     pub fn refresh_perspective_cached<N: NetworkParams>(
         &mut self,
@@ -967,7 +952,7 @@ mod tests {
         let mut cache = FinnyCache::new();
 
         for color in [Color::Black, Color::White] {
-            let king = pos.king_square(color).unwrap();
+            let king = pos.king_square(color);
             assert!(!cache.is_warm(color, king), "entry warm before any rebuild");
             assert_cached_refresh_matches(&mut cache, net, &pos, color, "cold entry");
             assert!(cache.is_warm(color, king), "entry not warmed by a rebuild");
@@ -1118,7 +1103,7 @@ mod tests {
                     for color in [Color::Black, Color::White] {
                         if delta.half(color).is_none() {
                             king_moves += 1;
-                            if cache.is_warm(color, pos.king_square(color).unwrap()) {
+                            if cache.is_warm(color, pos.king_square(color)) {
                                 warm_hits += 1;
                             }
                         }

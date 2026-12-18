@@ -129,6 +129,31 @@ impl Board {
     pub(crate) fn pieces_pattern(&self, color: Color, pattern: usize) -> Bitboard {
         self.by_pattern[color.index()][pattern]
     }
+
+    /// `color`'s king square.
+    ///
+    /// A position is let into the engine only with one king a side, and every
+    /// legal move keeps both, so the engine's own callers never ask for a king
+    /// that is not there and nothing here tests for one. On a board without
+    /// that king the result is a square all the same (see
+    /// [`Bitboard::lowest_square`]); only [`Self::king_square_or_last`]'s
+    /// caller reads one there.
+    #[inline]
+    pub(crate) fn king_square(&self, color: Color) -> Square {
+        debug_assert!(
+            !self.pieces_pattern(color, pat::KING).is_empty(),
+            "the board has no {color:?} king",
+        );
+        self.king_square_or_last(color)
+    }
+
+    /// [`Self::king_square`] without its precondition: the last square when
+    /// `color` has no king. For the check info, which is computed while a
+    /// position is still being set up, before the entry check has seen it.
+    #[inline]
+    pub(crate) fn king_square_or_last(&self, color: Color) -> Square {
+        self.pieces_pattern(color, pat::KING).lowest_square()
+    }
 }
 
 impl Default for Board {

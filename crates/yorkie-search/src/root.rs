@@ -8,7 +8,7 @@
 //! counter, transposition table, search stack, history tables and network with
 //! the interior and quiescence searches it recurses into.
 
-use yorkie_state::{Color, ExtMove, Move, PieceKind, Position, Square};
+use yorkie_state::{Color, ExtMove, Move, Piece, PieceKind, Position, Square};
 use yorkie_storage::Value;
 #[cfg(feature = "verbose3")]
 use yorkie_storage::ValueMarks;
@@ -563,10 +563,11 @@ pub fn may_declare(pos: &Position) -> bool {
         EnteringKingRule::Try => 2,
         _ => 3,
     };
-    pos.king_square(us).is_some_and(|sq| match us {
+    let sq = pos.king_square(us);
+    match us {
         Color::Black => sq.rank() < ranks,
         Color::White => sq.rank() >= 9 - ranks,
-    })
+    }
 }
 
 /// The CSA point-law branch with the per-side threshold taken from the
@@ -587,7 +588,7 @@ fn declaration_win_points(pos: &Position, points: [i32; Color::COUNT]) -> Option
     };
 
     // (b) the king is inside the enemy field.
-    let king_sq = find_king(pos, us)?;
+    let king_sq = pos.king_square(us);
     if !in_enemy_field(king_sq) {
         return None;
     }
@@ -642,7 +643,7 @@ fn declaration_win_try(pos: &Position) -> Option<Move> {
         Color::White => Square::new(4, 8),
     }?;
 
-    let king_sq = find_king(pos, us)?;
+    let king_sq = pos.king_square(us);
 
     // 1) our king can step onto the try square (kingEffect adjacency).
     if !king_adjacent(king_sq, try_sq) {
@@ -662,21 +663,8 @@ fn declaration_win_try(pos: &Position) -> Option<Move> {
     }
 
     // The king move onto the try square, encoded exactly as the generator
-    // would. `king_sq` came from `find_king`, so it always holds our king; `?`
-    // keeps the impossible case panic-free.
-    let king_piece = pos.board().get(king_sq)?;
-    Some(Move::make(king_sq, try_sq, king_piece))
-}
-
-/// The side-to-move-agnostic king locator shared by the declaration branches.
-fn find_king(pos: &Position, us: Color) -> Option<Square> {
-    (0..Square::COUNT as u8)
-        .filter_map(Square::from_index)
-        .find(|&sq| {
-            pos.board()
-                .get(sq)
-                .is_some_and(|p| p.color == us && p.kind == PieceKind::King)
-        })
+    // would.
+    Some(Move::make(king_sq, try_sq, Piece::new(PieceKind::King, us)))
 }
 
 /// True iff `sq` lies on one of `king_sq`'s eight king steps (`kingEffect`).

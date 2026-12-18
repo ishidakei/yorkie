@@ -187,14 +187,10 @@ fn encode_feature(sq_k_code: usize, p_adj: usize) -> FeatureIndex {
     idx as FeatureIndex
 }
 
-/// Locate `color`'s king.
-///
-/// # Panics
-/// Panics if `color` has no king: every position fed to the evaluator must have
-/// both.
+/// `color`'s king square. Every position the evaluator sees has both kings.
+#[inline]
 pub(crate) fn king_square(pos: &Position, color: Color) -> Square {
     pos.king_square(color)
-        .unwrap_or_else(|| panic!("position has no {color:?} king"))
 }
 
 /// An 81-square mailbox scan form of [`king_square`].
@@ -222,9 +218,6 @@ fn king_square_scan(pos: &Position, color: Color) -> Square {
 /// omitting the repeats would diverge on any sparse position.
 ///
 /// The only duplicates in the list are those padding features.
-///
-/// # Panics
-/// Panics if `pos` is missing the `perspective` side's king.
 pub fn active_features(pos: &Position, perspective: Color) -> Vec<FeatureIndex> {
     let mut list = Vec::with_capacity(MAX_ACTIVE_FEATURES);
     active_features_into(pos, perspective, &mut list);
@@ -310,9 +303,6 @@ impl FeatureSink for FeatureList {
 
 /// [`active_features`] writing into a caller-owned buffer, so neither the finny
 /// cache's king-move arm nor a root refresh allocates one per call.
-///
-/// # Panics
-/// Panics if `pos` is missing the `perspective` side's king.
 pub(crate) fn active_features_into<S: FeatureSink>(
     pos: &Position,
     perspective: Color,
@@ -582,8 +572,7 @@ impl MoveDelta {
     /// mutated.
     ///
     /// # Panics
-    /// Panics if a non-drop move has no piece on its origin square, or if an
-    /// incrementally-updated perspective is missing its king.
+    /// Panics if a non-drop move has no piece on its origin square.
     pub fn from_move(pos: &Position, mv: Move) -> MoveDelta {
         let dirty = DirtyMove::from_move(pos, mv);
         let half = |persp: Color| (!dirty.refreshes(persp)).then(|| dirty.encode(persp, pos));
@@ -626,9 +615,6 @@ impl DirtyMove {
     /// `pos` is read only for `persp`'s king square, which must be the square
     /// that king stood on across the move: the position before or after it, or
     /// any later position reached without moving that king.
-    ///
-    /// # Panics
-    /// Panics if `pos` is missing `persp`'s king.
     #[inline]
     pub fn encode(&self, persp: Color, pos: &Position) -> PerspectiveDelta {
         debug_assert!(!self.refreshes(persp));

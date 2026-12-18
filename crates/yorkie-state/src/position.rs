@@ -3,7 +3,6 @@ use crate::board::Board;
 use crate::color::Color;
 use crate::hand::Hand;
 use crate::move_::Move;
-use crate::movegen::try_find_king;
 use crate::piece::{Piece, PieceKind};
 use crate::square::Square;
 
@@ -166,15 +165,10 @@ fn piece_before_move(m: Move, piece_after: Piece) -> Piece {
     }
 }
 
-/// Is `side_to_move`'s king attacked on the just-updated board? An absent king
-/// — a pseudo-legal probe move captured it — is `false`, matching the
-/// predicate this checks.
+/// Is `side_to_move`'s king attacked on the just-updated board?
 #[cfg(debug_assertions)]
 fn post_move_gives_check(board: &Board, side_to_move: Color) -> bool {
-    match try_find_king(board, side_to_move) {
-        Some(king_sq) => crate::movegen::is_attacked_by(board, king_sq, side_to_move.flip()),
-        None => false,
-    }
+    crate::movegen::is_attacked_by(board, board.king_square(side_to_move), side_to_move.flip())
 }
 
 /// Snapshot pushed onto `Position::history` after every `do_move`, porting the
@@ -365,10 +359,16 @@ impl Position {
         self.side_to_move
     }
 
-    /// Locate `color`'s king, or `None` when that side has no king on the board
-    /// (`king_square`).
-    pub fn king_square(&self, color: Color) -> Option<Square> {
-        try_find_king(&self.board, color)
+    /// `color`'s king square (`king_square`).
+    ///
+    /// A position enters the engine through the game-position check, which
+    /// refuses one without a king a side, and every legal move keeps both
+    /// kings, so this neither tests for a missing king nor reports one. Asking
+    /// for the king of a side that has none is a caller's bug, caught by a
+    /// `debug_assert!`; a release build returns a square regardless.
+    #[inline]
+    pub fn king_square(&self, color: Color) -> Square {
+        self.board.king_square(color)
     }
 
     /// Set the side to move directly.
@@ -554,7 +554,7 @@ impl Position {
             let kind = m.dropped_piece_kind();
             let piece = Piece::new(kind, mover);
             self.board.set(to, Some(piece));
-            self.hands[mover.index()].decrement(kind);
+            self.hands[mover.index()].remove_one(kind);
             self.board_key ^= crate::key::psq(piece, to);
             self.hand_key = self
                 .hand_key
@@ -570,7 +570,7 @@ impl Position {
             self.board.set(to, Some(piece_after));
             self.board.set(from, None);
             if let Some(cap) = captured {
-                self.hands[mover.index()].increment(cap.kind);
+                self.hands[mover.index()].add_one(cap.kind);
                 self.board_key ^= crate::key::psq(cap, to);
                 self.hand_key = self
                     .hand_key
@@ -621,8 +621,7 @@ impl Position {
 
         #[cfg(debug_assertions)]
         if gives_check {
-            let oks = try_find_king(&self.board, self.side_to_move)
-                .expect("gives_check implies the now-side-to-move has a king");
+            let oks = self.board.king_square(self.side_to_move);
             let probed = crate::movegen::attackers_bb(&self.board, oks, mover);
             debug_assert!(
                 (child_checkers & !probed).is_empty(),
@@ -685,7 +684,7 @@ impl Position {
             let kind = m.dropped_piece_kind();
             let piece = Piece::new(kind, mover);
             self.board.set(to, None);
-            self.hands[mover.index()].increment(kind);
+            self.hands[mover.index()].add_one(kind);
             self.board_key ^= crate::key::psq(piece, to);
             self.hand_key = self
                 .hand_key
@@ -704,7 +703,7 @@ impl Position {
         self.xor_piece_partial(after, to);
         self.xor_piece_partial(piece_before, from);
         if let Some(cap) = undo.captured {
-            self.hands[mover.index()].decrement(cap.kind);
+            self.hands[mover.index()].remove_one(cap.kind);
             self.board_key ^= crate::key::psq(cap, to);
             self.hand_key = self
                 .hand_key

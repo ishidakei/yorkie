@@ -229,9 +229,7 @@ mod tests {
         let us = p.side_to_move();
         let king = p.king_square(us);
         let mut board = *p.board();
-        if let Some(k) = king {
-            board.set(k, None);
-        }
+        board.set(king, None);
         let mut all = Bitboard::EMPTY;
         for index in 0..Square::COUNT as u8 {
             let sq = Square::from_index(index).unwrap();

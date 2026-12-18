@@ -21,7 +21,7 @@ use crate::bitboard::{Bitboard, between, bishop_attacks, lance_attacks, ray_dir,
 use crate::board::pat;
 use crate::color::Color;
 use crate::move_::Move;
-use crate::movegen::{attackers_to_both, try_find_king};
+use crate::movegen::attackers_to_both;
 use crate::piece::Piece;
 use crate::position::Position;
 use crate::square::Square;
@@ -171,11 +171,12 @@ fn reveal_sliders(
 /// `(blockersForKing[c], pinners[~c])`. `blockersForKing[c]` is the single
 /// blockers between `c`'s king and an enemy sniper; `pinners[~c]` is the enemy
 /// snipers whose single blocker is one of `c`'s own pieces. Both are computed
-/// over the full pre-move board.
-pub(crate) fn slider_blockers(board: &crate::board::Board, c: Color) -> (Bitboard, Bitboard) {
-    let Some(ksq) = try_find_king(board, c) else {
-        return (Bitboard::EMPTY, Bitboard::EMPTY);
-    };
+/// over the full pre-move board. `ksq` is `c`'s king square.
+pub(crate) fn slider_blockers(
+    board: &crate::board::Board,
+    c: Color,
+    ksq: Square,
+) -> (Bitboard, Bitboard) {
     let enemy = c.flip();
 
     // `*_attacks(.., EMPTY)` gives the full ray to the edge — the reference's
@@ -414,7 +415,7 @@ mod equivalence {
         let board = pos.board();
         for c in [Color::Black, Color::White] {
             assert_eq!(
-                slider_blockers(board, c),
+                slider_blockers(board, c, board.king_square(c)),
                 oracle::slider_blockers_scalar_bb(board, c),
                 "slider_blockers disagrees with scalar oracle for {c:?}",
             );

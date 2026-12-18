@@ -48,6 +48,8 @@ impl Square {
     pub const FILES: u8 = 9;
     pub const RANKS: u8 = 9;
     pub const COUNT: usize = 81;
+    /// The square of the highest index.
+    pub const LAST: Square = Square::S80;
 
     pub const fn new(file: u8, rank: u8) -> Option<Self> {
         if file < Self::FILES && rank < Self::RANKS {

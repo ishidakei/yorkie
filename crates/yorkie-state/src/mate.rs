@@ -23,7 +23,7 @@ use crate::bitboard::{self, Bitboard};
 use crate::board::{Board, pat};
 use crate::color::Color;
 use crate::move_::Move;
-use crate::movegen::{attackers_bb_occ, is_in_promotion_zone, step_signed, try_find_king};
+use crate::movegen::{attackers_bb_occ, is_in_promotion_zone, step_signed};
 use crate::piece::{Piece, PieceKind};
 use crate::position::Position;
 use crate::square::Square;
@@ -233,7 +233,7 @@ fn snipers_to_king(board: &Board, ksq: Square, king_color: Color, avoid: Option<
 /// king and an enemy sniper, with all snipers removed from the occupancy first.
 #[cfg(test)]
 fn blockers_for_king(board: &Board, c: Color) -> Bb {
-    Bb(crate::see::slider_blockers(board, c).0)
+    Bb(crate::see::slider_blockers(board, c, board.king_square(c)).0)
 }
 
 /// `Position::pinned_pieces<C>(avoid)`: `C`'s own pieces pinned to `C`'s king,
@@ -241,9 +241,7 @@ fn blockers_for_king(board: &Board, c: Color) -> Bb {
 /// Unlike `blockers_for_king` this counts against the full occupancy rather
 /// than stripping the other snipers, which is what the reference does here.
 fn pinned_pieces_avoid(board: &Board, c: Color, avoid: Option<Square>) -> Bb {
-    let Some(ksq) = try_find_king(board, c) else {
-        return Bb::EMPTY;
-    };
+    let ksq = board.king_square(c);
     let snipers = snipers_to_king(board, ksq, c, avoid);
     let occ = occupied(board);
     let own = pieces_of_color(board, c);
@@ -301,9 +299,7 @@ fn can_king_escape(
     own: Bb,
 ) -> bool {
     let attacker = king_color.flip();
-    let Some(king_sq) = try_find_king(board, king_color) else {
-        return false;
-    };
+    let king_sq = board.king_square(king_color);
     let mut occ = base_occ.with(to);
     if from.is_some() {
         occ = occ.without(king_sq);
@@ -324,9 +320,7 @@ fn can_king_escape(
 /// pinned off its line? (`can_piece_capture`; `pinned` is `king_color`'s pin
 /// set, `slide` the occupancy.)
 fn can_piece_capture(board: &Board, king_color: Color, to: Square, pinned: Bb, slide: Bb) -> bool {
-    let Some(king_sq) = try_find_king(board, king_color) else {
-        return false;
-    };
+    let king_sq = board.king_square(king_color);
     let attackers = attackers_of_color(board, to, slide, king_color).sub(both_kings(board));
     for from in attackers.iter() {
         if pinned.is_empty() || !pinned.contains(from) || aligned(from, to, king_sq) {
@@ -955,7 +949,7 @@ impl Position {
     ///
     /// **Precondition:** the side to move is not in check.
     pub fn mate_1ply(&self) -> Option<Move> {
-        let ctx = mate_ctx(self)?;
+        let ctx = mate_ctx(self);
         let cands = Cands::for_king(ctx.us, ctx.sq_king);
         mate_dispatch(self, &ctx, &cands)
     }
@@ -964,13 +958,13 @@ impl Position {
     /// move-mate loop iterates its full piece bucket.
     #[cfg(test)]
     pub fn mate_1ply_unfiltered(&self) -> Option<Move> {
-        let ctx = mate_ctx(self)?;
+        let ctx = mate_ctx(self);
         mate_dispatch(self, &ctx, &Cands::unfiltered())
     }
 }
 
-/// Build the per-query [`Ctx`], or `None` when either king is missing.
-fn mate_ctx(pos: &Position) -> Option<Ctx<'_>> {
+/// Build the per-query [`Ctx`].
+fn mate_ctx(pos: &Position) -> Ctx<'_> {
     let board = pos.board();
     let us = pos.side_to_move();
     let them = us.flip();
@@ -981,8 +975,8 @@ fn mate_ctx(pos: &Position) -> Option<Ctx<'_>> {
     let (sq_king, our_king, blockers_them, blockers_us) = {
         let ci = pos.check_info();
         (
-            ci.enemy_king()?,
-            ci.own_king()?,
+            ci.enemy_king(),
+            ci.own_king(),
             Bb(ci.blockers(them)),
             Bb(ci.blockers(us)),
         )
@@ -991,7 +985,7 @@ fn mate_ctx(pos: &Position) -> Option<Ctx<'_>> {
     let occ_all = occupied(board);
     let occ_us = pieces_of_color(board, us);
 
-    Some(Ctx {
+    Ctx {
         board,
         us,
         them,
@@ -1004,7 +998,7 @@ fn mate_ctx(pos: &Position) -> Option<Ctx<'_>> {
         pinned: blockers_them.and(pieces_of_color(board, them)),
         dc_candidates: blockers_them.and(occ_us),
         our_pinned: blockers_us.and(occ_us),
-    })
+    }
 }
 
 /// Drop mates then move mates. `cands` gates only the move-mate loops: the

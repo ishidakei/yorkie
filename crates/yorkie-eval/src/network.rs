@@ -58,9 +58,6 @@ const E_RANK_TO_INDEX: [usize; 9] = [0, 0, 0, 1, 1, 1, 2, 2, 2];
 /// Select the layer-stack index for `pos` (`stack_index_for_nnue`). The
 /// own-king rank is taken in the side-to-move's forward frame and the
 /// enemy-king rank in the opposite one.
-///
-/// # Panics
-/// Panics if either king is missing.
 pub fn layer_stack_index(pos: &Position) -> usize {
     let stm = pos.side_to_move();
     let f_king = king_square(pos, stm);
@@ -87,9 +84,6 @@ pub fn layer_stack_index(pos: &Position) -> usize {
 ///
 /// The network is passed explicitly: there is no global registry, and the
 /// Evaluation layer never reaches up to Protocol for the loaded parameters.
-///
-/// # Panics
-/// Panics if `pos` is missing either king.
 pub fn evaluate<N: NetworkParams>(net: N, pos: &Position) -> i32 {
     let mut acc = Accumulator::new();
     acc.refresh(net, pos);
@@ -99,9 +93,6 @@ pub fn evaluate<N: NetworkParams>(net: N, pos: &Position) -> i32 {
 /// [`evaluate`] consuming an already-computed accumulator instead of
 /// refreshing. `acc` must be the accumulator for `pos`, both perspectives
 /// current; `pos` still supplies the side to move and the king ranks.
-///
-/// # Panics
-/// Panics if `pos` is missing either king.
 pub fn evaluate_with<N: NetworkParams>(net: N, acc: &Accumulator, pos: &Position) -> i32 {
     let bucket = layer_stack_index(pos);
     let score = forward(acc, pos.side_to_move(), net.stack(bucket));

@@ -139,9 +139,6 @@ impl FinnyCache {
 
     /// Rebuild `perspective`'s half of the accumulator for `pos` into `dst`,
     /// going through this cache.
-    ///
-    /// # Panics
-    /// Panics if `pos` is missing `perspective`'s king.
     pub(crate) fn refresh_into<N: NetworkParams>(
         &mut self,
         net: N,
@@ -157,10 +154,7 @@ impl FinnyCache {
             ..
         } = self;
 
-        let bucket = pos
-            .king_square(perspective)
-            .expect("position must have the perspective's king")
-            .index() as usize;
+        let bucket = pos.king_square(perspective).index() as usize;
         let entry = &mut entries[perspective.index()][bucket];
 
         active_features_into(pos, perspective, scratch_active);

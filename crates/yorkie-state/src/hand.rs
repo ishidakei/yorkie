@@ -29,6 +29,8 @@ impl Hand {
         self.0
     }
 
+    /// One more `kind` in hand, for a position being read in: the count stops
+    /// at the kind's total in one set.
     pub fn increment(&mut self, kind: PieceKind) {
         if let Some(idx) = Self::slot(kind) {
             let cap = MAX_BY_KIND[idx];
@@ -38,10 +40,29 @@ impl Hand {
         }
     }
 
-    pub fn decrement(&mut self, kind: PieceKind) {
-        if let Some(idx) = Self::slot(kind)
-            && self.0[idx] > 0
-        {
+    /// One more `kind` in hand, for a move made or unmade: a capture, or an
+    /// undone drop. A position is let into the engine with no more pieces of
+    /// a kind than one set has, and moves only pass pieces between the board
+    /// and the hands, so the count never passes that total and is not capped
+    /// here.
+    #[inline]
+    pub(crate) fn add_one(&mut self, kind: PieceKind) {
+        if let Some(idx) = Self::slot(kind) {
+            debug_assert!(
+                self.0[idx] < MAX_BY_KIND[idx],
+                "more {kind:?} than one set has"
+            );
+            self.0[idx] += 1;
+        }
+    }
+
+    /// One fewer `kind` in hand, for a move made or unmade: a drop, or an
+    /// undone capture. Both take a piece the hand holds, so the count is
+    /// never zero here.
+    #[inline]
+    pub(crate) fn remove_one(&mut self, kind: PieceKind) {
+        if let Some(idx) = Self::slot(kind) {
+            debug_assert!(self.0[idx] > 0, "no {kind:?} in hand to take");
             self.0[idx] -= 1;
         }
     }
@@ -96,13 +117,6 @@ mod tests {
             h.increment(PieceKind::Rook);
         }
         assert_eq!(h.count(PieceKind::Rook), 2);
-    }
-
-    #[test]
-    fn decrement_saturates_at_zero() {
-        let mut h = Hand::empty();
-        h.decrement(PieceKind::Lance);
-        assert_eq!(h.count(PieceKind::Lance), 0);
     }
 
     #[test]

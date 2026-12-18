@@ -96,13 +96,11 @@ pub(crate) fn dr_sign_for(color: Color) -> i8 {
     }
 }
 
-pub(crate) fn find_king(board: &Board, color: Color) -> Square {
-    try_find_king(board, color).unwrap_or_else(|| panic!("position has no {color:?} king"))
-}
-
-/// Like `find_king`, but returns `None` instead of panicking when no king of
-/// `color` is on the board. A pseudo-legal probe move that captures a king
-/// leaves exactly such a transient scratch state.
+/// `color`'s king square, or `None` when the board has none: the form for
+/// test oracles, which also read boards that are not game positions (a
+/// scratch board after a pseudo-legal probe move captured a king, a fixture
+/// with one king). The engine reads [`Board::king_square`].
+#[cfg(test)]
 pub(crate) fn try_find_king(board: &Board, color: Color) -> Option<Square> {
     board
         .pieces_pattern(color, crate::board::pat::KING)
@@ -424,9 +422,7 @@ pub(crate) fn drop_is_uchifuzume(pre: &Position, m: Move) -> bool {
     let to = m.to_sq();
     // A dropped pawn checks exactly the single square directly ahead of it, so
     // it can be uchifuzume only when the enemy king sits on that square.
-    let Some(king) = try_find_king(pre.board(), us.flip()) else {
-        return false;
-    };
+    let king = pre.board().king_square(us.flip());
     if !crate::bitboard::pawn_attacks(us, to).test(king) {
         return false;
     }
@@ -443,7 +439,7 @@ impl Position {
 
         let us = self.side_to_move();
         let them = us.flip();
-        let king = find_king(self.board(), them);
+        let king = self.board().king_square(them);
 
         debug_assert!(
             pawn_attacks(us, to).test(king),
@@ -522,7 +518,7 @@ pub(crate) fn is_uchifuzume_after_drop(
     if !m.is_drop() || m.dropped_piece_kind() != PieceKind::Pawn {
         return false;
     }
-    let opp_king_sq = find_king(post.board(), mover.flip());
+    let opp_king_sq = post.board().king_square(mover.flip());
     if !is_attacked_by(post.board(), opp_king_sq, mover) {
         return false;
     }

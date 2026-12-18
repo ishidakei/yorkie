@@ -77,12 +77,11 @@ fn king_safe_after(pos: &Position, mv: Move) -> bool {
         }
         board.set(mv.to_sq(), Some(mv.moved_piece_after()));
     }
-    match scratch.king_square(us) {
-        // `discount == sq` is harmless: occupancy on the tested square never
-        // blocks a ray that terminates there.
-        Some(king) => !scratch.is_attacked_discounting(king, us.flip(), king),
-        None => false,
-    }
+    // A move never captures its own side's king, so `us` still has one.
+    // `discount == sq` is harmless: occupancy on the tested square never
+    // blocks a ray that terminates there.
+    let king = scratch.king_square(us);
+    !scratch.is_attacked_discounting(king, us.flip(), king)
 }
 
 /// The raw pseudo-legal candidates for the position's check state, with `all`

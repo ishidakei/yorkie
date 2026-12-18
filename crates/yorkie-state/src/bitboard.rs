@@ -224,6 +224,33 @@ impl Bitboard {
             128
         }
     }
+
+    /// The least member square of a set that has one: the king square, read
+    /// off a one-king pattern set.
+    ///
+    /// The result is a square for every input, the empty set included (the
+    /// last square, index 80), so there is no `Option` to test and no panic
+    /// path: a caller that knows the set is not empty pays two `tzcnt`s and a
+    /// select.
+    #[inline]
+    pub(crate) const fn lowest_square(self) -> Square {
+        let i = if self.p[0] != 0 {
+            self.p[0].trailing_zeros()
+        } else {
+            // The bit of the last square stands in for a member, so the empty
+            // set reads as that square.
+            (self.p[1] | 1 << (N as u32 - 1 - LANE0_SPAN)).trailing_zeros() + LANE0_SPAN
+        };
+        // SAFETY: holds for every input. A non-zero lane 0 has its lowest set
+        // bit at 63 or below; lane 1 is read with bit 17 forced on, so its
+        // count is 17 or below and the sum is at most 63 + 17 = 80. Stating it
+        // folds `from_index`'s range check away.
+        unsafe { core::hint::assert_unchecked(i < N as u32) };
+        match Square::from_index(i as u8) {
+            Some(sq) => sq,
+            None => Square::LAST,
+        }
+    }
 }
 
 /// Debug-only guard on the spare-bit invariant.
@@ -1775,6 +1802,20 @@ mod tests {
             assert_eq!(bb.popcount(), 1);
             assert!(bb.test(sq));
             assert_eq!(bb.squares().next(), Some(sq));
+        }
+    }
+
+    /// The least member of every one- and two-square set is the iterator's
+    /// first square, across the lane boundary too; the empty set reads as the
+    /// last square.
+    #[test]
+    fn lowest_square_is_the_first_member() {
+        assert_eq!(Bitboard::EMPTY.lowest_square(), Square::LAST);
+        for a in all_squares() {
+            for b in all_squares() {
+                let bb = Bitboard::from_square(a) | Bitboard::from_square(b);
+                assert_eq!(Some(bb.lowest_square()), bb.squares().next());
+            }
         }
     }
 

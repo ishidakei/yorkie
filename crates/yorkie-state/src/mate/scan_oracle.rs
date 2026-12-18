@@ -481,9 +481,11 @@ const FILTER_SEEDS: &[&str] = &[
     // Both kings exposed with large hands of every droppable kind.
     "9/4k4/9/9/9/9/9/4K4/9 b RBGSNLP2rb2g2s2n2l2p 1",
     "4k4/9/9/9/9/9/9/9/4K4 b 2R2B2G2S2N2L9P 1",
-    // Promoted minors clustered in front of an exposed enemy king.
-    "4k4/3+P+P+P3/9/9/9/9/9/4K4/9 b GSNLRBrb 1",
-    "4k4/3+S+N+L3/9/9/9/9/9/4K4/9 b GSNLPrbg 1",
+    // Promoted minors clustered in front of an exposed enemy king, one rank
+    // short of checking it: a seed whose side not to move is in check lets a
+    // playout capture that king.
+    "4k4/9/3+P+P+P3/9/9/9/9/4K4/9 b GSNLRBrb 1",
+    "4k4/9/3+S+N+L3/9/9/9/9/4K4/9 b GSNLPrbg 1",
     // Silver, knight and lance origins near a third- or fourth-rank king.
     "9/9/4k4/2SSS4/2NNN4/2LLL4/9/4K4/9 b GP2g2s 1",
 ];
