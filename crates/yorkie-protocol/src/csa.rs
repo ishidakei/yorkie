@@ -593,7 +593,7 @@ impl<R: Read> LineReader<R> {
                 if std::mem::take(&mut self.skipping) {
                     return Ok(Received::TooLong);
                 }
-                let text = text.strip_suffix(b"\r").unwrap_or(text);
+                let text = text.trim_suffix(b"\r");
                 if text.len() > LINE_BYTES {
                     return Ok(Received::TooLong);
                 }

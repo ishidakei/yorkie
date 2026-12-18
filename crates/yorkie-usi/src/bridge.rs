@@ -709,7 +709,7 @@ impl Bridge {
             && let Some(at) = find(rest, b"this build's ")
         {
             let value = yorkie_state::text::split_token(&rest[at + 13..]).0;
-            let value = value.strip_suffix(b";").unwrap_or(value);
+            let value = value.trim_suffix(b";");
             self.max_moves = yorkie_state::text::atoi_u64(value);
         }
         if self.notices
@@ -1129,7 +1129,7 @@ impl Bridge {
                     Ok(text) => {
                         for line in text.split(|&b| b == b'\n') {
                             let line = line.trim_ascii();
-                            let line = line.strip_prefix(b"sfen ").unwrap_or(line);
+                            let line = line.trim_prefix(b"sfen ");
                             if !line.is_empty() {
                                 sfens.push(line.to_vec());
                             }

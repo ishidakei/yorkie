@@ -631,7 +631,7 @@ const fn piece_of(kind: PieceKind, color: Color, promoted: bool) -> Piece {
 fn lines(block: &[u8]) -> impl Iterator<Item = &[u8]> {
     block
         .split(|&b| b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .map(|line| line.trim_suffix(b"\r"))
 }
 
 /// Whether a line carries nothing a reader must act on: blank, or a `'`
@@ -664,7 +664,7 @@ pub fn parse_csa_position_into<'a>(
             None => (rest, &rest[rest.len()..]),
         };
         rest = after;
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_suffix(b"\r");
         if is_ignorable(line) {
             continue;
         }
@@ -1071,7 +1071,7 @@ mod tests {
         let mut text = Vec::new();
         text.extend_from_slice(b"' start\r\n");
         for line in lines(STARTPOS_CSA) {
-            text.extend_from_slice(line.strip_suffix(b" ").unwrap_or(line));
+            text.extend_from_slice(line.trim_suffix(b" "));
             text.extend_from_slice(b"\r\n");
         }
         assert_eq!(csa_position(&text).unwrap(), Position::startpos());

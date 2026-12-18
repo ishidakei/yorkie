@@ -561,7 +561,7 @@ pub(crate) fn clear_search_counts() {
 /// with the space before the first item.
 #[cfg(all(feature = "dupstats", feature = "verbose3"))]
 fn line_items(line: &[u8]) -> &[u8] {
-    line.strip_prefix(PREFIX).unwrap_or(line)
+    line.trim_prefix(PREFIX)
 }
 
 /// The widest `nodehist` line: the lead, two keys and their 20-digit values,

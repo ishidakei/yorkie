@@ -459,7 +459,7 @@ pub unsafe fn read_env() {
         std::fs::read(path)
             .expect("the reference file can be read")
             .split(|&b| b == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .map(|line| line.trim_suffix(b"\r"))
             .filter(|line| !line.is_empty())
             .map(parse_ref_line)
             .collect()

@@ -105,7 +105,7 @@ fn parse_spsa(contents: &str, label: &str) -> Result<Vec<(String, String, usize)
 
 /// A decimal integer with an optional sign, and nothing else.
 fn spsa_integer(value: &str) -> Option<i64> {
-    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let digits = value.trim_prefix(['-', '+']);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

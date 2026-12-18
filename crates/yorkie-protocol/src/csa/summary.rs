@@ -251,7 +251,7 @@ fn lines_with_offsets(block: &[u8]) -> impl Iterator<Item = (usize, usize, &[u8]
             .map_or(block.len(), |i| at + i);
         at = end + 1;
         let line = &block[start..end];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_suffix(b"\r");
         Some((start, end.min(block.len()), line))
     })
 }

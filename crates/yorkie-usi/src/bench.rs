@@ -152,7 +152,7 @@ const NOT_SUMMED: [&[u8]; 6] = [
 impl Totals {
     /// Add the items of one statistics line, `info string stats …`.
     pub fn add(&mut self, line: &[u8]) {
-        let items = line.strip_prefix(b"info string stats").unwrap_or(line);
+        let items = line.trim_prefix(b"info string stats");
         for item in yorkie_state::text::tokens(items) {
             let Some(eq) = item.iter().position(|&b| b == b'=') else {
                 continue;
