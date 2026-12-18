@@ -393,18 +393,17 @@ fn reduced_depth(new_depth: i32, r: i32, ply: i32, root_depth: i32, pv_node: boo
 
 /// The depth of a PV node's full-window search of a move, `new_depth` raised
 /// to 1 where the move would otherwise enter the quiescence search directly:
-/// at the root from the second iteration on, so that a completed root search
-/// never ends in a one-move PV, and for the transposition-table move when its
-/// entry is deep enough or holds a decisive value.
+/// at the root, so that a completed root search never ends in a one-move PV,
+/// and for the transposition-table move when its entry is deep enough or holds
+/// a decisive value.
 fn pv_search_depth(
     new_depth: i32,
     root_node: bool,
-    root_depth: i32,
     tt_move: bool,
     tt_value: Value,
     tt_depth: i32,
 ) -> i32 {
-    if (root_node && root_depth >= 2)
+    if root_node
         || (tt_move
             && ((is_valid(tt_value) && is_decisive(tt_value) && tt_depth > 0) || tt_depth > 1))
     {
@@ -1062,14 +1061,14 @@ pub struct QSearch<N: NetworkParams> {
     /// late-move reduction favours checks. Set before each line's aspiration
     /// search; `false` until the first is set.
     seek_mate: bool,
-    /// `failHighRecovery`: the plies still taken off the root depth after an
-    /// iteration whose first line failed high, given back two per iteration.
-    /// Cleared per `go`.
-    fail_high_recovery: i32,
     /// `ss->priorNMPFailHigh`, per stack cell: how many null-move cutoffs the
     /// nodes searched at this cell took since their parent cleared it. Beside
     /// the stack rather than in its cells, whose one cache line is full.
     nmp_fail_highs: [u32; STACK_LEN],
+    /// `ss->captureToAttacked`, per stack cell: whether the move made from the
+    /// cell's node is a capture onto a square the opponent attacked before it.
+    /// Beside the stack for the reason [`Self::nmp_fail_highs`] is.
+    capture_to_attacked: [bool; STACK_LEN],
     /// `threadIdx & 1`: whether this worker's index in its pool is odd. An odd
     /// worker's null move reduces a ply less. Set with the pool's shared
     /// counters; a lone worker is worker 0.
@@ -1686,8 +1685,8 @@ impl<N: NetworkParams> QSearch<N> {
             #[cfg(test)]
             first_checkpoint: None,
             seek_mate: false,
-            fail_high_recovery: 0,
             nmp_fail_highs: [0; STACK_LEN],
+            capture_to_attacked: [false; STACK_LEN],
             odd_worker: false,
             root_depth: 1,
             // Reserved to the longest PV a root move can hold, so the copy each
@@ -1972,11 +1971,12 @@ impl<N: NetworkParams> QSearch<N> {
     }
 
     /// Index the game up to `root`, the root of the search about to start, for
-    /// [`Self::repetition`]. A window of sixteen is the plain walk, which never
-    /// reads the index, so then nothing is built.
+    /// [`Self::repetition`]. A window of [`yorkie_state::REPETITION_WINDOW`]
+    /// is the plain walk, which never reads the index, so then nothing is
+    /// built.
     #[cfg(repetition_index)]
     fn index_root(&mut self, root: &Position) {
-        if self.repetition_look_back != 16 {
+        if self.repetition_look_back != yorkie_state::REPETITION_WINDOW {
             self.histories.history_index.rebuild(root);
         }
     }
@@ -3464,7 +3464,6 @@ impl<N: NetworkParams> QSearch<N> {
         self.best_move_changes = 0.0;
         self.nmp_min_ply = 0;
         self.seek_mate = false;
-        self.fail_high_recovery = 0;
         self.nmp_fail_highs.fill(0);
         // lowPlyHistory is refilled per `go`, and the main history kept
         // from earlier searches fades, since this root is a new position.
@@ -3958,10 +3957,6 @@ impl<N: NetworkParams> QSearch<N> {
         let line = &root_moves[pv_idx];
         #[cfg(not(feature = "verbose2"))]
         let line = &root_moves[0];
-        #[cfg(feature = "verbose2")]
-        let first_line = pv_idx == 0;
-        #[cfg(not(feature = "verbose2"))]
-        let first_line = true;
 
         // The threshold of the mate-seeking mode falls with the depth. It
         // decides where a mate is looked for, not how well the engine plays,
@@ -3978,18 +3973,12 @@ impl<N: NetworkParams> QSearch<N> {
         let mut alpha = (avg - delta).max(-VALUE_INFINITE);
         let mut beta = (avg + delta).min(VALUE_INFINITE);
 
-        // Each fail high shaves a ply off `adjusted_depth`, and the plies the
-        // first line's fail highs took in earlier iterations come back two at a
-        // time. A widened root takes no ply off: it reads every move it widens
-        // on an open window, so a later move beating beta is its normal course
-        // rather than a sign of an unsettled first move, and shaving a ply for
-        // each one, carried into the next iteration, leaves the deep iterations
-        // searching a few plies deep.
+        // Each fail high shaves a ply off `adjusted_depth`. A widened root
+        // takes no ply off: it reads every move it widens on an open window, so
+        // a later move beating beta is its normal course rather than a sign of
+        // an unsettled first move.
         let shave = !self.root_width.get().widens();
         let mut failed_high_cnt = 0;
-        if first_line {
-            self.fail_high_recovery = (self.fail_high_recovery - 2).max(0);
-        }
 
         let mut best_value;
 
@@ -4001,7 +3990,6 @@ impl<N: NetworkParams> QSearch<N> {
             let adjusted_depth = 1.max(
                 root_depth
                     - failed_high_cnt * shave as i32
-                    - self.fail_high_recovery
                     - 3 * (search_again_counter + 1) * 1024 / params::SEARCH_AGAIN_DIV.get(),
             );
             #[cfg(feature = "dupstats")]
@@ -4091,10 +4079,6 @@ impl<N: NetworkParams> QSearch<N> {
             delta += ((i64::from(delta) * i64::from(params::ASPIRATION_WIDEN.get()) / 128)
                 as Value)
                 .max(1);
-        }
-
-        if shave && failed_high_cnt > 0 && first_line {
-            self.fail_high_recovery = (failed_high_cnt + 1) / 2 + 2;
         }
 
         best_value
@@ -4375,10 +4359,12 @@ impl<N: NetworkParams> QSearch<N> {
         if let (true, Some(cap_piece)) = (capture, captured) {
             (params::LMR_CAPTURE_STAT.get() * piece_value(cap_piece)
                 + params::LMR_CAPTURE_HISTORY.get()
-                    * self
-                        .histories
-                        .capture
-                        .get(moved_piece, mv.to_sq(), cap_piece))
+                    * self.histories.capture.get(
+                        moved_piece,
+                        mv.to_sq(),
+                        self.capture_to_attacked[s],
+                        cap_piece,
+                    ))
                 / 128
         } else if capture {
             // A capture always carries a victim, so this arm is unreachable;
@@ -5147,6 +5133,7 @@ impl<N: NetworkParams> QSearch<N> {
                     - self.odd_worker as i32;
                 r -= self.seek_mate as i32 * r / 2;
                 self.stack[s].current_move = Some(Move::null());
+                self.capture_to_attacked[s] = false;
                 self.stack[s].cont_hist = NULL_MOVE_CONT_PLANE;
                 self.stack[s].cont_corr = CorrPlane::SENTINEL;
                 pos.do_null_move();
@@ -5216,6 +5203,12 @@ impl<N: NetworkParams> QSearch<N> {
                         self.nmp_fail_highs[s] += 1;
                         return null_value;
                     }
+                } else if null_value >= beta - params::NMP_NEAR_MISS.get() && depth >= 2 {
+                    // The pass only just failed low, so a real move is likely
+                    // to hold beta: the rest of the node is searched a ply
+                    // shallower. An unproven winning null score, which is not
+                    // returned above, lands here too.
+                    depth -= 1;
                 }
             }
             // The verification search above re-entered on this node's own
@@ -5270,6 +5263,8 @@ impl<N: NetworkParams> QSearch<N> {
                         crate::dupstats::NodeKind::of(pv_node, cut_node),
                     );
                     self.prefetch_child_corrections(node, mv);
+                    self.capture_to_attacked[s] =
+                        self.histories.threats(node, pos).all().test(mv.to_sq());
                     let undo = pos.do_move(mv);
                     let moved = mv.moved_piece_after();
                     self.stack[s].current_move = Some(mv);
@@ -5482,9 +5477,16 @@ impl<N: NetworkParams> QSearch<N> {
                 let mut lmr_depth = new_depth - r / 1024;
                 if capture || gives_check {
                     let victim = pos.board().get(mv.to_sq());
+                    let attacked = self.histories.threats(node, pos).all().test(mv.to_sq());
                     let capt_hist = match victim {
-                        Some(v) => self.histories.capture.get(moved_piece, mv.to_sq(), v),
-                        None => self.histories.capture.get_empty(moved_piece, mv.to_sq()),
+                        Some(v) => self
+                            .histories
+                            .capture
+                            .get(moved_piece, mv.to_sq(), attacked, v),
+                        None => self
+                            .histories
+                            .capture
+                            .get_empty(moved_piece, mv.to_sq(), attacked),
                     };
                     if !gives_check && lmr_depth < params::CAPTURE_FUTILITY_MAX_DEPTH.get() {
                         let futility_value = static_eval
@@ -5724,6 +5726,8 @@ impl<N: NetworkParams> QSearch<N> {
                 crate::dupstats::NodeKind::of(pv_node, cut_node),
             );
             self.prefetch_child_corrections(node, mv);
+            self.capture_to_attacked[s] =
+                capture && self.histories.threats(node, pos).all().test(mv.to_sq());
             let undo = pos.do_move_with_check(mv, gives_check);
             self.stack[s].current_move = Some(mv);
             self.stack[s].cont_hist =
@@ -5733,45 +5737,50 @@ impl<N: NetworkParams> QSearch<N> {
             self.push_accumulator(pos, mv, &acc_delta);
             new_depth += extension;
 
-            if self.stack[s].tt_pv {
-                r -= ttpv_reduction(pv_node, tt_value, alpha, tt_data.depth >= depth, cut_node);
-            }
-            r += params::LMR_OFFSET.get();
-            r -= move_count * params::LMR_MOVE_COUNT.get();
-            r -= correction_value.abs() / params::LMR_CORRECTION_DIV.get();
-            if cut_node {
-                r += params::LMR_CUT_NODE.get()
-                    + params::LMR_CUT_NODE_NO_TT_MOVE.get() * tt_move.is_none() as i32;
-            }
-            if tt_capture {
-                r += params::LMR_TT_CAPTURE.get();
-            }
-            if self.stack[s + 1].cutoff_cnt > 1 {
-                r += params::LMR_CUTOFF.get()
-                    + params::LMR_CUTOFF_MANY.get() * (self.stack[s + 1].cutoff_cnt > 2) as i32
-                    + params::LMR_CUTOFF_ALL_NODE.get() * all_node as i32;
-            } else if Some(mv) == tt_move {
-                r -= params::LMR_TT_MOVE.get();
-            }
-            let stat_score =
-                self.move_stat_score(us, moved_piece, mv, node, capture, undo.captured());
-            self.stack[s].stat_score = stat_score;
-            r -= stat_score * params::LMR_STAT_SCORE.get() / 4096;
-            // A quiet move that has to make up alpha's lead over the
-            // evaluation is reduced more, one behind it less.
-            if !capture && !is_decisive(alpha) {
-                r += params::LMR_ALPHA_EVAL.get() * (alpha - eval).clamp(-64, 96);
-            }
-            if all_node {
-                r += (i64::from(r) * i64::from(params::LMR_ALL_NODE.get())
-                    / i64::from(256 * depth + params::LMR_ALL_NODE_OFFSET.get()))
-                    as i32;
-            }
-            // While a mate is sought, a check is reduced a quarter less and any
-            // other move a quarter more.
-            if self.seek_mate && r > 0 {
-                let shift = if gives_check { -r } else { r };
-                r += shift / 4;
+            // At a non-PV node of depth one no move takes the reduced search,
+            // so the adjustments, and the move's statistics score, are left
+            // out there.
+            if pv_node || depth > 1 {
+                if self.stack[s].tt_pv {
+                    r -= ttpv_reduction(pv_node, tt_value, alpha, tt_data.depth >= depth, cut_node);
+                }
+                r += params::LMR_OFFSET.get();
+                r -= move_count * params::LMR_MOVE_COUNT.get();
+                r -= correction_value.abs() / params::LMR_CORRECTION_DIV.get();
+                if cut_node {
+                    r += params::LMR_CUT_NODE.get()
+                        + params::LMR_CUT_NODE_NO_TT_MOVE.get() * tt_move.is_none() as i32;
+                }
+                if tt_capture {
+                    r += params::LMR_TT_CAPTURE.get();
+                }
+                if self.stack[s + 1].cutoff_cnt > 1 {
+                    r += params::LMR_CUTOFF.get()
+                        + params::LMR_CUTOFF_MANY.get() * (self.stack[s + 1].cutoff_cnt > 2) as i32
+                        + params::LMR_CUTOFF_ALL_NODE.get() * all_node as i32;
+                } else if Some(mv) == tt_move {
+                    r -= params::LMR_TT_MOVE.get();
+                }
+                let stat_score =
+                    self.move_stat_score(us, moved_piece, mv, node, capture, undo.captured());
+                self.stack[s].stat_score = stat_score;
+                r -= stat_score * params::LMR_STAT_SCORE.get() / 4096;
+                // A quiet move that has to make up alpha's lead over the
+                // evaluation is reduced more, one behind it less.
+                if !capture && !is_decisive(alpha) {
+                    r += params::LMR_ALPHA_EVAL.get() * (alpha - eval).clamp(-64, 96);
+                }
+                if all_node {
+                    r += (i64::from(r) * i64::from(params::LMR_ALL_NODE.get())
+                        / i64::from(256 * depth + params::LMR_ALL_NODE_OFFSET.get()))
+                        as i32;
+                }
+                // While a mate is sought, a check is reduced a quarter less and any
+                // other move a quarter more.
+                if self.seek_mate && r > 0 {
+                    let shift = if gives_check { -r } else { r };
+                    r += shift / 4;
+                }
             }
 
             // A widened root reads each candidate move unreduced, with the
@@ -5892,7 +5901,6 @@ impl<N: NetworkParams> QSearch<N> {
                 new_depth = pv_search_depth(
                     new_depth,
                     root_node,
-                    self.root_depth,
                     Some(mv) == tt_move,
                     tt_value,
                     tt_data.depth,
@@ -6222,9 +6230,13 @@ impl<N: NetworkParams> QSearch<N> {
             && let Some(pc) = pos.board().get(psq)
             && let Some(cap) = prior_captured
         {
-            self.histories
-                .capture
-                .update(pc, psq, cap, params::PRIOR_CAPTURE_BONUS.get());
+            self.histories.capture.update(
+                pc,
+                psq,
+                self.capture_to_attacked[s - 1],
+                cap,
+                params::PRIOR_CAPTURE_BONUS.get(),
+            );
         }
 
         if best_value <= alpha {
@@ -7961,13 +7973,14 @@ mod tests {
         moves
     }
 
-    /// A twenty-ply cycle is a draw to a search with no look-back limit,
-    /// whether its earlier occurrence lies in the search or in the game before
-    /// the root, and nothing to one with the default window.
+    /// A twenty-ply cycle is a draw to a search whose window reaches it — the
+    /// default's, a wider one, or no limit at all — whether its earlier
+    /// occurrence lies in the search or in the game before the root, and
+    /// nothing to one with a narrower window.
     #[cfg(repetition_index)]
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_twenty_ply_cycle_is_a_draw_only_without_the_look_back_limit() {
+    fn a_twenty_ply_cycle_is_a_draw_only_to_a_window_that_reaches_it() {
         let net = zero_net();
         let _tt = fresh_tt();
         let moves = twenty_ply_laps(2);
@@ -7975,7 +7988,7 @@ mod tests {
         // root is the start (that occurrence in the search) or 21 plies in (it
         // is in the game before the root).
         for root in [0, 21] {
-            for (look_back, draw) in [(0, true), (16, false), (20, true), (19, false)] {
+            for (look_back, draw) in [(0, true), (16, false), (20, true), (19, false), (24, true)] {
                 let mut p = pos(TWO_KINGS);
                 for &m in &moves[..root] {
                     p.do_move(m);
@@ -9123,48 +9136,30 @@ mod tests {
         );
     }
 
-    /// From the second iteration on, a root move whose full-window search
-    /// would enter the quiescence search directly is searched at depth 1;
-    /// in the first iteration, and below the root, it is not.
+    /// A root move is searched at least a ply deep at any root depth, so a
+    /// completed root search never ends in a one-move PV.
     #[test]
-    fn a_root_move_is_searched_at_depth_one_from_the_second_iteration() {
-        for root_depth in [2, 3, 30] {
-            assert_eq!(
-                pv_search_depth(0, true, root_depth, false, VALUE_NONE, -6),
-                1
-            );
-            assert_eq!(
-                pv_search_depth(-1, true, root_depth, false, VALUE_NONE, -6),
-                1
-            );
-            assert_eq!(
-                pv_search_depth(4, true, root_depth, false, VALUE_NONE, -6),
-                4
-            );
-            assert_eq!(
-                pv_search_depth(0, false, root_depth, false, VALUE_NONE, -6),
-                0
-            );
-        }
-        assert_eq!(pv_search_depth(0, true, 1, false, VALUE_NONE, -6), 0);
+    fn a_root_move_is_searched_at_least_a_ply_deep() {
+        assert_eq!(pv_search_depth(0, true, false, VALUE_NONE, -6), 1);
+        assert_eq!(pv_search_depth(-1, true, false, VALUE_NONE, -6), 1);
+        assert_eq!(pv_search_depth(4, true, false, VALUE_NONE, -6), 4);
+        assert_eq!(pv_search_depth(0, false, false, VALUE_NONE, -6), 0);
         // The transposition-table move's own rule, root or not.
-        assert_eq!(pv_search_depth(0, false, 1, true, VALUE_NONE, 2), 1);
-        assert_eq!(pv_search_depth(0, false, 1, true, VALUE_NONE, 1), 0);
-        assert_eq!(pv_search_depth(0, false, 1, true, mate_in(5), 1), 1);
-        assert_eq!(pv_search_depth(0, false, 1, true, mate_in(5), 0), 0);
+        assert_eq!(pv_search_depth(0, false, true, VALUE_NONE, 2), 1);
+        assert_eq!(pv_search_depth(0, false, true, VALUE_NONE, 1), 0);
+        assert_eq!(pv_search_depth(0, false, true, mate_in(5), 1), 1);
+        assert_eq!(pv_search_depth(0, false, true, mate_in(5), 0), 0);
     }
 
-    /// The same rule in a root search: a depth-1 root node in the second
-    /// iteration (an aspiration re-search can reduce the root's depth to 1)
-    /// searches its first move a ply deep, so the move's PV goes on past it;
-    /// in the first iteration the move's reply is the quiescence search's,
-    /// which in the start position stands pat and leaves a one-move PV.
+    /// The same rule in a root search: a depth-1 root node searches its first
+    /// move a ply deep, so the move's PV goes on past it, in the first
+    /// iteration as in a later one.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_depth_one_root_search_in_the_second_iteration_builds_a_longer_pv() {
+    fn a_depth_one_root_search_builds_a_longer_pv() {
         let net = zero_net();
         let p = pos("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
-        for (root_depth, longer) in [(1, false), (2, true)] {
+        for root_depth in [1, 2] {
             let _tt = fresh_tt();
             let mut q = crate::worker_block::turns::search(net.network());
             q.nodes = 0;
@@ -9185,9 +9180,8 @@ mod tests {
                 Some(&mut root_moves),
             );
             let first = &root_moves[0];
-            assert_eq!(
+            assert!(
                 first.pv.len() > 1,
-                longer,
                 "root depth {root_depth}: PV {:?}",
                 first.pv
             );
@@ -9312,8 +9306,8 @@ mod tests {
             .find(|&m| !m.is_drop() && p.board().get(m.to_sq()).is_none())
             .expect("a quiet king move exists");
 
-        // depth 1, improving false ⇒ null fires when -1 >= beta + 390 - 13,
-        // i.e. beta <= -378. R is at least 7, depth-R < 0 ⇒ the child is
+        // depth 1, improving false ⇒ null fires when -1 >= beta + 368 - 14,
+        // i.e. beta <= -355. R is at least 7, depth-R < 0 ⇒ the child is
         // qsearch (no do_move). After the null move the child has no previous
         // move either, so it stands pat at FRESH_EVAL, and the null value is
         // its negation.
@@ -9330,7 +9324,7 @@ mod tests {
         );
         let (v, n) = {
             let mut q = crate::worker_block::turns::search(net.network());
-            let v = q.run_search(&mut p.clone(), -379, -378, 1, true, false);
+            let v = q.run_search(&mut p.clone(), -356, -355, 1, true, false);
             (v, q.nodes)
         };
         assert_eq!(
@@ -9339,7 +9333,7 @@ mod tests {
         );
         assert_eq!(n, 0, "null move + qsearch make no counted do_move");
 
-        // beta == -377: -1 >= -377 - 13 + 390 == 0 is false ⇒ null does not fire.
+        // beta == -354: -1 >= -354 - 14 + 368 == 0 is false ⇒ null does not fire.
         // The same table, emptied and re-seeded.
         tt.clear();
         prewrite(
@@ -9354,7 +9348,7 @@ mod tests {
         );
         let n2 = {
             let mut q = crate::worker_block::turns::search(net.network());
-            q.run_search(&mut p.clone(), -378, -377, 1, true, false);
+            q.run_search(&mut p.clone(), -355, -354, 1, true, false);
             q.nodes
         };
         assert!(n2 > 0, "at the boundary null move must not fire");

@@ -55,7 +55,7 @@ const PIECE_KIND_TO_REF: [u32; 8] = [
 /// Inverse of [`PIECE_KIND_TO_REF`], indexed by the reference 4-bit `PieceType`
 /// code (`pc & 0x0F`). Yields `(PieceKind, promoted)`. `None` for unused codes
 /// (`0` = NO_PIECE_TYPE; `15` = a non-move special value in the reference).
-const REF_TO_PIECE_KIND: [Option<(PieceKind, bool)>; 16] = [
+pub(crate) const REF_TO_PIECE_KIND: [Option<(PieceKind, bool)>; 16] = [
     None,                             // 0  NO_PIECE_TYPE
     Some((PieceKind::Pawn, false)),   // 1  PAWN
     Some((PieceKind::Lance, false)),  // 2  LANCE
@@ -256,6 +256,20 @@ impl Move {
         REF_TO_PIECE_KIND[code & 0x0F]
             .expect("Move::dropped_piece_kind: malformed move data")
             .0
+    }
+
+    /// The reference's 4-bit `PieceType` code of the piece occupying `to`
+    /// *after* the move ([`REF_TO_PIECE_KIND`]'s index), colour left out.
+    #[inline(always)]
+    pub(crate) const fn piece_code_after(self) -> usize {
+        ((self.to_bits() >> 16) & 0x0F) as usize
+    }
+
+    /// The same code for the piece before the move: a promotion's code with
+    /// its promotion bit cleared.
+    #[inline(always)]
+    pub(crate) const fn piece_code_before(self) -> usize {
+        self.piece_code_after() ^ ((self.is_promote() as usize) * PIECE_PROMOTE as usize)
     }
 
     /// Piece occupying `to` *after* the move (promoted form when

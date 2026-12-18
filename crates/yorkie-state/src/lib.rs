@@ -17,6 +17,7 @@ pub mod see;
 pub mod sfen;
 pub mod square;
 pub mod text;
+pub mod threats;
 
 pub use bitboard::Bitboard;
 pub use board::Board;
@@ -35,7 +36,7 @@ pub use packed_sfen::{
     sfen_pack,
 };
 pub use piece::{Piece, PieceKind};
-pub use position::{HistoryIndex, Position, RepetitionState, Undo};
+pub use position::{HistoryIndex, Position, REPETITION_WINDOW, RepetitionState, Undo};
 pub use search_movegen::{CheckSquares, ExtMove, MoveSink};
 pub use see::piece_value;
 pub use sfen::{
@@ -45,3 +46,4 @@ pub use sfen::{
 };
 pub use square::Square;
 pub use text::TextWriter;
+pub use threats::{LesserThreats, Threats};

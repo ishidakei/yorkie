@@ -871,11 +871,12 @@ const CFG_SWITCHES: &[(&str, &str)] = &[
     ("low_priority_worker", "low_priority_worker"),
 ];
 
-/// The `repetition_look_back` the search judges with its plain sixteen-ply
-/// walk alone. Any other value — a different window or none at all — compiles
+/// The `repetition_look_back` the search judges with its plain twenty-ply
+/// walk alone (the search state's `REPETITION_WINDOW`, which a build script
+/// cannot import). Any other value — a different window or none at all — compiles
 /// in the index of the game before the search root, behind
 /// [`REPETITION_INDEX_CFG`], which only the search's build script sets.
-const REPETITION_LOOK_BACK_WALKED: i64 = 16;
+const REPETITION_LOOK_BACK_WALKED: i64 = 20;
 
 /// The `cfg` behind which the search carries the index of the game before its
 /// root (see [`REPETITION_LOOK_BACK_WALKED`]).

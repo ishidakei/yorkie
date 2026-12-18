@@ -652,6 +652,32 @@ pub fn pawn_attacks(color: Color, sq: Square) -> Bitboard {
     PAWN_ATTACKS[color.index()][sq.index() as usize]
 }
 
+/// Squares the pawns of `color` on `pawns` attack, all at once.
+///
+/// A pawn's attack is the square one rank ahead on its own file, which in the
+/// file-major index is the neighbouring bit, so each lane is shifted by one.
+/// A lane holds whole files (`p[0]` files 0..=6, `p[1]` files 7 and 8), so no
+/// attack crosses from one lane into the other. `pawns` holds no square on
+/// `color`'s last rank, where no pawn stands: one there would be shifted onto
+/// the next file's first rank, or into a lane's spare bit.
+#[inline(always)]
+pub(crate) fn pawn_attacks_bb(color: Color, pawns: Bitboard) -> Bitboard {
+    match color {
+        Color::Black => {
+            debug_assert!((pawns & RANK_MASKS[0]).is_empty());
+            Bitboard {
+                p: [pawns.p[0] >> 1, pawns.p[1] >> 1],
+            }
+        }
+        Color::White => {
+            debug_assert!((pawns & RANK_MASKS[RANKS - 1]).is_empty());
+            Bitboard {
+                p: [pawns.p[0] << 1, pawns.p[1] << 1],
+            }
+        }
+    }
+}
+
 /// Squares a knight of `color` on `sq` attacks (step effect).
 pub fn knight_attacks(color: Color, sq: Square) -> Bitboard {
     KNIGHT_ATTACKS[color.index()][sq.index() as usize]
@@ -1368,6 +1394,47 @@ mod tests {
 
     fn dragon_attacks_oracle(sq: Square, occ: Bitboard) -> Bitboard {
         rook_attacks_oracle(sq, occ) | KING_ATTACKS[0][sq.index() as usize]
+    }
+
+    /// The whole-board pawn attack against the union of the per-square one,
+    /// for both colours, over every single pawn, every square a pawn may stand
+    /// on at once (the files at the lane edge among them) and 10_000
+    /// deterministic random placements (100 under miri).
+    #[test]
+    fn pawn_attacks_bb_is_the_union_of_the_per_square_attacks() {
+        let mut state: u128 = 0x0F1E_2D3C_4B5A_6978_8796_A5B4_C3D2_E1F0;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state & BOARD_MASK
+        };
+        for color in [Color::Black, Color::White] {
+            let last = match color {
+                Color::Black => 0,
+                Color::White => RANKS - 1,
+            };
+            let standing = !RANK_MASKS[last] & Bitboard::FULL;
+            let mut placements: Vec<Bitboard> =
+                standing.squares().map(Bitboard::from_square).collect();
+            placements.push(Bitboard::EMPTY);
+            placements.push(standing);
+            for _ in 0..if cfg!(miri) { 100 } else { 10_000 } {
+                placements.push(Bitboard::from_raw(rng()) & standing);
+            }
+            for pawns in placements {
+                let mut expected = Bitboard::EMPTY;
+                for sq in pawns.squares() {
+                    expected |= pawn_attacks(color, sq);
+                }
+                assert_eq!(
+                    pawn_attacks_bb(color, pawns),
+                    expected,
+                    "{color:?} pawns {:#x}",
+                    pawns.raw()
+                );
+            }
+        }
     }
 
     /// Every origin square and slider form, over empty, all-ones, and 100_000

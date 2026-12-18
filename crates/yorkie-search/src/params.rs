@@ -300,6 +300,9 @@ search_params! {
     /// large margin alone. At least 1, and the ply is never negative, so the
     /// cap is never below the term's floor of zero.
     NMP_EVAL_PLY_DIV = b"nmp_eval_ply_div", 1..=256;
+    /// Null-move pruning: how far below beta a failed null move may score for
+    /// the rest of the node to be searched a ply shallower.
+    NMP_NEAR_MISS = b"nmp_near_miss", 0..=1000;
     /// Internal iterative reduction: the depth from which a node without a
     /// transposition-table move is searched a ply shallower. At least 2, so the
     /// reduced node is still a full-width one.
@@ -781,6 +784,11 @@ search_params! {
     MP_GOOD_CAPTURE_SEE_DIV = b"mp_good_capture_see_div", 1024..=1000000;
     /// The score above which a quiet move is tried before the bad captures.
     MP_GOOD_QUIET_THRESHOLD = b"mp_good_quiet_threshold", -60000..=60000;
+    /// A quiet move's score: the bonus for leaving a square a lesser enemy
+    /// piece attacks, and the malus for entering one, per unit of the moved
+    /// piece's value. Below 512, so with a dragon's value the term stays
+    /// under 2^20.
+    MP_THREAT = b"mp_threat", 0..=512;
 }
 
 /// Built from YaneuraOu's values, as the test configs build, the scaled time

@@ -18,11 +18,14 @@ const HAND_KINDS: [PieceKind; 7] = [
     PieceKind::Rook,
 ];
 
-/// Maximum look-back, in plies, for repetition detection
-/// (`Position::max_repetition_ply`). Searching further back is rarely
-/// productive and measurably slows the engine, so the walk is capped here
-/// regardless of `plies_from_null`.
-const MAX_REPETITION_PLY: i32 = 16;
+/// Maximum look-back, in plies, of the search's repetition walk
+/// (`MAX_REPETITION_PLY`, the reference's tournament-build window). Searching
+/// further back is rarely productive and measurably slows the engine, so the
+/// walk is capped here regardless of `plies_from_null`.
+pub const REPETITION_WINDOW: u32 = 20;
+
+/// [`REPETITION_WINDOW`] as the walk counts it.
+const MAX_REPETITION_PLY: i32 = REPETITION_WINDOW as i32;
 
 /// Deepest ply a search descends to (`MAX_PLY`). The search layer holds the
 /// same value, but the stacks below have to be sized for it here, one layer
@@ -189,7 +192,7 @@ pub(crate) struct StateInfo {
     pub gives_check: bool,
     pub board_key: u64,
     /// Plies since the last null move or the setup root. Bounds the repetition
-    /// look-back to `min(16, plies_from_null)`, so detection never crosses a
+    /// look-back to `min(20, plies_from_null)`, so detection never crosses a
     /// null move.
     pub plies_from_null: i32,
     /// The run, counted in twos, of consecutive checking moves by each colour
@@ -891,7 +894,7 @@ impl Position {
 
     /// Classify the current position as a repetition from the search's
     /// viewpoint (`Position::is_repetition`): walk back
-    /// `min(16, plies_from_null)` plies in steps of two and classify the
+    /// `min(20, plies_from_null)` plies in steps of two and classify the
     /// nearest earlier occurrence, wherever it lies relative to the search root
     /// — in the search or in the game played before it.
     ///
@@ -971,12 +974,12 @@ impl Position {
     }
 
     /// [`Self::is_repetition`] over a look-back window `look_back` plies wide
-    /// instead of sixteen, `0` meaning no limit: the window then reaches back
+    /// instead of twenty, `0` meaning no limit: the window then reaches back
     /// to the last null move, or to the start of the game.
     ///
     /// The verdict is that of the nearest earlier occurrence in the window,
     /// decided exactly as [`Self::is_repetition`] decides it; a window of
-    /// sixteen is that function itself. Any other window walks only the states
+    /// twenty is that function itself. Any other window walks only the states
     /// after the last one `before_root` holds — the search tree, when the index
     /// was built at the search root — and finds an earlier occurrence among
     /// those it holds with one probe of the board key, so a node's cost does
@@ -1096,7 +1099,7 @@ impl Position {
     /// side to move are equal. The occurrences are counted over this
     /// position's whole line, the current state included, and so is the
     /// position the line was set up from, before its first move. There is no
-    /// look-back limit: neither the sixteen-ply window of the search rule nor
+    /// look-back limit: neither the twenty-ply window of the search rule nor
     /// a null move bounds the count. A null move is no occurrence of its own
     /// but a move that does not give check, so it ends the passing side's run
     /// of checks.
@@ -1169,7 +1172,7 @@ impl Position {
     /// the perpetual-check outcomes, one dominating the other for superior
     /// and inferior — so the walk looks for that same state, nearest first.
     /// It walks every state in the window, so it costs what the plain
-    /// sixteen-ply judgement costs per ply of window.
+    /// twenty-ply judgement costs per ply of window.
     ///
     /// With `inferior` unset, the verdict looked for is the one
     /// [`Self::is_repetition_within_without_inferior`] gives.
@@ -2414,7 +2417,7 @@ mod tests {
             let index = p.history_index();
             [
                 p.is_repetition_without_inferior(),
-                p.is_repetition_within_without_inferior(16, &HistoryIndex::default()),
+                p.is_repetition_within_without_inferior(20, &HistoryIndex::default()),
                 p.is_repetition_within_without_inferior(0, &HistoryIndex::default()),
                 p.is_repetition_within_without_inferior(0, &index),
                 p.is_repetition_within_without_inferior(30, &index),
@@ -2564,7 +2567,7 @@ mod tests {
     }
 
     #[test]
-    fn is_repetition_looks_back_at_most_sixteen_plies() {
+    fn is_repetition_looks_back_at_most_twenty_plies() {
         // The fillers stand on a different board, so the only earlier
         // occurrence is the root, `len` plies back.
         let mut other = superiority_board();
@@ -2580,8 +2583,8 @@ mod tests {
             assemble(superiority_board(), &states, superiority_state(0, 0))
         };
 
-        assert_eq!(with_root_back(16).is_repetition(), RepetitionState::Draw);
-        assert_eq!(with_root_back(18).is_repetition(), RepetitionState::None);
+        assert_eq!(with_root_back(20).is_repetition(), RepetitionState::Draw);
+        assert_eq!(with_root_back(22).is_repetition(), RepetitionState::None);
     }
 
     /// A state of the [`superiority_board`] with the given hands, Black to
@@ -2641,7 +2644,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cycle_longer_than_sixteen_plies_is_judged_only_without_the_limit() {
+    fn a_cycle_longer_than_twenty_plies_is_judged_only_without_the_limit() {
         let none = [0, 0];
         let cases = [
             (
@@ -2665,19 +2668,19 @@ mod tests {
                 none,
                 RepetitionState::Inferior,
             ),
-            // Black, to move, has checked with every move of the 18-ply cycle.
+            // Black, to move, has checked with every move of the 22-ply cycle.
             (
                 "perpetual check by the side to move",
                 black_hand(0, 0),
                 black_hand(0, 0),
-                [18, 0],
+                [22, 0],
                 RepetitionState::Lose,
             ),
             (
                 "perpetual check by the opponent",
                 black_hand(0, 0),
                 black_hand(0, 0),
-                [0, 18],
+                [0, 22],
                 RepetitionState::Win,
             ),
             // One move of the cycle did not check, so it is a draw.
@@ -2685,7 +2688,7 @@ mod tests {
                 "checks broken within the cycle",
                 black_hand(0, 0),
                 black_hand(0, 0),
-                [16, 16],
+                [20, 20],
                 RepetitionState::Draw,
             ),
         ];
@@ -2695,7 +2698,7 @@ mod tests {
         for (name, earlier, current, checks, verdict) in cases {
             // The earlier occurrence at the root, and further into the line.
             for &at in places {
-                let len = at + 18;
+                let len = at + 22;
                 let p = line_with(
                     len,
                     &[(at, recurring_state(earlier, [0, 0]))],
@@ -2703,9 +2706,9 @@ mod tests {
                 );
                 assert_eq!(p.is_repetition(), RepetitionState::None, "{name}, at {at}");
                 assert_eq!(
-                    p.is_repetition_within(16, &p.history_index()),
+                    p.is_repetition_within(20, &p.history_index()),
                     RepetitionState::None,
-                    "{name}, at {at}: a window of sixteen is the default's",
+                    "{name}, at {at}: a window of twenty is the default's",
                 );
                 assert_eq!(
                     unlimited_verdict_for_every_root(&p),
@@ -2713,7 +2716,7 @@ mod tests {
                     "{name}, at {at}"
                 );
                 for (window, expected) in
-                    [(17, RepetitionState::None), (18, verdict), (40, verdict)]
+                    [(21, RepetitionState::None), (22, verdict), (40, verdict)]
                 {
                     assert_eq!(
                         p.is_repetition_within(window, &p.history_index()),
@@ -2726,7 +2729,7 @@ mod tests {
     }
 
     /// The earlier occurrence a verdict came from, for every verdict kind,
-    /// within sixteen plies and beyond them when the window allows it.
+    /// within twenty plies and beyond them when the window allows it.
     #[cfg(feature = "verbose3")]
     #[test]
     fn the_origin_of_a_verdict_is_the_occurrence_it_matched() {
@@ -2739,17 +2742,17 @@ mod tests {
                 "perpetual check by the side to move",
                 black_hand(0, 0),
                 black_hand(0, 0),
-                [18, 0],
+                [22, 0],
             ),
             (
                 "perpetual check by the opponent",
                 black_hand(0, 0),
                 black_hand(0, 0),
-                [0, 18],
+                [0, 22],
             ),
         ];
         for (name, earlier, current, checks) in cases {
-            for (at, back) in [(0, 18), (3, 18), (12, 18), (5, 8), (2, 4)] {
+            for (at, back) in [(0, 22), (3, 22), (12, 22), (5, 8), (2, 4)] {
                 let len = at + back;
                 let p = line_with(
                     len,
@@ -2757,11 +2760,11 @@ mod tests {
                     recurring_state(current, checks.map(|c| c.min(back as u16))),
                 );
                 assert_eq!(p.timeline_index(), len);
-                let within_16 = (back <= 16).then_some(at);
+                let within_20 = (back <= 20).then_some(at);
                 assert_eq!(
-                    p.repetition_origin(16, true),
-                    within_16,
-                    "{name}, at {at}, 16"
+                    p.repetition_origin(20, true),
+                    within_20,
+                    "{name}, at {at}, 20"
                 );
                 assert_eq!(
                     p.repetition_origin(0, true),
@@ -2886,8 +2889,10 @@ mod tests {
         let mut verdicts = Vec::new();
         for &m in moves.iter().cycle().take(plies) {
             p.do_move(m);
-            assert_eq!(p.is_repetition(), RepetitionState::None);
-            verdicts.push(unlimited_verdict_for_every_root(&p));
+            let unlimited = unlimited_verdict_for_every_root(&p);
+            // The search's own twenty-ply window just reaches the recurrence.
+            assert_eq!(p.is_repetition(), unlimited);
+            verdicts.push(unlimited);
         }
         assert!(
             verdicts[..19].iter().all(|&v| v == RepetitionState::None),
@@ -2945,7 +2950,7 @@ mod tests {
         // among the moves between.
         let mut rng = Rng(0x005E_ED0F_A11C_7C1E);
         let mut found = [0usize; 6];
-        let mut beyond_sixteen = 0;
+        let mut beyond_twenty = 0;
         for game in 0..40 {
             let mut p = Position::empty();
             for (file, rank, kind, color) in [
@@ -3011,7 +3016,7 @@ mod tests {
                     if look_back == 0 {
                         found[walked as usize] += 1;
                         if p.is_repetition() == RepetitionState::None {
-                            beyond_sixteen += usize::from(walked != RepetitionState::None);
+                            beyond_twenty += usize::from(walked != RepetitionState::None);
                         }
                     }
                 }
@@ -3022,8 +3027,8 @@ mod tests {
             "every verdict should come up in the playouts: {found:?}",
         );
         assert!(
-            beyond_sixteen > 0,
-            "some verdict should come from further back than sixteen plies",
+            beyond_twenty > 0,
+            "some verdict should come from further back than twenty plies",
         );
     }
 
@@ -3308,7 +3313,7 @@ mod tests {
     }
 
     #[test]
-    fn game_repetition_counts_occurrences_far_beyond_sixteen_plies() {
+    fn game_repetition_counts_occurrences_far_beyond_twenty_plies() {
         let hands = black_hand(0, 0);
         let at = |places: &[usize]| -> Vec<_> {
             places

@@ -33,7 +33,7 @@
 //! reference: repetition is handled by scoring, never by filtering the move out
 //! of the picker.
 
-use yorkie_state::{CheckSquares, Color, ExtMove, Move, MoveSink, Position};
+use yorkie_state::{CheckSquares, Color, ExtMove, LesserThreats, Move, MoveSink, Position};
 
 use crate::config::GENERATE_ALL_LEGAL_MOVES;
 use crate::history::{ContPlane, LowPly, PawnPlane, PieceSquare};
@@ -288,19 +288,20 @@ fn sort_quiets(a: &mut [ExtMove], limit: i32) {
 // alone.
 
 /// `score<CAPTURES>` for a single capture `$m` of `$pos`, against the tables of
-/// the bundle `$h`.
+/// the bundle `$h`; `$attacked` is every square the opponent attacks.
 ///
 /// The moving-piece index is the **after-promotion** piece: using the pre-move
 /// piece would index `captureHistory` wrongly for promoting captures.
 macro_rules! score_capture {
-    ($h:expr, $pos:expr, $m:expr) => {{
-        let (pos, m): (&Position, Move) = ($pos, $m);
+    ($h:expr, $pos:expr, $m:expr, $attacked:expr) => {{
+        let (pos, m, attacked): (&Position, Move, ::yorkie_state::Bitboard) = ($pos, $m, $attacked);
         let to = m.to_sq();
         // A capture's destination always holds the victim, so this is never
         // `None`; `0` on the impossible miss keeps the hot scorer panic-free.
         match pos.board().get(to) {
             Some(victim) => {
-                $h.capture.get(m.moved_piece_after(), to, victim)
+                $h.capture
+                    .get(m.moved_piece_after(), to, attacked.test(to), victim)
                     + ::yorkie_state::piece_value(victim) * $crate::params::MP_CAPTURE_WEIGHT.get()
                         / 256
             }
@@ -368,6 +369,8 @@ fn score_quiet(
         value += params::MP_CHECK_BONUS.get();
     }
 
+    value += threat_term(m, &yorkie_state::Threats::of(pos).by_lesser());
+
     // lowPlyHistory near the root. Integer division truncates toward zero
     // exactly as the C++ `/` does.
     if (ply as usize) < LOW_PLY_HISTORY_SIZE {
@@ -389,8 +392,7 @@ fn score_quiet(
 /// (`score_quiet_at!`), so the scorer holds no reference into them.
 ///
 /// Reads continuation planes `[0][1][2][3][5]` — index `4` is deliberately
-/// absent. The Stockfish "threat by a lesser piece" term is `#if STOCKFISH`-
-/// only in the reference, so it is omitted.
+/// absent.
 #[derive(Clone, Copy)]
 struct QuietScorer {
     us: Color,
@@ -398,29 +400,41 @@ struct QuietScorer {
     cont: [ContPlane; 5],
     /// `lowPlyHistory[ply]` and `1 + ply`, near the root only.
     low_ply: Option<(LowPly, i32)>,
+    /// Where each kind of piece is attacked by a less valuable enemy piece.
+    lesser: LesserThreats,
 }
 
 impl Histories {
     /// The node's [`QuietScorer`]: `pos` at `ply`, with the continuation
     /// planes `planes`.
     #[inline(always)]
-    fn quiet_scorer(&self, pos: &Position, ply: i32, planes: [ContPlane; 6]) -> QuietScorer {
+    fn quiet_scorer(&mut self, pos: &Position, ply: Ply, planes: [ContPlane; 6]) -> QuietScorer {
         QuietScorer {
             us: pos.side_to_move(),
             pawn: self.shared.pawn_plane(pos.pawn_key()),
             cont: [planes[0], planes[1], planes[2], planes[3], planes[5]],
-            low_ply: LowPly::new(ply).map(|row| (row, 1 + ply)),
+            low_ply: LowPly::new(ply.get()).map(|row| (row, 1 + ply.get())),
+            lesser: self.threats(ply, pos).by_lesser(),
         }
     }
 }
 
+/// A quiet move's term for the attacks of less valuable enemy pieces: a bonus
+/// for leaving a square one of them attacks, a malus for entering one, each
+/// the moved piece's value times `mp_threat`. A promotion leaves as the piece
+/// it was and enters as the piece it becomes; a drop leaves nothing.
+#[inline(always)]
+fn threat_term(m: Move, lesser: &LesserThreats) -> i32 {
+    lesser.crossing(m) * params::MP_THREAT.get()
+}
+
 /// `score<QUIETS>` for `$m` of `$pos`, against the tables of the bundle `$h`,
 /// at the node the [`QuietScorer`] `$s` was resolved for; `$cs` is the node's
-/// `checkSquares` snapshot.
+/// `checkSquares` snapshot. The scorer is borrowed, not copied, for each move.
 macro_rules! score_quiet_at {
     ($h:expr, $s:expr, $pos:expr, $m:expr, $cs:expr) => {{
-        let (s, pos, m, check_squares): (QuietScorer, &Position, Move, &CheckSquares) =
-            ($s, $pos, $m, $cs);
+        let (s, pos, m, check_squares): (&QuietScorer, &Position, Move, &CheckSquares) =
+            (&$s, $pos, $m, $cs);
         let ps = PieceSquare::new(m.moved_piece_after(), m.to_sq());
 
         let mut value = $h.main.get(s.us, m) * params::MP_MAIN_WEIGHT.get() / 256;
@@ -437,6 +451,8 @@ macro_rules! score_quiet_at {
         if check_squares.gives_direct_check(m) && pos.see_ge(m, params::MP_CHECK_SEE.get()) {
             value += params::MP_CHECK_BONUS.get();
         }
+
+        value += threat_term(m, &s.lesser);
 
         // Integer division truncates toward zero exactly as the C++ `/` does.
         if let Some((row, divisor)) = s.low_ply {
@@ -756,16 +772,19 @@ impl Histories {
         self.generate_capture_list(mp, pos);
 
         // `score<CAPTURES>` / `score<EVASIONS>` against the *live* tables.
-        let evasion = mp.kind == Kind::Evasion;
         let plane = mp.cont_planes[0];
         let slot = mp.slot.index();
-        for i in 0..self.pickers[slot].len() {
-            let mv = self.pickers[slot][i].mv;
-            self.pickers[slot][i].value = if evasion {
-                score_evasion!(self, pos, mv, plane)
-            } else {
-                score_capture!(self, pos, mv)
-            };
+        if mp.kind == Kind::Evasion {
+            for i in 0..self.pickers[slot].len() {
+                let mv = self.pickers[slot][i].mv;
+                self.pickers[slot][i].value = score_evasion!(self, pos, mv, plane);
+            }
+        } else if !self.pickers[slot].is_empty() {
+            let attacked = self.threats(mp.slot.ply(), pos).all();
+            for i in 0..self.pickers[slot].len() {
+                let mv = self.pickers[slot][i].mv;
+                self.pickers[slot][i].value = score_capture!(self, pos, mv, attacked);
+            }
         }
 
         // `partial_insertion_sort` with `i32::MIN` promotes every element, so
@@ -857,7 +876,7 @@ impl Histories {
         // board is fixed for the picker's lifetime, so the snapshot is valid for
         // every quiet scored here.
         let check_squares = pos.check_squares();
-        let scorer = self.quiet_scorer(pos, mp.slot.ply().get(), mp.cont_planes);
+        let scorer = self.quiet_scorer(pos, mp.slot.ply(), mp.cont_planes);
         let slot = mp.slot.index();
         for i in mp.end_captures..self.pickers[slot].len() {
             let mv = self.pickers[slot][i].mv;
@@ -1212,7 +1231,7 @@ mod twin {
                 let value = if self.kind == Kind::Evasion {
                     score_evasion!(hist, pos, m, self.cont_planes[0])
                 } else {
-                    score_capture!(hist, pos, m)
+                    score_capture!(hist, pos, m, yorkie_state::Threats::of(pos).all())
                 };
                 self.scratch.scored.push(ExtMove { mv: m, value });
             }
@@ -1397,6 +1416,46 @@ mod tests {
 
     fn is_capture(p: &Position, m: Move) -> bool {
         !m.is_drop() && p.board().get(m.to_sq()).is_some()
+    }
+
+    /// A gold leaving a square a pawn attacks gains the bonus, one entering a
+    /// square a silver attacks pays the malus, a drop pays only for where it
+    /// lands, and a move between two attacked squares nets nothing. A pawn
+    /// has no less valuable attacker, so its moves are untouched.
+    #[test]
+    fn a_quiet_move_is_scored_by_the_lesser_pieces_attacking_its_squares() {
+        // White's pawn on 5d attacks 5e, its silver on 4c attacks 4d.
+        let p = pos("4k4/9/5s3/4p4/4GG3/9/8P/9/8K b G 1");
+        let lesser = yorkie_state::Threats::of(&p).by_lesser();
+        let term = |usi: &str| {
+            let m = legal_moves(&p)
+                .into_iter()
+                .find(|&m| format_usi_move(m) == usi)
+                .unwrap_or_else(|| panic!("{usi} is legal"));
+            threat_term(m, &lesser)
+        };
+        let unit = 540 * params::MP_THREAT.get();
+        assert_eq!(term("5e5f"), unit);
+        assert_eq!(term("4e4d"), -unit);
+        assert_eq!(term("G*4d"), -unit);
+        assert_eq!(term("G*6e"), 0);
+        assert_eq!(term("5e4d"), 0);
+        assert_eq!(term("1g1f"), 0);
+    }
+
+    /// The capture history keeps a capture onto an attacked square apart from
+    /// the same capture onto an unattacked one.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn the_capture_history_splits_on_the_attacked_destination() {
+        let mut h = init_histories();
+        let rook = Piece::new(PieceKind::Rook, Color::Black);
+        let pawn = Piece::new(PieceKind::Pawn, Color::White);
+        let to = Square::new(4, 3).unwrap();
+        let before = h.capture.get(rook, to, false, pawn);
+        h.capture.update(rook, to, true, pawn, 5000);
+        assert_eq!(h.capture.get(rook, to, false, pawn), before);
+        assert!(h.capture.get(rook, to, true, pawn) > before);
     }
 
     //   qsearch picker (init histories): MVV / capture-first behaviour
@@ -1623,7 +1682,8 @@ mod tests {
     fn split_and_check(p: &Position, hist: &Histories, emitted: &[Move]) -> bool {
         let is_cap = |m: Move| !m.is_drop() && p.board().get(m.to_sq()).is_some();
         let first_quiet = emitted.iter().position(|&m| !is_cap(m));
-        let cap_score = |m: Move| score_capture!(hist, p, m);
+        let attacked = yorkie_state::Threats::of(p).all();
+        let cap_score = |m: Move| score_capture!(hist, p, m, attacked);
         match first_quiet {
             None => emitted
                 .iter()
@@ -1849,7 +1909,9 @@ mod tests {
         // after construction is what an eager design would have missed.
         let victim = p.board().get(cap_b.to_sq()).unwrap();
         let moved = cap_b.moved_piece_after();
-        h.capture.update(moved, cap_b.to_sq(), victim, 12_000);
+        let attacked = yorkie_state::Threats::of(&p).all().test(cap_b.to_sq());
+        h.capture
+            .update(moved, cap_b.to_sq(), attacked, victim, 12_000);
 
         // Fresh picker, no TT, both captures scored at CAPTURE_INIT against the
         // updated table: cap_b (bumped) must now precede cap_a.
@@ -1868,7 +1930,8 @@ mod tests {
         let tt_out = h2.next_move(&mut mp, &p).unwrap();
         assert_eq!(tt_out, cap_a, "TT move leads");
         // Bump cap_b between the TT stage and CAPTURE_INIT.
-        h2.capture.update(moved, cap_b.to_sq(), victim, 12_000);
+        h2.capture
+            .update(moved, cap_b.to_sq(), attacked, victim, 12_000);
         let rest = {
             let mut v = Vec::new();
             while let Some(m) = h2.next_move(&mut mp, &p) {
@@ -1961,7 +2024,7 @@ mod tests {
 
             let check_squares = p.check_squares();
             for ply in [0, 1, 4, 5, 6, 40] {
-                let scorer = h.quiet_scorer(&p, ply, planes);
+                let scorer = h.quiet_scorer(&p, Ply::new(ply).unwrap(), planes);
                 for &m in &quiets {
                     assert_eq!(
                         score_quiet_at!(h, scorer, &p, m, &check_squares),
@@ -2083,8 +2146,8 @@ mod tests {
     /// stays in the quiet buffer until it is yielded. A king gives no direct
     /// check (the king's check squares are empty, as in the reference), so it
     /// gets no check term: it stays below the partial-sort limit and does not
-    /// take a slot in the sorted prefix. Were it scored as a check, its slot
-    /// would displace 3d2c behind 5f5e in the unsorted tail.
+    /// take a slot in the sorted prefix, and the quiets come out in the order
+    /// the real scores sort them into, the king step left out where it lies.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn illegal_king_step_next_to_the_enemy_king_gets_no_check_term() {
@@ -2110,12 +2173,21 @@ mod tests {
 
         // Every quiet below the sort limit, except the direct checks (which the
         // check term lifts over it) and four moves bumped over it. That makes
-        // eight sorted quiets; a ninth, the king step, would displace 3d2c.
+        // eight sorted quiets; a ninth, the king step, would displace 3d2c. The
+        // rook's step to 1e enters a square a lesser piece attacks, so its
+        // continuation entry is raised too, over the malus that costs it.
         let mut h = crate::worker_block::turns::histories();
         h.main.fill(-3000);
         for usi in ["6e6d", "8f9d", "3e1e", "3d2d"] {
             h.main.update(us, find(usi), 4000);
         }
+        let rook_step = find("3e1e");
+        h.continuation.update_at(
+            SENTINEL_PLANES[0],
+            rook_step.moved_piece_after(),
+            rook_step.to_sq(),
+            8000,
+        );
         let check_squares = p.check_squares();
         let score = |m: Move| score_quiet(&p, m, ply, &h, SENTINEL_PLANES, &check_squares);
 
@@ -2139,12 +2211,33 @@ mod tests {
             ],
         );
 
+        // The quiets come out in the order of the buffer the real scores sort,
+        // the good ones first, and the king step, which took no sorted slot,
+        // is dropped where it lies.
+        let mut buffer: Vec<ExtMove> = raw
+            .iter()
+            .map(|&mv| ExtMove {
+                mv,
+                value: score(mv),
+            })
+            .collect();
+        partial_insertion_sort(&mut buffer, limit);
+        let legal_in_order = |good: bool| -> Vec<String> {
+            buffer
+                .iter()
+                .filter(|e| (e.value > good_quiet_threshold()) == good && p.is_legal(e.mv))
+                .map(|e| format_usi_move(e.mv))
+                .collect()
+        };
+        let mut expected = legal_in_order(true);
+        expected.extend(legal_in_order(false));
         let emitted = collect_usi(main_picker(&p, None, depth, ply), &p, &mut h);
-        let at = |usi: &str| emitted.iter().position(|s| s == usi).unwrap();
-        assert!(
-            at("3d2c") < at("5f5e"),
-            "the reference yields 3d2c before 5f5e here: {emitted:?}",
-        );
+        let quiets: Vec<String> = emitted
+            .into_iter()
+            .filter(|usi| raw.iter().any(|&m| format_usi_move(m) == *usi))
+            .collect();
+        assert_eq!(quiets, expected);
+        assert!(!quiets.contains(&"4g5g".to_string()));
     }
 
     //   The single-buffer production picker must yield an IDENTICAL sequence to

@@ -8,7 +8,7 @@
 //! modelled as flat indices into the continuation tables.
 
 use yorkie_eval::NetworkParams;
-use yorkie_state::{Color, Move, Piece, Position, Square};
+use yorkie_state::{Color, Move, Piece, Position, Square, Threats};
 use yorkie_storage::{VALUE_NONE, Value};
 
 use crate::history::{
@@ -17,7 +17,7 @@ use crate::history::{
     SharedHistories, Spaced, TtMoveHistory,
 };
 use crate::params;
-use crate::qsearch::{PickerStack, Ply, QSearch};
+use crate::qsearch::{PLY_RANGE, PickerStack, Ply, QSearch};
 pub use crate::worker_block::WorkerHistories;
 
 // The reference `clear()` init values. Each parameter's range lies inside
@@ -141,6 +141,12 @@ pub struct Histories {
     /// in every search.
     #[cfg(repetition_index)]
     pub history_index: yorkie_state::HistoryIndex,
+    /// The threat maps of the position each ply stands on, computed the
+    /// first time the node asks for them ([`Self::threats`]). Not a history
+    /// table: they ride in this bundle because the picker's stages, methods of
+    /// the bundle, read them beside the tables, and the search reads them
+    /// from the same node's moves.
+    threats: [ThreatSlot; PLY_RANGE],
     /// The [`MovePicker`](crate::movepick::MovePicker) buffers, two per ply
     /// ([`PickerStack`]). Not a history table either: they ride in this bundle
     /// because the picker's stages are methods of it, which fill a buffer with
@@ -153,6 +159,23 @@ pub struct Histories {
     /// What a buffer holds between two pickers is never read: the stage that
     /// first writes a buffer empties it first.
     pub(crate) pickers: Spaced<PickerStack>,
+}
+
+/// The [`Threats`] of one ply's position, with the board key they were
+/// computed for.
+#[derive(Clone, Copy)]
+struct ThreatSlot {
+    board_key: u64,
+    threats: Threats,
+}
+
+impl ThreatSlot {
+    /// The empty board with Black to move, whose board key is zero: nothing on
+    /// it is attacked.
+    const EMPTY_BOARD: ThreatSlot = ThreatSlot {
+        board_key: 0,
+        threats: Threats::EMPTY,
+    };
 }
 
 // Each table starts on its own 64 KiB boundary, in the order declared.
@@ -189,14 +212,16 @@ impl Histories {
             ));
             (&raw mut (*at).shared).write(shared);
             crate::worker_block::write_picker_stack(&raw mut (*at).pickers.0);
-            // Room for a game of a thousand plies before the root. A window of
-            // sixteen never reads the index, so it gets none.
+            // Room for a game of a thousand plies before the root. The plain
+            // walk's window never reads the index, so it gets none.
             #[cfg(repetition_index)]
-            (&raw mut (*at).history_index).write(if crate::config::REPETITION_LOOK_BACK == 16 {
-                yorkie_state::HistoryIndex::default()
-            } else {
-                yorkie_state::HistoryIndex::with_capacity(1024)
-            });
+            (&raw mut (*at).history_index).write(
+                if crate::config::REPETITION_LOOK_BACK as u32 == yorkie_state::REPETITION_WINDOW {
+                    yorkie_state::HistoryIndex::default()
+                } else {
+                    yorkie_state::HistoryIndex::with_capacity(1024)
+                },
+            );
             let bundle = &mut *at;
             bundle.main.fill(main_history_init());
             bundle.capture.fill(capture_history_init());
@@ -205,7 +230,26 @@ impl Histories {
                 .continuation_correction
                 .fill(continuation_correction_init());
             bundle.low_ply.fill(0);
+            bundle.threats.fill(ThreatSlot::EMPTY_BOARD);
         }
+    }
+
+    /// The threat maps of `pos`, the position the node at `ply` stands on.
+    ///
+    /// A slot is keyed by the board key it was computed for, so a ply that has
+    /// moved on to another position recomputes them, and every ask on the same
+    /// node after the first is a read. The board key is the board and the side
+    /// to move, which is all the maps depend on.
+    #[inline(always)]
+    pub(crate) fn threats(&mut self, ply: Ply, pos: &Position) -> &Threats {
+        let i = ply.index();
+        if self.threats[i].board_key != pos.board_key() {
+            self.threats[i] = ThreatSlot {
+                board_key: pos.board_key(),
+                threats: Threats::of(pos),
+            };
+        }
+        &self.threats[i].threats
     }
 
     /// Swap in a different node's shared tables, leaving the per-worker tables
@@ -444,6 +488,7 @@ impl<N: NetworkParams> QSearch<N> {
     ) {
         let moved_piece = best_move.moved_piece_after();
         let prev = node.cell() - 1;
+        let threats = self.histories.threats(node, pos).all();
 
         let mut bonus = (params::STAT_BONUS_DEPTH.get() * depth + params::STAT_BONUS_OFFSET.get())
             .min(params::STAT_BONUS_MAX.get())
@@ -482,6 +527,7 @@ impl<N: NetworkParams> QSearch<N> {
             self.histories.capture.update(
                 moved_piece,
                 best_move.to_sq(),
+                threats.test(best_move.to_sq()),
                 captured,
                 bonus * params::CAPTURE_BONUS_SCALE.get() / 1024,
             );
@@ -509,6 +555,7 @@ impl<N: NetworkParams> QSearch<N> {
                 self.histories.capture.update(
                     moved,
                     mv.to_sq(),
+                    threats.test(mv.to_sq()),
                     captured,
                     -malus * params::CAPTURE_MALUS_SCALE.get() / 1024,
                 );
@@ -728,11 +775,16 @@ mod tests {
         assert_eq!(hist.low_ply.get(0, m), 0);
         assert_eq!(hist.low_ply.get(LOW_PLY_HISTORY_SIZE - 1, m), 0);
         // captureHistory init -731 (occupied-victim and empty-victim slots).
-        assert_eq!(hist.capture.get(bs, to, bp), capture_history_init() as i32);
-        assert_eq!(
-            hist.capture.get_empty(bs, to),
-            capture_history_init() as i32
-        );
+        for attacked in [false, true] {
+            assert_eq!(
+                hist.capture.get(bs, to, attacked, bp),
+                capture_history_init() as i32
+            );
+            assert_eq!(
+                hist.capture.get_empty(bs, to, attacked),
+                capture_history_init() as i32
+            );
+        }
         // pawnHistory init -1292, across distinct pawn-key planes.
         assert_eq!(hist.shared.pawn_get(0, bs, to), pawn_history_init() as i32);
         assert_eq!(
@@ -1115,12 +1167,13 @@ mod tests {
         let depth = 6;
         // bestMove != ttMove here (ttMove is none), so the +378 term is 0.
         let bonus = (133 * depth - 85).min(1379) + 38 * q.stack[ss - 1].stat_score / 1024;
-        let pre = q.histories.capture.get(rook, to, captured) as i16;
+        let attacked = yorkie_state::Threats::of(&pos).all().test(to);
+        let pre = q.histories.capture.get(rook, to, attacked, captured) as i16;
 
         q.update_all_stats(&pos, node(ss), best, None, &[], &[], depth, None, false);
 
         assert_eq!(
-            q.histories.capture.get(rook, to, captured),
+            q.histories.capture.get(rook, to, attacked, captured),
             apply_gravity(pre, bonus * 1423 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }
@@ -1238,7 +1291,8 @@ mod tests {
 
         let depth = 4;
         let malus = (968 * depth - 235).min(2244);
-        let pre = q.histories.capture.get(rook, cto, captured) as i16;
+        let attacked = yorkie_state::Threats::of(&pos).all().test(cto);
+        let pre = q.histories.capture.get(rook, cto, attacked, captured) as i16;
 
         q.update_all_stats(
             &pos,
@@ -1253,7 +1307,7 @@ mod tests {
         );
 
         assert_eq!(
-            q.histories.capture.get(rook, cto, captured),
+            q.histories.capture.get(rook, cto, attacked, captured),
             apply_gravity(pre, -malus * 1380 / 1024, CAPTURE_HISTORY_D) as i32,
         );
     }

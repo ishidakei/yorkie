@@ -18,7 +18,7 @@
 //! `lazy_smp_spread` on, this script sets the `cfg` of the same name, behind
 //! which the workers' move-order spread is compiled, with `lazy_smp_defer`
 //! on, the one behind which a worker puts off a move another worker is
-//! searching, and with a `repetition_look_back` other than 16, the
+//! searching, and with a `repetition_look_back` other than 20, the
 //! `repetition_index` behind which each worker indexes the game before its
 //! root; off, none of it exists.
 //!
@@ -182,7 +182,7 @@ fn emit_switch_cfgs(on: &[&str]) {
 
 /// Set the `cfg` behind which the search carries the index of the game before
 /// its root when the config's `repetition_look_back` is not the plain
-/// sixteen-ply walk's, or when the build carries the `repetition-index`
+/// twenty-ply walk's, or when the build carries the `repetition-index`
 /// feature, which compiles the same code in under any config.
 fn emit_repetition_index_cfg(on: &[&str]) {
     println!("cargo::rustc-check-cfg=cfg({REPETITION_INDEX_CFG})");

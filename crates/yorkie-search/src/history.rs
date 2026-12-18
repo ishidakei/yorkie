@@ -273,10 +273,12 @@ impl PieceSquare {
 }
 
 /// The storage of a [`CapturePieceToHistory`].
-pub(crate) type CaptureTable = [[[i16; CAPTURED_NB]; SQ_NB]; PIECE_NB];
+pub(crate) type CaptureTable = [[[[i16; CAPTURED_NB]; 2]; SQ_NB]; PIECE_NB];
 
-/// `captureHistory[pc][to][type_of(captured)]` — the capture-ordering bonus for
-/// "moved piece `pc` captures a `captured`-type piece on square `to`".
+/// `captureHistory[pc][to][attacked][type_of(captured)]` — the
+/// capture-ordering bonus for "moved piece `pc` captures a `captured`-type
+/// piece on square `to`", kept apart for a `to` the opponent attacks before
+/// the capture and one it does not.
 #[repr(C, align(65536))]
 pub struct CapturePieceToHistory {
     /// The dimensions are part of the type, so an entry's address is one
@@ -304,31 +306,42 @@ impl CapturePieceToHistory {
             .iter_mut()
             .flatten()
             .flatten()
+            .flatten()
             .for_each(|e| *e = v);
     }
 
-    /// The bonus for `moved` capturing `captured` on `to`. `0` for the
-    /// zero-filled table.
-    pub fn get(&self, moved: Piece, to: Square, captured: Piece) -> i32 {
-        self.table[piece_code(moved)][to.index() as usize][captured_code(captured)] as i32
+    /// The bonus for `moved` capturing `captured` on `to`, a square the
+    /// opponent attacks when `attacked`. `0` for the zero-filled table.
+    pub fn get(&self, moved: Piece, to: Square, attacked: bool, captured: Piece) -> i32 {
+        self.table[piece_code(moved)][to.index() as usize][attacked as usize]
+            [captured_code(captured)] as i32
     }
 
     /// The entry for `moved` moving to an **empty** `to` — the `NO_PIECE`
     /// (index `0`) victim slot the main search reads for a non-capturing check
-    /// (`captureHistory[movedPiece][to][type_of(NO_PIECE)]`).
-    pub fn get_empty(&self, moved: Piece, to: Square) -> i32 {
-        self.table[piece_code(moved)][to.index() as usize][0] as i32
+    /// (`captureHistory[movedPiece][to][attacked][type_of(NO_PIECE)]`).
+    pub fn get_empty(&self, moved: Piece, to: Square, attacked: bool) -> i32 {
+        self.table[piece_code(moved)][to.index() as usize][attacked as usize][0] as i32
     }
 
-    /// Gravity-update the entry for `moved` capturing `captured` on `to`
-    /// (`D = 10692`).
+    /// Gravity-update the entry for `moved` capturing `captured` on `to`, a
+    /// square the opponent attacks when `attacked` (`D = 10692`).
     #[inline(always)]
-    pub fn update(&mut self, moved: Piece, to: Square, captured: Piece, bonus: i32) {
-        self.table[piece_code(moved)][to.index() as usize][captured_code(captured)] = apply_gravity(
-            self.table[piece_code(moved)][to.index() as usize][captured_code(captured)],
-            bonus,
-            CAPTURE_HISTORY_D,
+    pub fn update(
+        &mut self,
+        moved: Piece,
+        to: Square,
+        attacked: bool,
+        captured: Piece,
+        bonus: i32,
+    ) {
+        let (m, t, a, c) = (
+            piece_code(moved),
+            to.index() as usize,
+            attacked as usize,
+            captured_code(captured),
         );
+        self.table[m][t][a][c] = apply_gravity(self.table[m][t][a][c], bonus, CAPTURE_HISTORY_D);
     }
 }
 

@@ -45,7 +45,7 @@ const KING_VALUE: i32 = 15000;
 
 /// `Eval::PieceValue[piece]` — the value of a concrete board piece, with
 /// promoted pieces returning their promoted value.
-pub fn piece_value(p: Piece) -> i32 {
+pub const fn piece_value(p: Piece) -> i32 {
     use crate::piece::PieceKind;
     match (p.kind, p.promoted) {
         (PieceKind::Pawn, false) => PAWN_VALUE,
