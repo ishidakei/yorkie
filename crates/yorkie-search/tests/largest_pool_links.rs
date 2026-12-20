@@ -3,10 +3,10 @@
 //!
 //! Every worker's tables live in one static region whose size is the worker
 //! count times one block, and the transposition table is a static array of the
-//! configured size. Code reaches the table's start with a 32-bit PC-relative
-//! `lea`, so a link that placed the worker region between the code and the
-//! table would stop linking once the region passed 2 GiB — a failure no build
-//! with a small pool shows. This test builds the crate's own unit-test binary
+//! configured size. Code names the table's start as a 32-bit absolute address,
+//! so a link that placed the worker region before the table would stop linking
+//! once the region pushed the table past 2 GiB — a failure no build with a
+//! small pool shows. This test builds the crate's own unit-test binary
 //! under a config with `threads` and `usi_hash` at the schema's upper bounds
 //! and asserts that the link succeeds.
 //!

@@ -64,8 +64,8 @@ Rust ツールチェインは [`rust-toolchain.toml`](rust-toolchain.toml) で�
 cargo build --release
 ```
 
-- ビルドされる実行ファイルはエンジン本体の `target/release/yorkie` と、USI
-  ブリッジの `target/release/yorkie-usi` です。ブリッジから使うエンジンは、後述の
+- ビルドされる実行ファイルはエンジン本体の `target/x86_64-unknown-linux-gnu/release/yorkie` と、USI
+  ブリッジの `target/x86_64-unknown-linux-gnu/release/yorkie-usi` です。ブリッジから使うエンジンは、後述の
   `verbose1` / `verbose2` / `verbose3` のどれかを付けてビルドしておく必要があります。
 - [`.cargo/config.toml`](.cargo/config.toml) が全プロファイルに
   `-C target-cpu=native` を適用します。生成されるバイナリはビルドしたマシンの
@@ -73,6 +73,20 @@ cargo build --release
 - 同じファイルは `-C llvm-args=-align-all-functions=5` も適用し、すべての関数の
   先頭を 32 バイト境界にそろえます。探索の内容（局面ごとのノード数と指し手）は
   変わらず、AMD EPYC 9B45 で測った 1 スレッドの探索速度は 1.5% ほど上がります。
+- エンジンは位置独立実行形式（PIE）ではなく固定アドレスに置かれる実行形式
+  （ELF の型が `EXEC`）としてリンクされます。同じファイルが
+  `-C relocation-model=static` を適用し、コードは静的変数や定数表を絶対アドレスで
+  参照します。AMD EPYC 9B45 で測ると、探索の内容は同じまま、PIE のビルドより
+  実行命令数が 1.9% 少なくなります。
+- このフラグはビルドスクリプトや手続きマクロには適用できません（手続きマクロは
+  共有ライブラリとしてリンクされるためです）。そこで同じファイルがビルド対象を
+  `x86_64-unknown-linux-gnu` と明示し（`build.target`）、フラグがビルド対象の
+  成果物だけに届くようにしています。実行ファイルの置き場所が
+  `target/release/` ではなく `target/x86_64-unknown-linux-gnu/release/` になるのは
+  このためです。
+- 環境変数 `RUSTFLAGS` を与えると、`.cargo/config.toml` のフラグの一覧は丸ごと
+  置き換わります。その場合も `-C relocation-model=static` を含めてください。
+  含めないと、ストレージ層のビルドスクリプトがその旨を表示してビルドを止めます。
 
 リリースビルドのバイナリには、DWARF の行テーブル（どの命令がどのソース行から
 生まれたかの対応表）が入ります。`perf annotate` や `objdump -dS` が実行中の
@@ -81,7 +95,7 @@ cargo build --release
 大会機に置くバイナリでは、ビルドしたあとに取り除けます。
 
 ```bash
-strip --strip-debug target/release/yorkie
+strip --strip-debug target/x86_64-unknown-linux-gnu/release/yorkie
 ```
 
 消えるのは DWARF セクションだけで、シンボルテーブルは残ります（`perf` は関数名を
@@ -158,11 +172,11 @@ cargo build --release -F random
 
 ```bash
 YORKIE_CSA_HOST=<ホスト> YORKIE_CSA_PORT=<ポート> YORKIE_CSA_ID=<ログイン名> \
-  YORKIE_CSA_PASSWORD=<パスワード> ./target/release/yorkie
+  YORKIE_CSA_PASSWORD=<パスワード> ./target/x86_64-unknown-linux-gnu/release/yorkie
 ```
 
 GUI や対局プログラムなどの USI ホストから使うときは、エンジンではなく USI
-ブリッジ `target/release/yorkie-usi` をエンジンとして登録します。ブリッジは既定で
+ブリッジ `target/x86_64-unknown-linux-gnu/release/yorkie-usi` をエンジンとして登録します。ブリッジは既定で
 同じディレクトリの `yorkie` を起動するので、そのエンジンは `verbose1` / `verbose2` /
 `verbose3` のどれか（`go depth` などの検討用の指定も使うなら `verbose2` か
 `verbose3`）を付けてビルドします。
@@ -174,7 +188,7 @@ cargo build --release -F verbose2
 正しくビルドできたかは USI ハンドシェイクで手早く確認できます。
 
 ```bash
-printf 'usi\nquit\n' | ./target/release/yorkie-usi
+printf 'usi\nquit\n' | ./target/x86_64-unknown-linux-gnu/release/yorkie-usi
 ```
 
 `id name` / `id author` と最後の `usiok` が出力されれば成功です。どのビルドにも
@@ -194,17 +208,30 @@ yorkie perft sfen <SFEN> moves <m1> [<m2> …] <depth>
 ### 大きな領域を固定アドレスに置くビルド（`YORKIE_REGIONS`）
 
 置換表、評価関数のパラメータ、ワーカーごとの領域、NUMA ノードごとの領域は、
-既定ではバイナリの BSS に置かれ、アドレスはリンク時に決まります。バイナリは位置独立
-実行形式なので、コードはこれらの領域のアドレスを `rip` 相対で計算するか、メモリから
-読み出してから参照します。
+既定ではバイナリの BSS に置かれ、アドレスはリンク時に決まります。バイナリは固定
+アドレスの実行形式なので、置換表は命令の中の 32 ビットの変位として、ワーカーごと・
+ノードごとの領域は 64 ビットの即値として、絶対アドレスで参照されます。評価関数の
+パラメータだけは先頭のアドレスを `rip` 相対で 1 回求めてレジスタに置き、そこからの
+オフセットで参照します。絶対アドレスを各命令に埋め込むと評価関数の内側のループが
+長くなり、探索が遅くなるためです。
 
 ビルド時に環境変数 `YORKIE_REGIONS=mapped` を与えると、これらの領域のアドレスが
 ソースに書かれた定数になります。置換表は `0x70000000` から始まり、評価関数の
 パラメータはその直下に、ワーカーごと・ノードごとの領域は置換表の後ろに並びます。
 プロセスは起動するとすぐ、ほかのスレッドを作る前、何かを出力する前に、各領域を
-`mmap`（`MAP_FIXED_NOREPLACE`）でそのアドレスに割り当てます。領域を参照する命令には
-定数のアドレスがそのまま入り、ベースになるレジスタを用意する命令が要りません。
-1 つのバイナリが持つ配置はどちらか一方だけで、実行中に切り替える仕組みはありません。
+`mmap`（`MAP_FIXED_NOREPLACE`）でそのアドレスに割り当てます。領域のアドレスは
+リンクの結果ではなくソースで決まり、評価関数のパラメータを含め、領域を参照する命令には
+定数のアドレスがそのまま入ります。1 つのバイナリが持つ配置はどちらか一方だけで、
+実行中に切り替える仕組みはありません。
+
+実行中のプロセスで、起動のたびに同じアドレスに置かれるものと、ランダムなアドレスに
+置かれるものは次のとおりです。
+
+| 起動のたびに同じアドレス | 起動のたびにランダムなアドレス |
+| --- | --- |
+| 実行ファイルのコード、定数、データ、BSS（`0x200000` から。BSS の配置では置換表などの領域もここに入ります） | スタック、vDSO、共有ライブラリ（`libc` など） |
+| `mapped` の配置での各領域 | カーネルがアドレスを選ぶ `mmap`（メモリアロケータの領域など） |
+| | `brk` のヒープ（開始位置は実行ファイルの末尾から 1 GiB の範囲） |
 
 | `YORKIE_REGIONS` | 領域の置き場所 |
 | --- | --- |
@@ -219,14 +246,14 @@ yorkie perft sfen <SFEN> moves <m1> [<m2> …] <depth>
 
 ```bash
 YORKIE_REGIONS=mapped cargo build --release
-cp target/release/yorkie target/release/yorkie-mmap
+cp target/x86_64-unknown-linux-gnu/release/yorkie target/x86_64-unknown-linux-gnu/release/yorkie-mmap
 cargo build --release
-cp target/release/yorkie target/release/yorkie-bss
-target/release/yorkie-mmap || target/release/yorkie-bss
+cp target/x86_64-unknown-linux-gnu/release/yorkie target/x86_64-unknown-linux-gnu/release/yorkie-bss
+target/x86_64-unknown-linux-gnu/release/yorkie-mmap || target/x86_64-unknown-linux-gnu/release/yorkie-bss
 ```
 
-アドレスを割り当てられなかったときは `yorkie-bss` が代わりに起動し、同じ探索を
-します。`yorkie-bss` だけを起動する使い方もそのまま動きます。同じ `target`
+アドレスを割り当てられなかったときは `yorkie-bss` が代わりに起動して同じ探索をし、
+`yorkie-bss` だけを起動する使い方もそのまま動きます。同じ `target`
 ディレクトリで 2 回ビルドするため、ビルド時間はおよそ 2 倍になります
 （`cpu_assignment = "auto"` で `cpu_ledger` の記録ファイルから受け取る CPU も、2 つのビルドで同じになります）。
 
@@ -336,7 +363,7 @@ TOML はフラットな `key = value` の並びで、キーの集合・型・範
 出現数を数えます。
 
 ```bash
-objdump -d target/release/yorkie | grep -c vpdpbusd
+objdump -d target/x86_64-unknown-linux-gnu/release/yorkie | grep -c vpdpbusd
 ```
 
 - 0 以外なら AVX-512（F + BW、VNNI）実装が選ばれています。
@@ -352,7 +379,7 @@ CPU 向けのビルドでは、特徴変換器などが SIMD 実装でも計数�
 ZMM レジスタの使用有無で判別できます。
 
 ```bash
-objdump -d target/release/yorkie | grep -c '%zmm'
+objdump -d target/x86_64-unknown-linux-gnu/release/yorkie | grep -c '%zmm'
 ```
 
 上の 2 つのビルドではそれぞれ 2382 と 0 でした。
@@ -775,9 +802,9 @@ info string stats nodes=4183920 tt_update=2791044 eval_dup=10233 evals=2397140 e
   待ちます。
 - `YORKIE_CSA_STARTUP_COMMAND` と `YORKIE_CSA_AFTER_GAME_COMMAND` を設定すると、
   決まった時点でコマンドを実行します。
-  - 起動時のコマンドは、評価関数、置換表、定跡の読み込みが終わってから、最初に
+  - 起動時のコマンドは評価関数、置換表、定跡の読み込みが終わってから、最初に
     接続する前に 1 回だけ実行します。
-  - 対局後のコマンドは、対局の終了を受け取って処理したあと（中断した対局を
+  - 対局後のコマンドは対局の終了を受け取って処理したあと（中断した対局を
     終わったものとみなしたときを含む）、サーバーから次の行を読む前に実行します。
     つなぎ直すのは、コマンドが終わってからです。
   - どちらも対局の持ち時間が減っているあいだには実行しません。
@@ -909,7 +936,7 @@ info string stats nodes=4183920 tt_update=2791044 eval_dup=10233 evals=2397140 e
 
 ```bash
 cargo build --release -p yorkie -p yorkie-usi -F yorkie/verbose2
-# target/release/yorkie-usi を USI エンジンとして登録する
+# target/x86_64-unknown-linux-gnu/release/yorkie-usi を USI エンジンとして登録する
 ```
 
 `yorkie-usi` は、既定では同じディレクトリにある `yorkie` を起動します。別の
@@ -920,9 +947,9 @@ cargo build --release -p yorkie -p yorkie-usi -F yorkie/verbose2
 なしのビルドなど）は `isready` の時点で拒否し、必要なビルド方法を `info string` と
 標準エラー出力に書いて終了します。`yorkie-usi --help` で使い方を表示します。
 
-GUI に登録するときは、エンジンのパスとして `target/release/yorkie-usi` を指定します。
+GUI に登録するときは、エンジンのパスとして `target/x86_64-unknown-linux-gnu/release/yorkie-usi` を指定します。
 `yorkie-usi` 自体は探索をしません。エンジンの同一性を確かめる場合（バイナリの
-ハッシュ、隣に置いたファイル、読み込む評価ファイルなど）は、`yorkie-usi` ではなく、
+ハッシュ、バイナリと同じディレクトリに置いたファイル、読み込む評価ファイルなど）は、`yorkie-usi` ではなく、
 それが起動する `yorkie` を確かめてください。`yorkie-usi --print-engine` を実行すると、
 起動するバイナリの絶対パスを表示して終了します。
 

@@ -117,10 +117,10 @@ pub fn advise_huge_pages(addr: usize, len: usize) -> bool {
 /// The section is deliberately not named `.bss.*`: a linker script folds those
 /// into `.bss` in input order, and a large object landing anywhere but last
 /// there pushes the ordinary zero-initialised objects — every `static` in the
-/// program, standard library included — beyond the ±2 GiB a `R_X86_64_PC32`
-/// reference can reach, which fails the link outright. Under its own name it
-/// is an orphan section, placed after the last section like it, so only the
-/// large object itself sits far from the code.
+/// program, standard library included — out of the low 2 GiB, where the code
+/// names them by 32-bit address (below), which fails the link outright. Under
+/// its own name it is an orphan section, placed after the last section like it,
+/// so only the large object itself sits far from the rest.
 ///
 /// The type's alignment must be a whole multiple of [`LARGE_PAGE_ALIGN`] (the
 /// build fails otherwise), so the storage starts on a huge-page boundary and
@@ -129,20 +129,19 @@ pub fn advise_huge_pages(addr: usize, len: usize) -> bool {
 /// page. BSS is zero at process start, so the type's all-zero pattern is what
 /// the storage holds until something writes it.
 ///
-/// The symbol is hidden, so the reference resolves within the binary instead
-/// of through the dynamic symbol table, and the address is taken with a `lea`
-/// rather than through a Rust `extern` static, which the compiler would reach
-/// through the global offset table. The `lea` is written `nomem` and `pure`, so
-/// it is hoisted and folded like any other constant.
-///
 /// # Near and far storage
 ///
-/// The binary is position-independent and built for the small code model, so
-/// the `lea` above is a 32-bit displacement from the instruction: it reaches
-/// the storage only while the storage *starts* within ±2 GiB of the code. What
-/// lies past that start does not matter, because an access adds its offset to
-/// the address in a register. Storage the form above states is *near*, and
-/// costs that one `lea`.
+/// The engine is linked as an executable at a fixed address, not a
+/// position-independent one (`-C relocation-model=static`, which the build
+/// script requires), and built for the small code model, so every symbol the
+/// code names lies in the low 2 GiB and its address is a link-time constant
+/// that fits in 32 bits. The accessor of the form above reaches the storage
+/// through an `extern` static bound to the symbol, so the compiler folds that
+/// constant into the access itself as a 32-bit absolute displacement
+/// (`[symbol + index]`), with no base register and nothing to compute first.
+/// Only the storage's *start* has to lie below 2 GiB: what lies past it is
+/// reached through the index register. Storage the form above states is
+/// *near*.
 ///
 /// Storage whose size grows with a build setting other than its own, and which
 /// a link places before near storage, would push that near storage out of
@@ -160,20 +159,21 @@ pub fn advise_huge_pages(addr: usize, len: usize) -> bool {
 /// section after all the program's other data, so far storage never lies
 /// between the code and any near storage, however large it is, and near
 /// storage keeps the reach it has without it. Far storage itself may then lie
-/// anywhere in the address space, so its accessor does not take a displacement
-/// to it: it loads the full 64-bit address from a word in `.data.rel.ro`,
-/// which sits with the other relocated data next to the code and which the
-/// dynamic loader fills in at start-up. That costs one load instead of a
-/// `lea`, so far storage is for regions addressed once, not on every access.
+/// anywhere in the address space, so its accessor names it by a 64-bit
+/// immediate (`movabs`), which the compiler cannot fold into an access: far
+/// storage is for regions addressed once, not on every access.
+///
+/// The symbol is hidden, so it stays local to the binary and out of any
+/// dynamic symbol table.
 ///
 /// # The mapped build
 ///
 /// Built with `YORKIE_REGIONS=mapped`, the macro declares no storage at all:
 /// the accessor returns `ADDRESS`, a constant, and the process maps the
 /// storage there at start-up ([`crate::fixed`]). An access then needs no
-/// symbol, no `lea` and no load: the address is an immediate in the
-/// instruction that reads the region, a 32-bit displacement where it lies
-/// below 2 GiB. Near and far make no difference there.
+/// symbol: the address is an immediate in the instruction that reads the
+/// region, a 32-bit displacement where it lies below 2 GiB. Near and far make
+/// no difference there.
 ///
 /// Miri can neither assemble the storage nor resolve the symbol, so under miri
 /// the macro expands to nothing and the caller supplies a stand-in.
@@ -192,15 +192,6 @@ macro_rules! large_page_bss {
             ".zero {bytes}",
             concat!(".size ", $symbol, ", {bytes}"),
             ".popsection",
-            concat!(".pushsection .data.rel.ro.", $symbol, "_address,\"aw\",@progbits"),
-            ".balign 8",
-            concat!(".globl ", $symbol, "_address"),
-            concat!(".hidden ", $symbol, "_address"),
-            concat!(".type ", $symbol, "_address, @object"),
-            concat!($symbol, "_address:"),
-            concat!(".quad ", $symbol),
-            concat!(".size ", $symbol, "_address, 8"),
-            ".popsection",
             align = const core::mem::align_of::<$ty>(),
             bytes = const core::mem::size_of::<$ty>(),
         );
@@ -216,15 +207,14 @@ macro_rules! large_page_bss {
         #[inline]
         $vis fn $name() -> *mut $ty {
             let storage: *mut $ty;
-            // SAFETY: the load reads the address word the `global_asm!` above
-            // defines in this binary, which the dynamic loader has filled in
-            // before any code runs and nothing writes after; it writes no
+            // SAFETY: the `movabs` only loads the symbol's absolute address,
+            // which the link fixed, as an immediate; it reads and writes no
             // memory and touches no flags or stack.
             unsafe {
                 core::arch::asm!(
-                    concat!("mov {storage}, qword ptr [rip + ", $symbol, "_address]"),
+                    concat!("movabs {storage}, offset ", $symbol),
                     storage = out(reg) storage,
-                    options(readonly, nostack, preserves_flags, pure),
+                    options(nomem, nostack, preserves_flags, pure),
                 );
             }
             storage
@@ -256,18 +246,15 @@ macro_rules! large_page_bss {
         $(#[$attr])*
         #[inline]
         $vis fn $name() -> *mut $ty {
-            let storage: *mut $ty;
-            // SAFETY: the `lea` only computes the address of the symbol the
-            // `global_asm!` above defines in this binary; it reads and writes
-            // no memory and touches no flags or stack.
-            unsafe {
-                core::arch::asm!(
-                    concat!("lea {storage}, [rip + ", $symbol, "]"),
-                    storage = out(reg) storage,
-                    options(nomem, nostack, preserves_flags, pure),
-                );
+            unsafe extern "C" {
+                // The storage the `global_asm!` above defines. Declared with
+                // its real type, so the compiler knows its size and alignment,
+                // and `mut`, because the storage is written through the
+                // pointer this returns.
+                #[link_name = $symbol]
+                static mut STORAGE: $ty;
             }
-            storage
+            &raw mut STORAGE
         }
     };
 }

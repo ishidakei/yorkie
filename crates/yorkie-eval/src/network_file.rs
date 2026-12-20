@@ -291,13 +291,14 @@ pub fn region_backing(slot: usize) -> (usize, usize) {
 /// The address the declared regions start at — the symbol's own, which the
 /// linker put on a huge-page boundary.
 ///
-/// Computed off the instruction pointer, in one instruction, rather than read
-/// out of the global offset table. The symbol is this binary's own and hidden,
-/// but the storage is stated to the assembler, so the only way to name it from
-/// Rust is an `extern` declaration — and that is a promise the definition may
-/// live in another object, which costs an indirection through the table. The
-/// indirection is a memory load, and this address exists precisely so that
-/// reaching a parameter needs none.
+/// Computed off the instruction pointer, in one instruction the compiler cannot
+/// see into, rather than named through the `extern` declaration above. The
+/// binary is linked at a fixed address, so through the declaration the
+/// compiler would fold the symbol's address into every access to a parameter
+/// as a four-byte absolute displacement. Here it holds the base in a register
+/// instead, and a parameter's offset from it mostly fits in one byte, which
+/// keeps the accumulator kernels' inner loops shorter: folded, they are longer
+/// and the search slower, although it executes fewer instructions.
 #[cfg(not(any(miri, yorkie_regions = "mapped")))]
 fn regions_base() -> *const u8 {
     let base: *const u8;

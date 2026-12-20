@@ -33,7 +33,10 @@ env:
   # BMI2 + FMA) is a baseline every current x86-64 runner provides. An
   # environment `RUSTFLAGS` overrides `build.rustflags` from
   # `.cargo/config.toml`, and `rust-cache` mixes `RUSTFLAGS` into its cache key.
-  RUSTFLAGS: -C target-cpu=x86-64-v3
+  # Replacing that list, it repeats the flag every build of the engine needs:
+  # the engine is linked as an executable at a fixed address, and the storage
+  # crate's build script refuses to build it otherwise.
+  RUSTFLAGS: -C target-cpu=x86-64-v3 -C relocation-model=static
   # A broken intra-doc link renders as plain text on the published site rather
   # than failing anything, so the build refuses it instead: every rustdoc
   # warning is an error here.
@@ -49,17 +52,19 @@ jobs:
       # `YORKIE_CONFIG` is deliberately unset: the documented build is the one a
       # plain `cargo build --release` produces.
       - run: cargo doc --no-deps --document-private-items --workspace
-      # `target/doc` has no `index.html` of its own, so the Pages URL would open
-      # on a directory listing. Send it to the engine crate.
+      # The documentation is under the target's own directory, because
+      # `.cargo/config.toml` names the target. It has no `index.html` of its
+      # own, so the Pages URL would open on a directory listing. Send it to the
+      # engine crate.
       - name: Write the landing page
         run: |
           printf '%s\n' \
             '<meta http-equiv="refresh" content="0; url=yorkie/index.html">' \
-            > target/doc/index.html
+            > target/x86_64-unknown-linux-gnu/doc/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: target/doc
+          path: target/x86_64-unknown-linux-gnu/doc
 
   deploy:
     needs: build

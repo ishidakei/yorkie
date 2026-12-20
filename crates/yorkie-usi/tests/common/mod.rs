@@ -133,12 +133,12 @@ fn build_engine(tag: &str, features: &str, overrides: &[(&str, &str)]) -> PathBu
         .arg(&target)
         .env("YORKIE_CONFIG", &config)
         .env("CARGO_TERM_COLOR", "never");
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
+    if !cfg!(debug_assertions) {
         cmd.arg("--release");
-        "release"
-    };
+    }
+    // Where the binary lands depends on the profile and on whether the build
+    // names its target, so it is read from what cargo reports.
+    cmd.arg("--message-format=json-render-diagnostics");
     let output = cmd.output().expect("cargo can be started");
     assert!(
         output.status.success(),
@@ -146,7 +146,12 @@ fn build_engine(tag: &str, features: &str, overrides: &[(&str, &str)]) -> PathBu
         config.display(),
         String::from_utf8_lossy(&output.stderr)
     );
-    target.join(profile).join("yorkie")
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["target"]["name"] == "yorkie")
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .expect("cargo reports the engine's executable")
 }
 
 /// The selected config with each key of `overrides` set to its value.

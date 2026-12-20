@@ -539,8 +539,8 @@ mod tests {
     }
 
     /// The region is far storage: the linker places it after the
-    /// transposition table, which is near, so the region never lies between
-    /// the code and the table's start however many blocks it holds.
+    /// transposition table, which is near, so the region never pushes the
+    /// table's start past 2 GiB however many blocks it holds.
     #[cfg(not(miri))]
     #[test]
     fn the_region_lies_past_the_end_of_the_transposition_table() {

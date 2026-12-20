@@ -171,8 +171,9 @@
 //! The mark table is indexed like the cluster array and declared like it, as
 //! zero-filled storage stated to the assembler. Its size follows `usi_hash`
 //! too, so it is far storage (see [`large_page_bss!`](crate::large_page_bss)):
-//! wherever a link places it, it cannot push the table out of the code's
-//! reach. That costs a load of its address at each access, which only a
+//! wherever a link places it, it cannot push the table's start past the 2 GiB
+//! a 32-bit address reaches. That costs a 64-bit immediate of its address at
+//! each access instead of a displacement folded into it, which only a
 //! `verbose3` build pays.
 //!
 //! A `tt-entry16` hit stays exact: the cluster a key maps to is decided by its
@@ -1224,11 +1225,12 @@ const _: () = assert!(TABLE_STORAGE_BYTES >= TABLE_BYTES);
 impl TranspositionTable {
     /// The one table. Every worker, and the driver, reach it through here
     /// rather than carrying a reference to it, because its address is a
-    /// link-time constant that costs one `lea` to name.
+    /// link-time constant that costs nothing to name.
     ///
-    /// The address is a `lea` of the storage's symbol (see
-    /// [`large_page_bss!`](crate::large_page_bss)), so naming the table costs
-    /// one instruction that the compiler hoists like any other constant.
+    /// The address is the storage's symbol, below 2 GiB in a binary linked at
+    /// a fixed address (see [`large_page_bss!`](crate::large_page_bss)), so
+    /// the compiler folds it into each access to the table as a 32-bit
+    /// displacement.
     #[inline]
     pub fn shared() -> &'static TranspositionTable {
         #[cfg(not(miri))]

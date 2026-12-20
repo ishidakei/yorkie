@@ -23,12 +23,31 @@ xtask = "run --quiet -p xtask --"
 # its 4 KiB page, and a 128-byte move of identical code measured 0.5-0.6 %
 # slower one-thread search. With it the code's page offsets do not depend on the
 # size of the data; binary size and page faults measured the same.
+#
+# relocation-model=static: the engine is linked as an executable at a fixed
+# address (ELF type EXEC), not a position-independent one. Statics, constant
+# tables and the large regions (all but the evaluation network's, whose
+# accessor keeps a base register on purpose) are named by their absolute
+# address — a 32-bit displacement folded into the access where it lies below
+# 2 GiB, a 64-bit immediate above — with no base register to compute and no
+# global offset table; measured 1.9 % fewer instructions with identical
+# search output. The executable's code and data are then at the same address
+# in every process; README.md lists what is and is not. The storage crate's
+# build script refuses to build the engine without this flag.
+#
+# target: naming the target makes cargo give these flags to the target's
+# artefacts only, not to build scripts and proc-macros, which run on the host.
+# A proc-macro is a shared object and cannot be linked with the static
+# relocation model. Naming the target is also why every build lands in
+# target/x86_64-unknown-linux-gnu/ rather than directly in target/.
 [build]
+target = "x86_64-unknown-linux-gnu"
 rustflags = [
     "-C", "target-cpu=native",
     "-C", "jump-tables=no",
     "-C", "llvm-args=-align-all-functions=5",
     "-C", "link-arg=-Wl,-z,separate-code",
+    "-C", "relocation-model=static",
 ]
 
 # Keeps a release that is yanked or found bad right after publication out of Cargo.lock.

@@ -6,9 +6,9 @@
 //! environment variable:
 //!
 //! - **`bss`** (the default, also when the variable is unset or empty): in the
-//!   binary's BSS. The linker places them, the binary is position-independent,
-//!   so code reaches a region through its symbol: a `rip`-relative `lea`, or
-//!   for far storage a load of the address (see
+//!   binary's BSS. The linker places them, and code reaches a region through
+//!   its symbol, whose address the link fixes: a 32-bit absolute displacement,
+//!   or for far storage a 64-bit immediate (see
 //!   [`large_page_bss!`](crate::large_page_bss)).
 //! - **`mapped`**: each region has an address that is a constant in the
 //!   source, and the process maps every region there at start-up, before any
@@ -58,12 +58,17 @@
 //! it is. The lowest address any region may take is [`LOWEST_ADDRESS`]; a
 //! build whose network regions would reach below it fails to compile.
 //!
-//! The addresses are integers in the instructions, not symbols, so they need no
-//! relocation of any kind and the binary stays an ordinary position-independent
-//! executable, its own code and data still placed at random at every start.
-//! The range below 2 GiB is empty in such a process on Linux — the executable,
-//! the heap, the shared libraries and the stacks all sit near the top of the
-//! 47-bit space — which is what makes the low addresses available at all.
+//! The addresses are integers in the instructions, not symbols, and the
+//! process maps the regions itself. The rest of the binary is linked like the
+//! BSS build, as an executable at a fixed address: its image starts at 2 MiB
+//! and is small here, the large regions being outside it, and the kernel
+//! starts its `brk` heap at a random point within 1 GiB above the image's end.
+//! The shared libraries, the stacks and every mapping the kernel places sit
+//! near the top of the 47-bit space. So everything from [`LOWEST_ADDRESS`] up
+//! to the top of the regions is empty when `main` starts, which is what makes
+//! the addresses available at all; a region that finds its range taken anyway
+//! is refused as above, and the heap cannot grow into a region once it is
+//! mapped, since the kernel never extends `brk` over another mapping.
 
 /// The exit status of a mapped build that could not map one of its regions.
 ///
@@ -77,9 +82,11 @@ pub const REFUSED_STATUS: u8 = 75;
 /// evaluation network's regions.
 pub const TABLE_ADDRESS: usize = 0x7000_0000;
 
-/// The lowest address a region may start at in the mapped build. Below it lie
-/// the first pages the kernel refuses to map at all and a margin over them.
-pub const LOWEST_ADDRESS: usize = 0x0100_0000;
+/// The lowest address a region may start at in the mapped build: 1.25 GiB.
+/// Below it lie the executable's image, from 2 MiB, and the range of 1 GiB
+/// above the image's end where the kernel starts the `brk` heap, so it leaves
+/// the image up to 254 MiB.
+pub const LOWEST_ADDRESS: usize = 0x5000_0000;
 
 /// The first address above the storage layer's regions in the mapped build:
 /// the end of the transposition table, and of the value marks where the build
