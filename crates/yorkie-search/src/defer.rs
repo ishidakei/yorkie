@@ -77,44 +77,53 @@ impl BusyTable {
         &SHARED
     }
 
+    /// The index of the bucket `word` goes in: its top [`BUCKET_BITS`] bits.
     #[inline]
-    fn bucket(&self, word: u64) -> &[AtomicU64; WAYS] {
-        &self.buckets[(word >> (u64::BITS - BUCKET_BITS)) as usize].0
+    fn bucket(word: u64) -> usize {
+        (word >> (u64::BITS - BUCKET_BITS)) as usize
     }
 
     /// Whether some worker has entered `word` and not yet cleared it.
     #[inline]
     pub fn probe(&self, word: u64) -> bool {
-        self.bucket(word)
-            .iter()
-            .any(|w| w.load(Ordering::Relaxed) == word)
+        let b = Self::bucket(word);
+        (0..WAYS).any(|way| self.buckets[b].0[way].load(Ordering::Relaxed) == word)
     }
 
     /// Enter `word`: into an empty way of its bucket, or, when every way holds
     /// a word, in place of the one its low bits name. A full bucket never keeps
     /// a pair out; the pair it replaces is only searched without being put off.
     #[inline]
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each way is named in the table where it is written, not held by an iterator over the bucket"
+    )]
     pub fn enter(&self, word: u64) {
-        let bucket = self.bucket(word);
-        for way in bucket {
-            if way
+        let b = Self::bucket(word);
+        for way in 0..WAYS {
+            if self.buckets[b].0[way]
                 .compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
                 return;
             }
         }
-        bucket[word as usize % WAYS].store(word, Ordering::Relaxed);
+        self.buckets[b].0[word as usize % WAYS].store(word, Ordering::Relaxed);
     }
 
     /// Remove one copy of `word`, if the bucket still holds one: another
     /// worker's entry may have replaced it, or another worker that entered the
     /// same pair may have removed it.
     #[inline]
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each way is named in the table where it is read, not held by an iterator over the bucket"
+    )]
     pub fn clear(&self, word: u64) {
-        for way in self.bucket(word) {
-            if way.load(Ordering::Relaxed) == word
-                && way
+        let b = Self::bucket(word);
+        for way in 0..WAYS {
+            if self.buckets[b].0[way].load(Ordering::Relaxed) == word
+                && self.buckets[b].0[way]
                     .compare_exchange(word, 0, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
@@ -276,10 +285,9 @@ impl<T: Copy> Defer<T> {
     /// with moves still deferred.
     #[inline]
     pub fn begin_node(&mut self, s: usize) {
-        let d = &mut self.deferred[s];
-        d.len = 0;
-        d.next = 0;
-        d.draining = false;
+        self.deferred[s].len = 0;
+        self.deferred[s].next = 0;
+        self.deferred[s].draining = false;
     }
 
     /// What the node at stack index `s` has put off, to hand back with
@@ -310,13 +318,13 @@ impl<T: Copy> Defer<T> {
         mut pull: impl FnMut() -> Option<T>,
         mut busy: impl FnMut(T) -> bool,
     ) -> Option<T> {
-        let d = &mut self.deferred[s];
-        if !d.draining {
+        if !self.deferred[s].draining {
             let looks = self.active && !first && depth >= MIN_DEPTH;
             while let Some(mv) = pull() {
-                if looks && d.len < DEFERRED_MAX && busy(mv) {
-                    d.moves[d.len] = Some(mv);
-                    d.len += 1;
+                if looks && self.deferred[s].len < DEFERRED_MAX && busy(mv) {
+                    let len = self.deferred[s].len;
+                    self.deferred[s].moves[len] = Some(mv);
+                    self.deferred[s].len = len + 1;
                     #[cfg(feature = "verbose1")]
                     {
                         self.counts.deferred += 1;
@@ -325,11 +333,12 @@ impl<T: Copy> Defer<T> {
                 }
                 return Some(mv);
             }
-            d.draining = true;
+            self.deferred[s].draining = true;
         }
-        if d.next < d.len {
-            d.next += 1;
-            d.moves[d.next - 1]
+        let next = self.deferred[s].next;
+        if next < self.deferred[s].len {
+            self.deferred[s].next = next + 1;
+            self.deferred[s].moves[next]
         } else {
             None
         }

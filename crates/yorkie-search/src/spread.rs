@@ -254,22 +254,20 @@ impl<T: Copy> Spread<T> {
         mut pull: impl FnMut() -> Option<(T, bool)>,
     ) -> Option<T> {
         if !self.active || self.count == 0 || (first && FIRST_MOVE_EXEMPT) {
-            let pending = &mut self.pending[s];
-            return if pending.len > 0 {
-                Some(pending.take(0))
+            return if self.pending[s].len > 0 {
+                Some(self.pending[s].take(0))
             } else {
                 pull().map(|(mv, _)| mv)
             };
         }
         let n = self.window();
-        let pending = &mut self.pending[s];
-        while pending.len < n {
+        while self.pending[s].len < n {
             match pull() {
-                Some((mv, quiet)) => pending.push(mv, quiet),
+                Some((mv, quiet)) => self.pending[s].push(mv, quiet),
                 None => break,
             }
         }
-        let len = pending.len;
+        let len = self.pending[s].len;
         if len == 0 {
             return None;
         }

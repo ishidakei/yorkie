@@ -53,16 +53,16 @@ impl RootSplit {
     };
 
     fn add(&mut self, mv: Move, nodes: u64) {
-        for (slot, n) in self.moves.iter_mut().zip(&mut self.nodes) {
-            match slot {
-                Some(m) if *m == mv => {
-                    *n += nodes;
+        for i in 0..ROOT_SPLIT {
+            match self.moves[i] {
+                Some(m) if m == mv => {
+                    self.nodes[i] += nodes;
                     return;
                 }
                 Some(_) => {}
                 None => {
-                    *slot = Some(mv);
-                    *n = nodes;
+                    self.moves[i] = Some(mv);
+                    self.nodes[i] = nodes;
                     return;
                 }
             }

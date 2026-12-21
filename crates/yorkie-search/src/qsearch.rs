@@ -1852,9 +1852,7 @@ impl<N: NetworkParams> QSearch<N> {
     /// past a reply. The engine's side is then the one not to move at the root.
     /// `false` (the default) is every other search.
     pub fn set_thinking_ahead(&mut self, thinking_ahead: bool) {
-        if let Some(slot) = self.thinking_ahead.first_mut() {
-            *slot = thinking_ahead;
-        }
+        self.thinking_ahead = [thinking_ahead; FLATTEN as usize];
     }
 
     /// Fix the two sides a search scores against, from the side to move at its
@@ -1862,13 +1860,12 @@ impl<N: NetworkParams> QSearch<N> {
     /// the flat mate.
     fn set_root_side(&mut self, root_side: Color) {
         self.root_us = root_side;
-        if let Some(slot) = self.engine_us.first_mut() {
-            *slot = if self.thinking_ahead.first() == Some(&true) {
-                root_side.flip()
-            } else {
-                root_side
-            };
-        }
+        let engine_side = if self.thinking_ahead.first() == Some(&true) {
+            root_side.flip()
+        } else {
+            root_side
+        };
+        self.engine_us = [engine_side; FLATTEN as usize];
     }
 
     /// Whether `c` is the engine's side; always `false` without [`FLATTEN`],
@@ -2142,7 +2139,7 @@ impl<N: NetworkParams> QSearch<N> {
         // The external stop flag (GUI `stop` / `gameover`, the coordinator's
         // end-of-search signal, a sibling worker's abort) is honoured
         // unconditionally — it is how every worker terminates.
-        if let Some(flag) = &self.control.stop
+        if let Some(flag) = self.control.stop
             && flag.load(Ordering::Relaxed)
         {
             self.stopped = true;
@@ -2196,7 +2193,7 @@ impl<N: NetworkParams> QSearch<N> {
     /// `threads.stop = threads.abortedSearch = true`.
     fn request_abort(&mut self) {
         self.stopped = true;
-        if let Some(flag) = &self.control.stop {
+        if let Some(flag) = self.control.stop {
             flag.store(true, Ordering::Relaxed);
         }
     }
@@ -2226,10 +2223,10 @@ impl<N: NetworkParams> QSearch<N> {
         self.stopped = false;
         self.calls_cnt = CHECK_INTERVAL;
 
-        for cell in self.stack.iter_mut() {
-            cell.current_move = None;
-            cell.tt_pv = false;
-            cell.pv.clear();
+        for s in 0..STACK_LEN {
+            self.stack[s].current_move = None;
+            self.stack[s].tt_pv = false;
+            self.stack[s].pv.clear();
         }
 
         // Seed the root accumulator; every node below derives from it.
@@ -3474,16 +3471,16 @@ impl<N: NetworkParams> QSearch<N> {
         // `go` would flip `improving`, so every cell returns to the sentinel
         // state the interior search's improving / hindsight / continuation
         // logic assumes.
-        for cell in self.stack.iter_mut() {
+        for s in 0..STACK_LEN {
             // Reset to the pristine sentinel state while preserving the
             // preallocated `pv` buffer so a later PV update never reallocates.
-            let mut pv = std::mem::take(&mut cell.pv);
+            let mut pv = std::mem::take(&mut self.stack[s].pv);
             pv.clear();
-            *cell = SearchStackCell::default();
-            cell.pv = pv;
+            self.stack[s] = SearchStackCell::default();
+            self.stack[s].pv = pv;
         }
-        for (i, cell) in self.stack.iter_mut().enumerate().skip(STACK_BASE) {
-            cell.ply = (i - STACK_BASE) as i32;
+        for ply in 0..STACK_LEN - STACK_BASE {
+            self.stack[STACK_BASE + ply].ply = ply as i32;
         }
 
         // A private working copy; the caller's position is never mutated.
@@ -3517,11 +3514,16 @@ impl<N: NetworkParams> QSearch<N> {
         // first-move-of-a-game sentinels, but never reads them (the block is
         // time-gated).
         let (best_previous_score, best_previous_average_score, previous_time_reduction) =
-            match &self.control.time {
-                Some(tc) => (
-                    tc.best_previous_score,
-                    tc.best_previous_average_score,
-                    tc.previous_time_reduction,
+            match self.control.time {
+                Some(TimeControl {
+                    best_previous_score,
+                    best_previous_average_score,
+                    previous_time_reduction,
+                    ..
+                }) => (
+                    best_previous_score,
+                    best_previous_average_score,
+                    previous_time_reduction,
                 ),
                 None => (VALUE_INFINITE, VALUE_INFINITE, 0.85),
             };
@@ -3902,10 +3904,10 @@ impl<N: NetworkParams> QSearch<N> {
             self.previous_pvs
                 .resize_with(root_moves.len(), || (root_moves[0].mv, Vec::new()));
         }
-        for ((mv, pv), rm) in self.previous_pvs.iter_mut().zip(root_moves) {
-            *mv = rm.mv;
-            pv.clear();
-            pv.extend_from_slice(&rm.pv);
+        for i in 0..root_moves.len() {
+            self.previous_pvs[i].0 = root_moves[i].mv;
+            self.previous_pvs[i].1.clear();
+            self.previous_pvs[i].1.extend_from_slice(&root_moves[i].pv);
         }
     }
 
@@ -4110,8 +4112,10 @@ impl<N: NetworkParams> QSearch<N> {
     /// Without a PV config — helpers and the parity path — vacuously true.
     #[cfg(feature = "verbose2")]
     fn pv_interval_elapsed(&self) -> bool {
-        match &self.pv_config {
-            Some(cfg) => self.last_pv_info_time + cfg.pv_interval <= Instant::now(),
+        match self.pv_config {
+            Some(PvOutputConfig { pv_interval, .. }) => {
+                self.last_pv_info_time + pv_interval <= Instant::now()
+            }
             None => true,
         }
     }
@@ -4128,7 +4132,12 @@ impl<N: NetworkParams> QSearch<N> {
         beta: Value,
         root_depth: i32,
     ) -> bool {
-        let Some(cfg) = &self.pv_config else {
+        let Some(PvOutputConfig {
+            pv_interval,
+            output_fail_lh_pv,
+            ..
+        }) = self.pv_config
+        else {
             return false;
         };
         fail_lh_pv_gate(
@@ -4139,8 +4148,8 @@ impl<N: NetworkParams> QSearch<N> {
             beta,
             self.aggregate_nodes(),
             root_depth,
-            self.last_pv_info_time + cfg.pv_interval <= Instant::now(),
-            cfg.output_fail_lh_pv,
+            self.last_pv_info_time + pv_interval <= Instant::now(),
+            output_fail_lh_pv,
         )
     }
 
@@ -4504,12 +4513,12 @@ impl<N: NetworkParams> QSearch<N> {
         self.last_iteration_pv.clear();
         self.stopped = false;
         self.calls_cnt = CHECK_INTERVAL;
-        for cell in self.stack.iter_mut() {
+        for s in 0..STACK_LEN {
             // Preserve each cell's preallocated `pv` buffer across the reset.
-            let mut pv = std::mem::take(&mut cell.pv);
+            let mut pv = std::mem::take(&mut self.stack[s].pv);
             pv.clear();
-            *cell = SearchStackCell::default();
-            cell.pv = pv;
+            self.stack[s] = SearchStackCell::default();
+            self.stack[s].pv = pv;
         }
         self.seed_accumulator(pos);
         #[cfg(repetition_index)]

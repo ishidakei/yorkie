@@ -643,22 +643,10 @@ pub struct SharedHistories {
     pawn: NonNull<AtomicI16>,
     /// `pawnHistory.get_size() - 1` — the pawn slot mask.
     pawn_mask: usize,
-    /// The node's tables, which this worker's set reads and writes through for
-    /// each table it does not keep a private copy of; `None` on a node's own
-    /// set. See [`Self::private_over`].
-    #[cfg(feature = "dupstats")]
-    delegate: Option<Box<SharedHistories>>,
-    /// Whether this set keeps its correction table to itself.
-    #[cfg(feature = "dupstats")]
-    corr_own: bool,
-    /// Whether this set keeps its pawn table to itself.
-    #[cfg(feature = "dupstats")]
-    pawn_own: bool,
 }
 
 // Two table addresses and two masks. A worker holds the handle inline, so this
 // is what it adds to the worker's own state.
-#[cfg(not(feature = "dupstats"))]
 const _: () = assert!(size_of::<SharedHistories>() == 32);
 
 // SAFETY: the handle holds the addresses of `AtomicI16` entries, which are
@@ -712,12 +700,6 @@ impl SharedHistories {
             corr_mask: thread_count * CORRHIST_BASE_SIZE - 1,
             pawn: table_base(pawn, Self::pawn_len(thread_count), "pawn"),
             pawn_mask: thread_count * PAWN_HISTORY_BASE_SIZE - 1,
-            #[cfg(feature = "dupstats")]
-            delegate: None,
-            #[cfg(feature = "dupstats")]
-            corr_own: true,
-            #[cfg(feature = "dupstats")]
-            pawn_own: true,
         };
         // Written over every entry so every page is first-touched on the
         // (bound) node, and so static storage an earlier set left values in
@@ -742,7 +724,8 @@ impl SharedHistories {
     /// sharing of one or both: the correction table (when `corr_own`) and the
     /// pawn table (when `pawn_own`) are the worker's own single-thread tables
     /// in its block, sized for one worker as a lone search's are, and every
-    /// other read and write goes to `node`.
+    /// other read and write goes to `node`: the set takes `node`'s address and
+    /// mask for each table it does not keep to itself.
     ///
     /// The worker's own tables are written here, so this is called while no
     /// search runs, before the worker's block goes to its next holder.
@@ -754,9 +737,14 @@ impl SharedHistories {
         pawn_own: bool,
     ) -> Self {
         let mut own = Self::own(worker);
-        own.delegate = Some(Box::new(node));
-        own.corr_own = corr_own;
-        own.pawn_own = pawn_own;
+        if !corr_own {
+            own.correction = node.correction;
+            own.corr_mask = node.corr_mask;
+        }
+        if !pawn_own {
+            own.pawn = node.pawn;
+            own.pawn_mask = node.pawn_mask;
+        }
         own
     }
 
@@ -797,39 +785,23 @@ impl SharedHistories {
     }
 
     /// Every correction entry.
-    fn correction_entries(&self) -> &[AtomicI16] {
-        // SAFETY: `correction` addresses `(corr_mask + 1) * CORR_SLOT_LEN`
-        // entries, set together in `build`, that live as long as the handle
-        // does (see the `Send` impl); an entry is only ever reached through a
-        // shared reference, and an atomic allows any number of those.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.correction.as_ptr(),
-                (self.corr_mask + 1) * CORR_SLOT_LEN,
-            )
-        }
-    }
-
-    /// Every pawn entry.
-    fn pawn_entries(&self) -> &[AtomicI16] {
-        // SAFETY: as in `Self::correction_entries`, for the pawn table's
-        // `(pawn_mask + 1) * PAWN_SLOT_LEN` entries.
-        unsafe {
-            std::slice::from_raw_parts(self.pawn.as_ptr(), (self.pawn_mask + 1) * PAWN_SLOT_LEN)
-        }
-    }
-
     /// Overwrite every correction entry with `v` (atomic RELAXED stores).
     pub fn fill_correction(&self, v: i16) {
-        for e in self.correction_entries() {
-            e.store(v, Ordering::Relaxed);
+        for i in 0..(self.corr_mask + 1) * CORR_SLOT_LEN {
+            // SAFETY: `correction` addresses `(corr_mask + 1) * CORR_SLOT_LEN`
+            // entries, set together in `build`, that live as long as the handle
+            // does (see the `Send` impl); an entry is only ever reached through
+            // a shared reference, and an atomic allows any number of those.
+            unsafe { (*self.correction.as_ptr().add(i)).store(v, Ordering::Relaxed) };
         }
     }
 
     /// Overwrite every pawn entry with `v` (atomic RELAXED stores).
     pub fn fill_pawn(&self, v: i16) {
-        for e in self.pawn_entries() {
-            e.store(v, Ordering::Relaxed);
+        for i in 0..(self.pawn_mask + 1) * PAWN_SLOT_LEN {
+            // SAFETY: as in `Self::fill_correction`, for the pawn table's
+            // `(pawn_mask + 1) * PAWN_SLOT_LEN` entries.
+            unsafe { (*self.pawn.as_ptr().add(i)).store(v, Ordering::Relaxed) };
         }
     }
 
@@ -849,12 +821,6 @@ impl SharedHistories {
     /// length is a run-time value, so the bound has to be stated rather than
     /// derived from the type.
     fn corr_cell(&self, key: u64, channel: CorrChannel) -> &AtomicI16 {
-        #[cfg(feature = "dupstats")]
-        if !self.corr_own
-            && let Some(node) = &self.delegate
-        {
-            return node.corr_cell(key, channel);
-        }
         let i = self.corr_index(key, channel);
         debug_assert!(i < (self.corr_mask + 1) * CORR_SLOT_LEN);
         // SAFETY: see the doc comment — `key & corr_mask < corr_mask + 1` and
@@ -886,12 +852,6 @@ impl SharedHistories {
     /// The `[pc][to]` entry in the plane keyed by `pawn_key`. See
     /// [`Self::corr_cell`] for why the masked index needs no check.
     fn pawn_cell(&self, pawn_key: u64, pc: Piece, to: Square) -> &AtomicI16 {
-        #[cfg(feature = "dupstats")]
-        if !self.pawn_own
-            && let Some(node) = &self.delegate
-        {
-            return node.pawn_cell(pawn_key, pc, to);
-        }
         let i = self.pawn_index(pawn_key, pc, to);
         debug_assert!(i < (self.pawn_mask + 1) * PAWN_SLOT_LEN);
         // SAFETY: `pawn_key & pawn_mask < pawn_mask + 1` and the table holds
@@ -933,28 +893,16 @@ impl SharedHistories {
     /// The plane keyed by `pawn_key`, for a caller that reads many entries of
     /// one position's plane: the key is masked once rather than per entry.
     pub fn pawn_plane(&self, pawn_key: u64) -> PawnPlane {
-        #[cfg(feature = "dupstats")]
-        if !self.pawn_own
-            && let Some(node) = &self.delegate
-        {
-            return node.pawn_plane(pawn_key);
-        }
         PawnPlane(pawn_plane_of(pawn_key, self.pawn_mask) * PAWN_SLOT_LEN)
     }
 
     /// The entry at `ps` in `plane`; equal to [`Self::pawn_get`] with the key
     /// `plane` was resolved from and the piece and square `ps` was built from.
     pub fn pawn_get_at(&self, plane: PawnPlane, ps: PieceSquare) -> i32 {
-        #[cfg(feature = "dupstats")]
-        if !self.pawn_own
-            && let Some(node) = &self.delegate
-        {
-            return node.pawn_get_at(plane, ps);
-        }
         let i = plane.0 + ps.get();
         debug_assert!(i < (self.pawn_mask + 1) * PAWN_SLOT_LEN);
         // SAFETY: `plane` was resolved by `Self::pawn_plane` of this set, which
-        // routes to the same table this lookup does, so it is a masked plane
+        // reads the same mask this lookup's table has, so it is a masked plane
         // number, below `pawn_mask + 1`, times `PAWN_SLOT_LEN`, and `ps` is
         // below `PAWN_SLOT_LEN`; the table holds `(pawn_mask + 1) *
         // PAWN_SLOT_LEN` entries, which live as long as the handle, and an

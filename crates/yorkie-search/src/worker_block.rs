@@ -373,9 +373,10 @@ impl WorkerHistories {
     /// per-worker tables untouched. The driver calls this on a pool rebuild,
     /// so the coordinator keeps its game-scoped tables.
     pub fn set_shared(&mut self, shared: SharedHistories) {
-        match &mut self.pending {
-            Some(pending) => *pending = shared,
-            None => (**self).set_shared(shared),
+        if self.pending.is_some() {
+            self.pending = Some(shared);
+        } else {
+            (**self).set_shared(shared);
         }
     }
 

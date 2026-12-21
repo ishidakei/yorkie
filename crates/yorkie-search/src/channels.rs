@@ -336,6 +336,10 @@ impl Record {
     /// Append this worker's records to the log file, if one is named, and
     /// write the reference file, if this worker records one. `nodes` is the
     /// worker's node count for the whole search.
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each record is named in the worker's state where it is read, not held by an iterator over it"
+    )]
     pub fn flush(&mut self, worker: u8, nodes: u64) {
         // A recording is made only when a reference file is named (`reset`).
         if let Some(rec) = self.tt.recording.take() {
@@ -356,8 +360,9 @@ impl Record {
         let mut out = Vec::new();
         let w = worker;
         writeln!(out, "worker\t{w}\t{nodes}").expect("a Vec takes every write");
-        for (it, row) in self.tt.counts.iter().enumerate() {
-            for (cell, &n) in row.iter().enumerate() {
+        for it in 0..ITERATIONS {
+            for cell in 0..USE_CELLS {
+                let n = self.tt.counts[it][cell];
                 if n == 0 {
                     continue;
                 }
@@ -373,43 +378,49 @@ impl Record {
                 .expect("a Vec takes every write");
             }
         }
-        for (it, row) in self.tt.refs.iter().enumerate() {
-            for (kind, &n) in row.iter().enumerate() {
+        for it in 0..ITERATIONS {
+            for kind in 0..REFS.len() {
+                let n = self.tt.refs[it][kind];
                 if n != 0 {
                     writeln!(out, "ttref\t{w}\t{it}\t{}\t{n}", REFS[kind])
                         .expect("a Vec takes every write");
                 }
             }
         }
-        for a in &self.asp {
+        for a in 0..self.asp.len() {
             write!(
                 out,
                 "asp\t{w}\t{}\t{}\t{}\t{}\t{}\t{}\t",
-                a.depth, a.pass, a.searched_depth, a.alpha, a.beta, a.value
+                self.asp[a].depth,
+                self.asp[a].pass,
+                self.asp[a].searched_depth,
+                self.asp[a].alpha,
+                self.asp[a].beta,
+                self.asp[a].value
             )
             .expect("a Vec takes every write");
-            out.extend_from_slice(a.result.name());
-            writeln!(out, "\t{}", a.nodes).expect("a Vec takes every write");
+            out.extend_from_slice(self.asp[a].result.name());
+            writeln!(out, "\t{}", self.asp[a].nodes).expect("a Vec takes every write");
         }
         let mut buf = [0u8; 16];
-        for r in &self.root {
+        for r in 0..self.root.len() {
             let mut mv = TextWriter::new(&mut buf);
-            write_usi_move(r.mv, &mut mv);
+            write_usi_move(self.root[r].mv, &mut mv);
             write!(
                 out,
                 "root\t{w}\t{}\t{}\t{}\t",
-                r.depth, r.pass, r.move_count
+                self.root[r].depth, self.root[r].pass, self.root[r].move_count
             )
             .expect("a Vec takes every write");
             out.extend_from_slice(mv.as_bytes());
             writeln!(
                 out,
                 "\t{}\t{}\t{}\t{}\t{}",
-                r.alpha,
-                r.beta,
-                r.value,
-                r.nodes,
-                u8::from(r.best)
+                self.root[r].alpha,
+                self.root[r].beta,
+                self.root[r].value,
+                self.root[r].nodes,
+                u8::from(self.root[r].best)
             )
             .expect("a Vec takes every write");
         }
