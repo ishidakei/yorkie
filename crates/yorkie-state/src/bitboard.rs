@@ -120,6 +120,21 @@ impl Bitboard {
         self.to_contiguous()
     }
 
+    /// The two stored lanes as they are: squares 0–62 in bits 0–62 of the
+    /// first, squares 63–80 in bits 0–17 of the second, every spare bit clear.
+    #[inline(always)]
+    pub(crate) const fn lanes(self) -> [u64; 2] {
+        self.p
+    }
+
+    /// The set whose stored lanes are `p`, the inverse of [`Self::lanes`].
+    /// The caller keeps every spare bit of `p` clear.
+    #[inline(always)]
+    pub(crate) const fn from_lanes(p: [u64; 2]) -> Bitboard {
+        debug_assert!(p[0] & !P0_MASK == 0 && p[1] & !P1_MASK == 0);
+        Bitboard { p }
+    }
+
     /// Is the set empty?
     pub const fn is_empty(self) -> bool {
         self.p[0] == 0 && self.p[1] == 0

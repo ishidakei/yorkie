@@ -36,6 +36,7 @@ Stockfish の開発者に帰属します。
 - rshogi: <https://github.com/SH11235/rshogi>
 - p2shogi: <https://github.com/pekoshi/p2shogi>
 - Nagisa: <https://github.com/keinoda/YaneuraOu>
+- sosuupoyo-shogi-packer: <https://github.com/primenumber/sosuupoyo-shogi-packer>（MIT License。著作権表示とライセンス全文は [`licenses/sosuupoyo-shogi-packer.txt`](licenses/sosuupoyo-shogi-packer.txt) にあります）
 
 ## 対応環境
 

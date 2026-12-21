@@ -29,6 +29,12 @@ impl Hand {
         self.0
     }
 
+    /// The hand holding `counts[k]` of the kind whose [`PieceKind::index`] is
+    /// `k`. The caller keeps every count within one set.
+    pub(crate) const fn from_counts(counts: [u8; HAND_KINDS]) -> Self {
+        Self(counts)
+    }
+
     /// One more `kind` in hand, for a position being read in: the count stops
     /// at the kind's total in one set.
     pub fn increment(&mut self, kind: PieceKind) {

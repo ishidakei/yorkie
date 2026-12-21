@@ -16,6 +16,7 @@ pub mod search_movegen;
 pub mod see;
 pub mod sfen;
 pub mod square;
+pub mod sspf;
 pub mod text;
 pub mod threats;
 
@@ -45,5 +46,8 @@ pub use sfen::{
     write_sfen,
 };
 pub use square::Square;
+pub use sspf::{
+    SSPF_LEN, Sspf, SspfError, position_from_sspf, sspf_flip, sspf_pack, sspf_pack_checked,
+};
 pub use text::TextWriter;
 pub use threats::{LesserThreats, Threats};
