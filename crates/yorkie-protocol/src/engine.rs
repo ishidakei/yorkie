@@ -863,8 +863,9 @@ pub struct Engine<P: EngineSink> {
     /// out of the game: the config's `yorkie_book_path_skip_moves`, overridable
     /// through [`Self::set_yorkie_book_path_skip_moves`].
     yorkie_path_skip: usize,
-    /// The generator [`Self::new_game`] draws the yorkie book from, seeded from
-    /// the session seed so [`Engine::with_book_seed`] pins it too.
+    /// The generator [`Self::new_game`] draws the yorkie book and its entries'
+    /// moves from, seeded from the session seed so [`Engine::with_book_seed`]
+    /// pins it too.
     yorkie_prng: Prng,
     /// A session-scoped seed advanced per `go`, driving the book-selection
     /// PRNG. Seeded from process entropy by default; tests
@@ -1490,13 +1491,22 @@ impl<P: EngineSink> Engine<P> {
         Ok(None)
     }
 
-    /// Draw the book this game plays from and say which it is, at the start of
+    /// Draw the book this game plays from, decide the move of each of its
+    /// entries of two or more moves, and say which book it is, at the start of
     /// a game. Nothing is drawn or said when there is no yorkie book.
+    ///
+    /// The game's search reads the decided moves and draws nothing from the
+    /// book, so a book that is not reloaded is still decided anew for each
+    /// game. The previous game's search has been joined, so nothing reads the
+    /// book while it is decided.
     fn draw_yorkie_book(&mut self) -> io::Result<()> {
         if self.yorkie_choices.is_empty() {
             return Ok(());
         }
         self.yorkie_choice = draw_weighted(&self.yorkie_choices, &mut self.yorkie_prng);
+        if let Some(book) = self.chosen_yorkie_book() {
+            book.decide(|| self.yorkie_prng.rand_u16());
+        }
         let mut bytes = [0u8; NOTICE_BYTES];
         let mut out = TextWriter::new(&mut bytes);
         out.bytes(b"yorkie book: ")
@@ -4383,6 +4393,77 @@ mod tests {
         let choices = weighted(&[3]);
         let mut prng = Prng::new(TEST_DRAW_SEED);
         assert!((0..100).all(|_| draw_weighted(&choices, &mut prng) == 0));
+    }
+
+    /// A yorkie book of `n` shared entries, each of two moves weighted alike:
+    /// entry `i`'s key leads with `i` and its moves are `2i` and `2i + 1`.
+    fn even_yorkie_book(n: u8) -> YorkieBook {
+        let mut image = vec![0u8; 40];
+        image[..8].copy_from_slice(b"YKBOOK01");
+        image[8] = 3;
+        image[16] = n;
+        let table = image.len();
+        image.resize(table + usize::from(n) * 8, 0);
+        for i in 0..n {
+            let off = image.len() as u64;
+            let at = table + usize::from(i) * 8;
+            image[at..at + 8].copy_from_slice(&off.to_le_bytes());
+            let mut key = [0u8; 32];
+            key[0] = i;
+            image.extend_from_slice(&key);
+            image.extend_from_slice(&2u16.to_le_bytes());
+            image.extend_from_slice(&0u16.to_le_bytes());
+            for mv in [2 * u16::from(i), 2 * u16::from(i) + 1] {
+                image.extend_from_slice(&mv.to_le_bytes());
+                image.extend_from_slice(&32_768u16.to_le_bytes());
+            }
+        }
+        let pathdep_index_off = image.len() as u64;
+        image[32..40].copy_from_slice(&pathdep_index_off.to_le_bytes());
+        let digest = yorkie_storage::yorkie_book::sha256(&image);
+        image.extend_from_slice(&digest);
+        image.extend_from_slice(b"YKBOOKED");
+        YorkieBook::from_bytes(image).expect("valid book")
+    }
+
+    /// Each game's preparation decides the chosen book's entries from the
+    /// session's book generator: two games of one session decide differently,
+    /// and a session started from the same seed decides its games the same.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn each_game_decides_the_book_anew_from_the_session_seed() {
+        const ENTRIES: u8 = 32;
+        let _session = serial_session();
+        let mut engine = idle_engine();
+        let book: &'static [YorkieBook] = Vec::leak(vec![even_yorkie_book(ENTRIES)]);
+        engine.yorkie_choices = weighted(&[1]);
+        engine.yorkie_books = Some((vec![PathBuf::from("0")], book));
+        let decided = || {
+            Vec::from_fn(usize::from(ENTRIES), |i| {
+                let mut key = [0u8; 32];
+                key[0] = i as u8;
+                book[0].probe(&key, |_| false).expect("hit").decided
+            })
+        };
+        let mut games = |seed: u64| {
+            engine.yorkie_prng = Prng::new(seed);
+            [(); 2].map(|()| {
+                engine.draw_yorkie_book().expect("a quiet sink");
+                decided()
+            })
+        };
+
+        let [first, second] = games(TEST_DRAW_SEED);
+        assert_ne!(first, second, "two games of one session");
+        assert_eq!(games(TEST_DRAW_SEED), [first.clone(), second]);
+        let [other, _] = games(TEST_DRAW_SEED + 1);
+        assert_ne!(other, first, "another seed");
+        for (i, mv) in first.iter().enumerate() {
+            assert!(
+                *mv / 2 == i as u16,
+                "entry {i} plays one of its moves: {mv}"
+            );
+        }
     }
 
     /// The game path a `go` reads.

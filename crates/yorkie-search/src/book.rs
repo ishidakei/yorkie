@@ -504,9 +504,9 @@ pub fn probe_book(
         return result;
     }
 
-    // A miss draws nothing from `prng`, so a build without a yorkie book, or a
-    // position it lacks, selects among the `.ybb` moves exactly as it would
-    // with no yorkie book at all.
+    // The yorkie book draws nothing from `prng`, so a build without a yorkie
+    // book, or a position it lacks, selects among the `.ybb` moves exactly as
+    // it would with no yorkie book at all.
     if let Some(yorkie) = yorkie
         && let Some(hit) = probe_yorkie(
             yorkie,
@@ -517,7 +517,6 @@ pub fn probe_book(
             pos,
             #[cfg(feature = "verbose2")]
             config,
-            prng,
             #[cfg(feature = "verbose1")]
             &mut result,
         )
@@ -753,10 +752,12 @@ pub fn probe_book(
     result
 }
 
-/// The yorkie-book leg of [`probe_book`]: the applying entry for `pos`, and one
-/// of its moves drawn with probability `weight / 65,536`.
+/// The yorkie-book leg of [`probe_book`]: the applying entry for `pos`, and
+/// the move decided for it before the game ([`YorkieBook::decide`]). This leg
+/// draws nothing: the draw, one move per entry with probability
+/// `weight / 65,536`, was made when the game was prepared.
 ///
-/// `None` when no entry applies, or when the drawn move is not legal here — a
+/// `None` when no entry applies, or when the decided move is not legal here — a
 /// book that is not a subset of what the position allows is reported and
 /// passed over rather than trusted.
 ///
@@ -768,27 +769,17 @@ fn probe_yorkie(
     #[cfg(feature = "verbose2")] ignore_book_ply: bool,
     pos: &Position,
     #[cfg(feature = "verbose2")] config: &BookConfig,
-    prng: &mut Prng,
     #[cfg(feature = "verbose1")] result: &mut BookProbeResult,
 ) -> Option<BookHit> {
     let key = sfen_pack(pos);
     let entry = yorkie.probe(&key, on_game_path)?;
 
-    // The weights sum to exactly 2^16, so a uniform 16-bit value lands under
-    // one move's running sum with no division and no rejection.
-    let draw = u32::from(prng.rand_u16());
-    let mut acc = 0u32;
-    let drawn = entry.moves().find(|m| {
-        acc += m.weight;
-        draw < acc
-    })?;
-
     let mut legal: Vec<Move> = Vec::new();
     pos.generate_legal_all(&mut legal);
-    let Some(best) = widen(&legal, drawn.move16) else {
+    let Some(best) = widen(&legal, entry.decided) else {
         #[cfg(feature = "verbose1")]
         result.diagnostics.push(BookDiagnostic::IllegalMoveInDb {
-            move16: drawn.move16,
+            move16: entry.decided,
         });
         return None;
     };
@@ -801,7 +792,7 @@ fn probe_yorkie(
     #[cfg(feature = "verbose2")]
     let info_lines = entry
         .moves()
-        .filter_map(|m| widen(&legal, m.move16))
+        .filter_map(|m| widen(&legal, m))
         .enumerate()
         .map(|(i, mv)| BookInfoLine {
             multipv: i + 1,
@@ -866,7 +857,7 @@ fn build_yorkie_pv(
     while pv.len() < pv_moves {
         let key = sfen_pack(&work);
         let next = match yorkie.probe(&key, |k| on_game_path(k) || line.contains(k)) {
-            Some(entry) => entry.moves().next().map(|m| m.move16),
+            Some(entry) => entry.moves().next(),
             None => find_in_books(books, ignore_book_ply, &work, flipped)
                 .and_then(|moves| moves.first().map(|m| m.move16)),
         };
@@ -2149,15 +2140,25 @@ mod tests {
         )
     }
 
+    /// `book` decided as a game prepared from `seed` decides it.
+    fn decide(book: &YorkieBook, seed: u64) {
+        let mut prng = Prng::new(seed);
+        book.decide(|| prng.rand_u16());
+    }
+
+    /// Once decided, an entry answers every probe of the game with the same
+    /// move, whatever generator the probe is given; the same seed decides the
+    /// same move again.
     #[test]
-    fn a_seeded_draw_is_reproducible() {
+    fn a_decided_entry_answers_every_probe_alike() {
         let _path = game_path_lock();
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = weighted_book(&path);
-        let draws = |seed| {
-            let mut prng = Prng::new(seed);
-            (0..8)
-                .map(|_| {
+        let answers = |seed| {
+            decide(&book, seed);
+            (0..8u64)
+                .map(|probe_seed| {
+                    let mut prng = Prng::new(probe_seed);
                     usi(probe_book(
                         Some(yprobe(&book, &path)),
                         &[],
@@ -2172,19 +2173,49 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(draws(12345), draws(12345));
+        for seed in [1u64, 12345, 99] {
+            let first = answers(seed);
+            assert!(
+                first.iter().all(|mv| *mv == first[0]),
+                "seed {seed}: {first:?}"
+            );
+            assert_eq!(answers(seed), first, "seed {seed}");
+        }
+    }
+
+    /// The yorkie leg takes nothing from the probe's generator: what the
+    /// generator gives next is what it would have given untouched.
+    #[test]
+    fn a_yorkie_hit_draws_nothing() {
+        let _path = game_path_lock();
+        let (root, path) = walk(STARTPOS_B, &[]);
+        let book = weighted_book(&path);
+        decide(&book, 5);
+        let mut prng = Prng::new(31);
+        probe_book(
+            Some(yprobe(&book, &path)),
+            &[],
+            false,
+            &root,
+            &cfg(),
+            &mut prng,
+        )
+        .hit
+        .expect("hit");
+        assert_eq!(prng.rand(u64::MAX), Prng::new(31).rand(u64::MAX));
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn draws_follow_the_weights() {
+    fn decisions_follow_the_weights() {
         let _path = game_path_lock();
         let (root, path) = walk(STARTPOS_B, &[]);
         let book = weighted_book(&path);
-        let mut prng = Prng::new(7);
-        let n = 4000;
+        let n = 4000u32;
         let mut counts = std::collections::HashMap::<String, u32>::new();
-        for _ in 0..n {
+        for seed in 1..=u64::from(n) {
+            decide(&book, seed);
+            let mut prng = Prng::new(1);
             let hit = probe_book(
                 Some(yprobe(&book, &path)),
                 &[],
@@ -2201,18 +2232,20 @@ mod tests {
             let share = f64::from(counts[mv]) / f64::from(n);
             assert!(
                 (share - weight).abs() < 0.03,
-                "{mv}: drawn {share:.3}, weight {weight}"
+                "{mv}: decided {share:.3}, weight {weight}"
             );
         }
     }
 
-    /// Draw `n` times from `book` at the initial position with a fixed seed,
-    /// counting the moves drawn.
+    /// Decide `book` for `n` games from one fixed-seed generator and probe the
+    /// initial position once in each, counting the moves played.
     fn draw_counts(book: &YorkieBook, n: u32) -> std::collections::HashMap<String, u32> {
         let (root, path) = walk(STARTPOS_B, &[]);
-        let mut prng = Prng::new(20_261_201);
+        let mut games = Prng::new(20_261_201);
+        let mut prng = Prng::new(1);
         let mut counts = std::collections::HashMap::new();
         for _ in 0..n {
+            book.decide(|| games.rand_u16());
             let hit = probe_book(
                 Some(yprobe(book, &path)),
                 &[],
@@ -2410,8 +2443,9 @@ mod tests {
         };
 
         // The shared entry: a 16-bit draw below 39,322 picks 7g7f, the rest
-        // 2g2f. Under miri, the first seed for each of the two: every seed
-        // that draws a move takes the path the first one did.
+        // 2g2f, decided before the game from its first draw. Under miri, the
+        // first seed for each of the two: every seed that draws a move takes
+        // the path the first one did.
         let mut drawn = Vec::new();
         for seed in 1..=64u64 {
             let expected = if Prng::new(seed).rand_u16() < 39_322 {
@@ -2424,6 +2458,7 @@ mod tests {
             }
             drawn.push(expected);
             let (root, path) = walk(STARTPOS_B, &[]);
+            decide(&book, seed);
             let mut prng = Prng::new(seed);
             let hit = probe_book(
                 Some(yprobe(&book, &path)),

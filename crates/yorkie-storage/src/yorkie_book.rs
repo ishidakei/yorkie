@@ -35,10 +35,26 @@
 //! two or more moves holds weights from 1 to 65,535 summing to exactly 65,536,
 //! and the one move of a single-move entry is written with weight 0, which
 //! stands for the whole 65,536.
+//!
+//! # The decided move
+//!
+//! Which move an entry plays is decided before a game, not while it is
+//! played: [`YorkieBook::decide`] draws one move for every entry of two or
+//! more moves, and a probe hands back that move as
+//! [`YorkieEntry::decided`]. The decisions are kept beside the file's bytes,
+//! not in them, so the weights stay as read and the next game decides again
+//! from them: each entry's 64-bit index word holds its byte offset and, in its
+//! top 16 bits, its decided move. The probe's search reads that word to find
+//! the entry, so the move comes with it at no extra memory access. A
+//! single-move entry's word holds its one move from open on; a multi-move
+//! entry's holds its heaviest move until the first decision.
 
 use std::cmp::Ordering;
+#[cfg(not(feature = "verbose2"))]
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as MemoryOrdering};
 
 /// The header's leading magic.
 const MAGIC: &[u8; 8] = b"YKBOOK01";
@@ -60,6 +76,11 @@ const N_SUPPORT_AT: usize = 34;
 const KEY_LEN: usize = 32;
 /// One `{ move16, weight }` record.
 const MOVE_LEN: usize = 4;
+/// The bits of an index word that hold the entry's byte offset; the decided
+/// move sits above them.
+const OFFSET_MASK: u64 = (1 << DECIDED_SHIFT) - 1;
+/// Where an index word's decided move starts.
+const DECIDED_SHIFT: u32 = 48;
 /// What the weights of one entry sum to: 2^16, so a uniform 16-bit value
 /// picks a move with no division and no rejection.
 pub const WEIGHT_TOTAL: u32 = 1 << 16;
@@ -144,38 +165,32 @@ fn push_decimal(push: &mut impl FnMut(&[u8]), value: u64) {
     push(&bytes[start..]);
 }
 
-/// One move of an entry's move set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct YorkieMove {
-    /// 16-bit move fragment (YaneuraOu `Move16`).
-    pub move16: u16,
-    /// This move's share of [`WEIGHT_TOTAL`]: from 1 to 65,535 in an entry of
-    /// two or more moves, and the whole 65,536 for the one move of a
-    /// single-move entry (stored as 0). The weights of one entry sum to
-    /// [`WEIGHT_TOTAL`].
-    pub weight: u32,
-}
-
 /// An entry the probe found applicable.
 #[derive(Debug, Clone, Copy)]
 pub struct YorkieEntry<'a> {
     /// Whether the entry came from the path-dependent section.
     pub path_dependent: bool,
-    /// The move records, `n_moves` × 4 bytes.
+    /// The move fragment this entry plays: the move the last
+    /// [`YorkieBook::decide`] drew for it, or its only move.
+    pub decided: u16,
+    /// The move records, `n_moves` × 4 bytes: what the hit's info lines and
+    /// principal variation list, which only a build printing them reads.
+    #[cfg(feature = "verbose2")]
     moves: &'a [u8],
+    #[cfg(not(feature = "verbose2"))]
+    book: PhantomData<&'a YorkieBook>,
 }
 
+#[cfg(feature = "verbose2")]
 impl YorkieEntry<'_> {
-    /// The move set, in the file's order (descending weight).
-    pub fn moves(&self) -> impl ExactSizeIterator<Item = YorkieMove> + '_ {
+    /// The move set's 16-bit move fragments (YaneuraOu `Move16`), in the
+    /// file's order (descending weight).
+    pub fn moves(&self) -> impl ExactSizeIterator<Item = u16> + '_ {
         self.moves
             .as_chunks::<MOVE_LEN>()
             .0
             .iter()
-            .map(|m| YorkieMove {
-                move16: u16_at(m, 0),
-                weight: widen_weight(u16_at(m, 2)),
-            })
+            .map(|m| u16_at(m, 0))
     }
 }
 
@@ -185,6 +200,16 @@ pub struct YorkieBook {
     n_shared: usize,
     n_pathdep: usize,
     pathdep_index_off: usize,
+    /// One word per entry, the shared entries first and the path-dependent
+    /// ones after them, each section in its file order: the entry's byte
+    /// offset in the low 48 bits and the move it plays in the top 16. The
+    /// probe reads this in place of the file's offset tables.
+    ///
+    /// Atomic so that a book shared with a searching thread is decided anew
+    /// in place: [`Self::decide`] writes it while no search runs, and the
+    /// search reading it is started afterwards, so a relaxed load sees every
+    /// store. A relaxed `u64` load and store are a plain move.
+    index: Vec<AtomicU64>,
 }
 
 impl YorkieBook {
@@ -219,15 +244,52 @@ impl YorkieBook {
         let n_shared = index_table(n_shared, HEADER_LEN as u64, body_end)?;
         let n_pathdep = index_table(n_pathdep, pathdep_index_off, body_end)?;
 
-        let book = YorkieBook {
+        let mut book = YorkieBook {
             data,
             n_shared,
             n_pathdep,
             pathdep_index_off: pathdep_index_off as usize,
+            index: Vec::new(),
         };
         book.validate_section(false, body_end)?;
         book.validate_section(true, body_end)?;
+        // Validated, every offset lies inside the image, far below 2^48, and
+        // every entry holds at least one move, the heaviest first.
+        let entries = [false, true]
+            .into_iter()
+            .flat_map(|pathdep| (0..book.count(pathdep)).map(move |i| (pathdep, i)));
+        let index = entries
+            .map(|(pathdep, i)| {
+                let off = book.file_entry_off(pathdep, i);
+                let first = u16_at(&book.data, off + ENTRY_PREFIX_LEN);
+                AtomicU64::new(index_word(off, first))
+            })
+            .collect();
+        book.index = index;
         Ok(book)
+    }
+
+    /// Decide the move of every entry of two or more moves: for each, in
+    /// the shared section's order and then the path-dependent section's, one
+    /// value of `draw` (uniform over the 16-bit range) picks the move under
+    /// whose running sum of weights it falls. A single-move entry takes no
+    /// draw. Called while no search reads the book.
+    pub fn decide(&self, mut draw: impl FnMut() -> u16) {
+        for slot in 0..self.index.len() {
+            let off = (self.index[slot].load(MemoryOrdering::Relaxed) & OFFSET_MASK) as usize;
+            let n_moves = usize::from(u16_at(&self.data, off + N_MOVES_AT));
+            if n_moves < 2 {
+                continue;
+            }
+            let moves_off = off + ENTRY_PREFIX_LEN;
+            let decided = pick(
+                self.data[moves_off..moves_off + n_moves * MOVE_LEN]
+                    .as_chunks::<MOVE_LEN>()
+                    .0,
+                draw(),
+            );
+            self.index[slot].store(index_word(off, decided), MemoryOrdering::Relaxed);
+        }
     }
 
     /// Number of shared entries.
@@ -284,14 +346,26 @@ impl YorkieBook {
         }
     }
 
-    /// Byte offset of entry `i` of a section.
-    fn entry_off(&self, pathdep: bool, i: usize) -> usize {
+    /// Byte offset of entry `i` of a section, as the file's offset table
+    /// gives it: what validation checks and the index is built from.
+    fn file_entry_off(&self, pathdep: bool, i: usize) -> usize {
         let table = if pathdep {
             self.pathdep_index_off
         } else {
             HEADER_LEN
         };
         u64_at(&self.data, table + i * 8) as usize
+    }
+
+    /// The index word of entry `i` of a section.
+    fn word(&self, pathdep: bool, i: usize) -> u64 {
+        let slot = if pathdep { self.n_shared + i } else { i };
+        self.index[slot].load(MemoryOrdering::Relaxed)
+    }
+
+    /// Byte offset of entry `i` of a section.
+    fn entry_off(&self, pathdep: bool, i: usize) -> usize {
+        (self.word(pathdep, i) & OFFSET_MASK) as usize
     }
 
     fn key(&self, pathdep: bool, i: usize) -> &[u8; 32] {
@@ -302,13 +376,23 @@ impl YorkieBook {
     }
 
     fn entry(&self, pathdep: bool, i: usize) -> YorkieEntry<'_> {
-        let off = self.entry_off(pathdep, i);
-        let n_moves = usize::from(u16_at(&self.data, off + N_MOVES_AT));
-        let moves_off = off + ENTRY_PREFIX_LEN;
+        let word = self.word(pathdep, i);
         YorkieEntry {
             path_dependent: pathdep,
-            moves: &self.data[moves_off..moves_off + n_moves * MOVE_LEN],
+            decided: (word >> DECIDED_SHIFT) as u16,
+            #[cfg(feature = "verbose2")]
+            moves: self.move_records((word & OFFSET_MASK) as usize),
+            #[cfg(not(feature = "verbose2"))]
+            book: PhantomData,
         }
+    }
+
+    /// The move records of the entry at byte offset `off`.
+    #[cfg(feature = "verbose2")]
+    fn move_records(&self, off: usize) -> &[u8] {
+        let n_moves = usize::from(u16_at(&self.data, off + N_MOVES_AT));
+        let moves_off = off + ENTRY_PREFIX_LEN;
+        &self.data[moves_off..moves_off + n_moves * MOVE_LEN]
     }
 
     /// The support list of path-dependent entry `i`.
@@ -331,7 +415,7 @@ impl YorkieBook {
         // past the header, so its offset is never zero.
         let mut previous: Option<NonZeroUsize> = None;
         for i in 0..self.count(pathdep) {
-            let off = self.entry_off(pathdep, i);
+            let off = self.file_entry_off(pathdep, i);
             let header_end = off
                 .checked_add(ENTRY_PREFIX_LEN)
                 .filter(|&end| off >= HEADER_LEN && end <= body_end)
@@ -384,15 +468,28 @@ fn index_table(count: u64, off: u64, body_end: usize) -> Result<usize, YorkieBoo
     Ok(count as usize)
 }
 
-/// A stored weight as a share of [`WEIGHT_TOTAL`]: 0 stands for the whole.
-/// Validation admits a 0 only as the weight of a single-move entry, so this is
-/// the only place the encoding is read.
-fn widen_weight(stored: u16) -> u32 {
-    if stored == 0 {
-        WEIGHT_TOTAL
-    } else {
-        u32::from(stored)
+/// An index word: `off` (below 2^48) in the low bits, `decided` above them.
+fn index_word(off: usize, decided: u16) -> u64 {
+    debug_assert!(off as u64 <= OFFSET_MASK);
+    off as u64 | u64::from(decided) << DECIDED_SHIFT
+}
+
+/// The move of `moves` (two or more records whose weights sum to
+/// [`WEIGHT_TOTAL`]) that a uniform 16-bit `draw` falls under: the first whose
+/// running sum of weights exceeds it. The weights sum to exactly 2^16, so
+/// every draw lands under one move with no division and no rejection.
+fn pick(moves: &[[u8; MOVE_LEN]], draw: u16) -> u16 {
+    let draw = u32::from(draw);
+    let mut acc = 0u32;
+    let mut chosen = 0;
+    for m in moves {
+        chosen = u16_at(m, 0);
+        acc += u32::from(u16_at(m, 2));
+        if draw < acc {
+            break;
+        }
     }
+    chosen
 }
 
 /// Whether an entry's move records carry weights the format allows: a single
@@ -597,30 +694,23 @@ mod tests {
 
         let hit = book.probe(&key(3), |_| false).expect("shared hit");
         assert!(!hit.path_dependent);
-        let moves: Vec<_> = hit.moves().collect();
+        assert_eq!(hit.decided, 0x31, "the heaviest move, undecided");
         assert_eq!(
-            moves,
-            vec![
-                YorkieMove {
-                    move16: 0x31,
-                    weight: 45_875
-                },
-                YorkieMove {
-                    move16: 0x32,
-                    weight: 19_661
-                },
-            ]
+            records(&book, false, 1),
+            vec![(0x31, 45_875), (0x32, 19_661)]
         );
+        #[cfg(feature = "verbose2")]
+        assert_eq!(hit.moves().collect::<Vec<_>>(), vec![0x31, 0x32]);
         assert!(book.probe(&key(2), |_| true).is_none());
         assert!(book.probe(&key(9), |_| true).is_none());
 
         // Both supports seen: the first entry in file order wins.
         let both = book.probe(&key(5), |_| true).expect("hit");
         assert!(both.path_dependent);
-        assert_eq!(both.moves().next().unwrap().move16, 0x51);
+        assert_eq!(both.decided, 0x51);
         // Only key 8 seen: the first entry fails, the second applies.
         let one = book.probe(&key(5), |k| *k == key(8)).expect("hit");
-        assert_eq!(one.moves().next().unwrap().move16, 0x52);
+        assert_eq!(one.decided, 0x52);
         // Nothing seen: no entry applies.
         assert!(book.probe(&key(5), |_| false).is_none());
     }
@@ -726,22 +816,114 @@ mod tests {
         ));
     }
 
+    /// Entry `i` of a section's `{ move16, stored weight }` records.
+    fn records(book: &YorkieBook, pathdep: bool, i: usize) -> Vec<(u16, u16)> {
+        let off = book.entry_off(pathdep, i);
+        let n_moves = usize::from(u16_at(&book.data, off + N_MOVES_AT));
+        let moves_off = off + ENTRY_PREFIX_LEN;
+        book.data[moves_off..moves_off + n_moves * MOVE_LEN]
+            .as_chunks::<MOVE_LEN>()
+            .0
+            .iter()
+            .map(|m| (u16_at(m, 0), u16_at(m, 2)))
+            .collect()
+    }
+
+    /// A single-move entry, its weight stored as 0, plays its one move with
+    /// no decision taken.
     #[test]
-    fn a_single_move_entry_is_weighted_0_and_reads_as_the_whole() {
+    fn a_single_move_entry_is_weighted_0_and_plays_its_move() {
         let book = YorkieBook::from_bytes(build(&[(key(1), vec![(0x11, 0)], vec![])], &[]))
             .expect("valid");
-        let moves: Vec<_> = book
-            .probe(&key(1), |_| false)
-            .expect("hit")
-            .moves()
-            .collect();
-        assert_eq!(
-            moves,
-            vec![YorkieMove {
-                move16: 0x11,
-                weight: WEIGHT_TOTAL
-            }]
-        );
+        let hit = book.probe(&key(1), |_| false).expect("hit");
+        assert_eq!(records(&book, false, 0), vec![(0x11, 0)]);
+        assert_eq!(hit.decided, 0x11);
+        book.decide(|| panic!("a single-move entry takes no draw"));
+        assert_eq!(book.probe(&key(1), |_| false).expect("hit").decided, 0x11);
+    }
+
+    /// The move each entry holds, the shared section's first.
+    fn decided(book: &YorkieBook) -> Vec<u16> {
+        book.index
+            .iter()
+            .map(|slot| (slot.load(MemoryOrdering::Relaxed) >> DECIDED_SHIFT) as u16)
+            .collect()
+    }
+
+    /// A book whose position `key(3)` has a shared entry and a path-dependent
+    /// one, each of two moves, beside single-move entries in both sections
+    /// and a three-move path-dependent entry of another position.
+    fn decidable() -> YorkieBook {
+        YorkieBook::from_bytes(build(
+            &[
+                (key(1), vec![(0x11, 0)], vec![]),
+                (key(3), vec![(0x31, 49_152), (0x32, 16_384)], vec![]),
+            ],
+            &[
+                (key(3), vec![(0x33, 32_768), (0x34, 32_768)], vec![key(1)]),
+                (key(5), vec![(0x51, 0)], vec![key(1)]),
+                (
+                    key(6),
+                    vec![(0x61, 40_000), (0x62, 20_000), (0x63, 5_536)],
+                    vec![key(1)],
+                ),
+            ],
+        ))
+        .expect("valid")
+    }
+
+    #[test]
+    fn an_entry_holds_its_heaviest_move_until_decided() {
+        assert_eq!(decided(&decidable()), vec![0x11, 0x31, 0x33, 0x51, 0x61]);
+    }
+
+    /// The same moves a per-probe draw would pick for the same 16-bit values,
+    /// taken one per multi-move entry in section order: a value falls under
+    /// the first move whose running sum of weights exceeds it.
+    #[test]
+    fn deciding_takes_one_draw_per_multi_move_entry_in_entry_order() {
+        let book = decidable();
+        for (draws, expected) in [
+            ([0, 0, 0], [0x31, 0x33, 0x61]),
+            ([49_151, 32_767, 39_999], [0x31, 0x33, 0x61]),
+            ([49_152, 32_768, 40_000], [0x32, 0x34, 0x62]),
+            ([65_535, 65_535, 59_999], [0x32, 0x34, 0x62]),
+            ([65_535, 0, 60_000], [0x32, 0x33, 0x63]),
+            ([0, 65_535, 65_535], [0x31, 0x34, 0x63]),
+        ] {
+            let mut next = draws.into_iter();
+            book.decide(|| next.next().expect("one draw per multi-move entry"));
+            assert!(next.next().is_none(), "every draw taken: {draws:?}");
+            let [shared, pathdep, three] = expected;
+            assert_eq!(
+                decided(&book),
+                vec![0x11, shared, pathdep, 0x51, three],
+                "draws {draws:?}"
+            );
+        }
+    }
+
+    /// The shared and the path-dependent entry of one position each take a
+    /// draw of their own, and a probe hands back the one that applies with
+    /// its own decision.
+    #[test]
+    fn the_entries_of_one_position_are_decided_independently() {
+        let book = decidable();
+        let mut next = [65_535u16, 0, 0].into_iter();
+        book.decide(|| next.next().expect("draw"));
+        assert_eq!(decided(&book)[1..3], [0x32, 0x33]);
+        let mut next = [0u16, 65_535, 0].into_iter();
+        book.decide(|| next.next().expect("draw"));
+        assert_eq!(decided(&book)[1..3], [0x31, 0x34]);
+
+        let hit = book.probe(&key(3), |_| true).expect("shared hit");
+        assert!(!hit.path_dependent);
+        assert_eq!(hit.decided, 0x31);
+        let hit = book.probe(&key(6), |_| true).expect("path-dependent hit");
+        assert!(hit.path_dependent);
+        assert_eq!(hit.decided, 0x61);
+        let hit = book.probe(&key(5), |_| true).expect("single-move hit");
+        assert_eq!(hit.decided, 0x51);
     }
 
     #[test]
@@ -903,21 +1085,24 @@ mod tests {
 
         let start = book.probe(&EXAMPLE_START, |_| false).expect("shared hit");
         assert!(!start.path_dependent);
-        let moves: Vec<_> = start.moves().map(|m| (m.move16, m.weight)).collect();
-        assert_eq!(moves, vec![(0x1e3b, 39_322), (0x078e, 26_214)]);
+        assert_eq!(start.decided, 0x1e3b);
+        assert_eq!(
+            records(&book, false, 0),
+            vec![(0x1e3b, 39_322), (0x078e, 26_214)]
+        );
 
         let via_2g2f = [EXAMPLE_START, EXAMPLE_AFTER_2G2F, EXAMPLE_P];
         let hit = book
             .probe(&EXAMPLE_P, |k| via_2g2f.contains(k))
             .expect("first entry applies");
         assert!(hit.path_dependent);
-        assert_eq!(hit.moves().next().map(|m| m.move16), Some(0x20c2));
+        assert_eq!(hit.decided, 0x20c2);
 
         let via_7g7f = [EXAMPLE_START, EXAMPLE_AFTER_7G7F, EXAMPLE_P];
         let hit = book
             .probe(&EXAMPLE_P, |k| via_7g7f.contains(k))
             .expect("second entry applies");
-        assert_eq!(hit.moves().next().map(|m| m.move16), Some(0x0d93));
+        assert_eq!(hit.decided, 0x0d93);
 
         assert!(book.probe(&EXAMPLE_P, |k| *k == EXAMPLE_P).is_none());
         assert!(book.probe(&EXAMPLE_AFTER_7G7F, |_| true).is_none());

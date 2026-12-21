@@ -53,7 +53,9 @@ libc = "0.2"
 #     which feed the same line.
 #   - `verbose2` — the occupancy statistic the search `info` lines carry, so
 #     without it the crate compiles without `TranspositionTable::hashfull` at
-#     all.
+#     all, and a yorkie-book hit's move set, which only the book hit's `info`
+#     lines and principal variation list: without it a hit carries the move
+#     it plays and nothing else.
 #   - `verbose3` — the per-entry value marks the statistics line's marks are
 #     carried through.
 #
