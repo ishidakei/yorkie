@@ -346,35 +346,27 @@ pub fn generate_root_moves(pos: &Position) -> Vec<RootMove> {
 }
 
 /// The entering-king (nyugyoku) declaration rule, selected by the
-/// `EnteringKingRule` USI option. Order and semantics mirror the reference
-/// `enum EnteringKingRule`; the option-string spellings are `EKR_STRINGS`.
+/// `EnteringKingRule` USI option. Order and semantics follow the reference
+/// `enum EnteringKingRule`, without its two handicap-aware rules: this engine
+/// plays even games only, so nothing adjusts the declaration points for a
+/// handicap. The option-string spellings are [`Self::SPELLINGS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnteringKingRule {
     /// `EKR_NONE` / `NoEnteringKing` — declaration disabled everywhere.
     None,
     /// `EKR_24_POINT` / `CSARule24` — 24-point law (declare at 31+, both sides).
     Point24,
-    /// `EKR_24_POINT_H` / `CSARule24H` — 24-point law, handicap-aware.
-    Point24H,
     /// `EKR_27_POINT` / `CSARule27` — CSA 27-point law (Black 28, White 27).
     Point27,
-    /// `EKR_27_POINT_H` / `CSARule27H` — CSA 27-point law, handicap-aware.
-    Point27H,
     /// `EKR_TRY_RULE` / `TryRule` — reach the opponent king's initial square.
     Try,
 }
 
 impl EnteringKingRule {
-    /// The `EKR_STRINGS` choice list in the reference's exact order — the `var`
-    /// values of the `EnteringKingRule` combo option.
-    pub const SPELLINGS: [&'static [u8]; 6] = [
-        b"NoEnteringKing",
-        b"CSARule24",
-        b"CSARule24H",
-        b"CSARule27",
-        b"CSARule27H",
-        b"TryRule",
-    ];
+    /// The choice list in the reference's order — the `var` values of the
+    /// `EnteringKingRule` combo option.
+    pub const SPELLINGS: [&'static [u8]; 4] =
+        [b"NoEnteringKing", b"CSARule24", b"CSARule27", b"TryRule"];
 
     /// Map an option spelling to its rule. An unrecognised spelling falls back
     /// to [`EnteringKingRule::None`]; the config schema only accepts a declared
@@ -390,23 +382,13 @@ impl EnteringKingRule {
             Self::None
         } else if bytes_eq(s, b"CSARule24") {
             Self::Point24
-        } else if bytes_eq(s, b"CSARule24H") {
-            Self::Point24H
         } else if bytes_eq(s, b"CSARule27") {
             Self::Point27
-        } else if bytes_eq(s, b"CSARule27H") {
-            Self::Point27H
         } else if bytes_eq(s, b"TryRule") {
             Self::Try
         } else {
             Self::None
         }
-    }
-
-    /// Whether this rule charges White the material a handicap removed, which is
-    /// the only thing that makes a threshold depend on the position.
-    const fn is_handicap_aware(self) -> bool {
-        matches!(self, Self::Point24H | Self::Point27H)
     }
 }
 
@@ -431,95 +413,14 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 pub const ENTERING_KING_RULE: EnteringKingRule =
     EnteringKingRule::from_option(crate::config::ENTERING_KING_RULE.as_bytes());
 
-/// The compiled rule's per-side thresholds before any handicap adjustment —
-/// `Position::update_entering_point`'s starting pair, which for every rule but
-/// the two handicap-aware ones is also its final one.
-const BASE_ENTERING_KING_POINTS: [i32; Color::COUNT] = match ENTERING_KING_RULE {
-    EnteringKingRule::Point24 | EnteringKingRule::Point24H => [31, 31],
-    EnteringKingRule::Point27 | EnteringKingRule::Point27H => [28, 27],
+/// The points each side needs to declare under the compiled point rule
+/// (`enteringKingPoint[]`), indexed by [`Color::index`] (Black 0, White 1).
+const ENTERING_KING_POINTS: [i32; Color::COUNT] = match ENTERING_KING_RULE {
+    EnteringKingRule::Point24 => [31, 31],
+    EnteringKingRule::Point27 => [28, 27],
     // `EKR_NONE` / `EKR_TRY_RULE` never consult the thresholds.
     EnteringKingRule::None | EnteringKingRule::Try => [0, 0],
 };
-
-/// The per-side point thresholds the compiled rule needs, precomputed once per
-/// `go` from the root position — the reference's `set_ekr` state.
-///
-/// Only the handicap-aware rules read a position at all; under every other rule
-/// this is `BASE_ENTERING_KING_POINTS` and the node-side check never touches
-/// the snapshot. Total material on the board and in both hands is invariant
-/// across a game, since captures only move pieces to hands, so a snapshot taken
-/// from the root is exact for every node of that search.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EnteringKingConfig {
-    /// `enteringKingPoint[]`, indexed by [`Color::index`] (Black 0, White 1).
-    points: [i32; Color::COUNT],
-}
-
-impl EnteringKingConfig {
-    /// Precompute `enteringKingPoint[]` against `root`
-    /// (`Position::update_entering_point`).
-    pub fn new(root: &Position) -> Self {
-        Self {
-            points: entering_king_points(ENTERING_KING_RULE, root),
-        }
-    }
-}
-
-impl Default for EnteringKingConfig {
-    /// The compiled rule's unadjusted thresholds. Only the handicap-aware rules
-    /// move off them, and they move by an amount a root position states, which
-    /// a default has none of — the fixed-depth path (`QSearch::run_root`) relies
-    /// on this.
-    fn default() -> Self {
-        Self {
-            points: BASE_ENTERING_KING_POINTS,
-        }
-    }
-}
-
-/// `Position::update_entering_point`: the per-side entering-king point
-/// thresholds for `rule`, computed from `pos`.
-fn entering_king_points(rule: EnteringKingRule, pos: &Position) -> [i32; Color::COUNT] {
-    let mut points = match rule {
-        EnteringKingRule::Point24 | EnteringKingRule::Point24H => [31, 31],
-        EnteringKingRule::Point27 | EnteringKingRule::Point27H => [28, 27],
-        // `EKR_NONE` / `EKR_TRY_RULE` never consult the thresholds.
-        EnteringKingRule::None | EnteringKingRule::Try => return [0, 0],
-    };
-
-    if rule.is_handicap_aware() {
-        // Total material points: every piece on the board scores 1 (kings
-        // included in this popcount), big pieces (bishop/rook family, promotions
-        // included) score 4 more; hands add small 1 / big 5 (kings never in
-        // hand). A full set is 56.
-        let mut p: i32 = 0;
-        for sq in (0..Square::COUNT as u8).filter_map(Square::from_index) {
-            if let Some(pc) = pos.board().get(sq) {
-                p += 1;
-                if matches!(pc.kind, PieceKind::Bishop | PieceKind::Rook) {
-                    p += 4;
-                }
-            }
-        }
-        for color in [Color::Black, Color::White] {
-            let h = pos.hand(color);
-            let c = |k: PieceKind| h.count(k) as i32;
-            p += c(PieceKind::Pawn)
-                + c(PieceKind::Lance)
-                + c(PieceKind::Knight)
-                + c(PieceKind::Silver)
-                + c(PieceKind::Gold)
-                + (c(PieceKind::Bishop) + c(PieceKind::Rook)) * 5;
-        }
-        // The deficit from a full set is charged to White only — the handicap
-        // giver is treated as White (AobaZero convention).
-        if p != 56 {
-            points[Color::White.index()] -= 56 - p;
-        }
-    }
-
-    points
-}
 
 /// `Position::DeclarationWin()` under the compiled [`ENTERING_KING_RULE`]:
 ///
@@ -532,18 +433,12 @@ fn entering_king_points(rule: EnteringKingRule, pos: &Position) -> [i32; Color::
 ///   square, when that square is adjacent to our king, holds no own piece, and
 ///   is unattacked once our king vacates its square.
 ///
-/// The rule is a constant, so what a build compiles here is the one arm it
-/// selects — and, under every rule but the two handicap-aware ones, the
-/// thresholds are constants too and `config` is never read.
-pub fn declaration_win(pos: &Position, config: &EnteringKingConfig) -> Option<Move> {
+/// The rule and its thresholds are constants, so what a build compiles here is
+/// the one arm it selects.
+pub fn declaration_win(pos: &Position) -> Option<Move> {
     match ENTERING_KING_RULE {
         EnteringKingRule::None => None,
-        EnteringKingRule::Point24 | EnteringKingRule::Point27 => {
-            declaration_win_points(pos, BASE_ENTERING_KING_POINTS)
-        }
-        EnteringKingRule::Point24H | EnteringKingRule::Point27H => {
-            declaration_win_points(pos, config.points)
-        }
+        EnteringKingRule::Point24 | EnteringKingRule::Point27 => declaration_win_points(pos),
         EnteringKingRule::Try => declaration_win_try(pos),
     }
 }
@@ -570,9 +465,8 @@ pub fn may_declare(pos: &Position) -> bool {
     }
 }
 
-/// The CSA point-law branch with the per-side threshold taken from the
-/// precomputed `points` (`enteringKingPoint[us]`).
-fn declaration_win_points(pos: &Position, points: [i32; Color::COUNT]) -> Option<Move> {
+/// The CSA point-law branch, against the compiled [`ENTERING_KING_POINTS`].
+fn declaration_win_points(pos: &Position) -> Option<Move> {
     let us = pos.side_to_move();
 
     // (e) not in check.
@@ -623,7 +517,7 @@ fn declaration_win_points(pos: &Position, points: [i32; Color::COUNT]) -> Option
         + count(PieceKind::Gold)
         + (count(PieceKind::Bishop) + count(PieceKind::Rook)) * 5;
 
-    if score < points[us.index()] {
+    if score < ENTERING_KING_POINTS[us.index()] {
         return None;
     }
 
@@ -803,25 +697,55 @@ mod tests {
     /// [`generate_root_moves`] generates under.
     const ALL: bool = GENERATE_ALL_LEGAL_MOVES;
 
-    // Rule-aware declaration. Positions are hand-built so a single
-    // point of the score / count / threshold formula is exercised at a time.
-    // `declaration_win` itself runs under the one rule this binary compiled, so
-    // the per-rule cases drive that rule's branch directly.
+    // Declaration under the rule this binary compiled. Positions are hand-built
+    // so a single point of the score / count / threshold formula is exercised
+    // at a time, and their scores are set against the compiled thresholds.
 
-    /// The declaration `rule` reaches at `p`, with that rule's thresholds taken
-    /// from the position.
-    fn declaration_under(rule: EnteringKingRule, p: &Position) -> Option<Move> {
-        match rule {
-            EnteringKingRule::None => None,
-            EnteringKingRule::Try => declaration_win_try(p),
-            _ => declaration_win_points(p, entering_king_points(rule, p)),
+    /// Whether the compiled rule counts points, the only kind of rule the point
+    /// tests below have anything to check under.
+    const POINT_RULE: bool = matches!(
+        ENTERING_KING_RULE,
+        EnteringKingRule::Point24 | EnteringKingRule::Point27
+    );
+
+    /// The SFEN hand field of one side holding pieces worth `points`
+    /// declaration points (rook and bishop 5, pawn 1), upper case for Black and
+    /// lower case for White. No piece kind exceeds its real per-kind maximum,
+    /// which the SFEN parser holds a hand to.
+    fn hand_worth(points: i32, black: bool) -> String {
+        assert!(
+            (0..=38).contains(&points),
+            "{points} points do not fit a hand"
+        );
+        let big = (points / 5).min(4);
+        let rooks = big.min(2);
+        let bishops = big - rooks;
+        let pawns = points - big * 5;
+        let mut out = String::new();
+        for (count, kind) in [(rooks, 'R'), (bishops, 'B'), (pawns, 'P')] {
+            if count > 1 {
+                out.push_str(&count.to_string());
+            }
+            if count > 0 {
+                out.push(if black {
+                    kind
+                } else {
+                    kind.to_ascii_lowercase()
+                });
+            }
         }
+        if out.is_empty() { "-".to_owned() } else { out }
+    }
+
+    /// The compiled threshold of the side to move in a test position.
+    fn threshold(color: Color) -> i32 {
+        ENTERING_KING_POINTS[color.index()]
     }
 
     #[test]
     fn each_declared_spelling_maps_to_its_own_rule() {
         use EnteringKingRule::*;
-        const RULES: [EnteringKingRule; 6] = [None, Point24, Point24H, Point27, Point27H, Try];
+        const RULES: [EnteringKingRule; 4] = [None, Point24, Point27, Try];
         for (spelling, rule) in EnteringKingRule::SPELLINGS.iter().zip(RULES) {
             assert_eq!(
                 EnteringKingRule::from_option(spelling),
@@ -834,14 +758,31 @@ mod tests {
     }
 
     #[test]
+    fn the_thresholds_are_the_compiled_rules() {
+        let expected = match ENTERING_KING_RULE {
+            EnteringKingRule::Point24 => [31, 31],
+            EnteringKingRule::Point27 => [28, 27],
+            EnteringKingRule::None | EnteringKingRule::Try => [0, 0],
+        };
+        assert_eq!(ENTERING_KING_POINTS, expected);
+    }
+
+    #[test]
     fn declaration_win_takes_the_compiled_rules_branch() {
         // Both a declarable and an undeclarable position, so a rule that never
         // declares is distinguished from one that does.
         for sfen in [NYUGYOKU, STARTPOS, IN_CHECK] {
             let p = pos(sfen);
+            let expected = match ENTERING_KING_RULE {
+                EnteringKingRule::None => None,
+                EnteringKingRule::Point24 | EnteringKingRule::Point27 => {
+                    (sfen == NYUGYOKU).then(Move::win)
+                }
+                EnteringKingRule::Try => declaration_win_try(&p),
+            };
             assert_eq!(
-                declaration_win(&p, &EnteringKingConfig::new(&p)),
-                declaration_under(ENTERING_KING_RULE, &p),
+                declaration_win(&p),
+                expected,
                 "compiled rule {ENTERING_KING_RULE:?} on `{sfen}`"
             );
         }
@@ -862,7 +803,7 @@ mod tests {
             "9/9/9/9/9/9/9/4k4/5K3 w - 1",
         ] {
             let p = pos(sfen);
-            if declaration_win(&p, &EnteringKingConfig::new(&p)).is_some() {
+            if declaration_win(&p).is_some() {
                 assert!(may_declare(&p), "`{sfen}` declares past the guard");
             }
         }
@@ -874,149 +815,90 @@ mod tests {
 
     #[test]
     fn point_rules_decline_a_normal_position() {
-        assert!(declaration_under(EnteringKingRule::Point27, &pos(STARTPOS)).is_none());
+        if !POINT_RULE {
+            return;
+        }
+        assert!(declaration_win(&pos(STARTPOS)).is_none());
         // In check ⇒ no declaration even with pieces forward.
-        assert!(declaration_under(EnteringKingRule::Point27, &pos(IN_CHECK)).is_none());
+        assert!(declaration_win(&pos(IN_CHECK)).is_none());
     }
 
     #[test]
-    fn point27_detects_a_nyugyoku_position() {
-        let p = pos(NYUGYOKU);
-        assert!(!p.in_check());
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point27, &p),
-            Some(Move::win())
-        );
+    fn black_declares_at_its_threshold_and_not_below() {
+        if !POINT_RULE {
+            return;
+        }
+        // Black king + 10 golds in the enemy field (p1 = 11, board score 10)
+        // plus a hand that brings the total to exactly Black's threshold.
+        let t = threshold(Color::Black);
+        let at = |score: i32| {
+            pos(&format!(
+                "GGGGKGGGG/GG7/9/9/9/9/9/9/8k b {} 1",
+                hand_worth(score - 10, true)
+            ))
+        };
+        assert_eq!(declaration_win(&at(t)), Some(Move::win()));
+        assert!(declaration_win(&at(t - 1)).is_none());
     }
 
     #[test]
-    fn point27_black_threshold_is_28() {
-        // Black king + 10 golds in the enemy field (p1 = 11, board score 10) plus
-        // a hand of 18 pawns → 28, exactly the Black threshold. (Hand counts are
-        // capped at their real per-piece maxima — e.g. a rook holds at most 2 —
-        // so pawns are used to dial the score freely.)
-        let declare = pos("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b 18P 1");
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point27, &declare),
-            Some(Move::win())
-        );
-        // One point of hand less (17P → 17) → 27 < 28, no declaration.
-        let decline = pos("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b 17P 1");
-        assert!(declaration_under(EnteringKingRule::Point27, &decline).is_none());
-    }
-
-    #[test]
-    fn point27_white_threshold_is_27() {
-        // Mirror image: White king + 10 golds in White's enemy field (ranks g-i),
-        // hand of 17 pawns → 27, exactly the White threshold.
-        let declare = pos("8K/9/9/9/9/9/9/gg7/ggggkgggg w 17p 1");
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point27, &declare),
-            Some(Move::win())
-        );
-        // 16p → 26 < 27, no declaration.
-        let decline = pos("8K/9/9/9/9/9/9/gg7/ggggkgggg w 16p 1");
-        assert!(declaration_under(EnteringKingRule::Point27, &decline).is_none());
-    }
-
-    #[test]
-    fn point24_threshold_is_31_both_colors() {
-        // 24-point law: both sides need 31. Board score 10 + hand 21 (2R + 11P) = 31.
-        let black_declare = pos("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b 2R11P 1");
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point24, &black_declare),
-            Some(Move::win())
-        );
-        let black_decline = pos("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b 2R10P 1"); // 30
-        assert!(declaration_under(EnteringKingRule::Point24, &black_decline).is_none());
-
-        let white_declare = pos("8K/9/9/9/9/9/9/gg7/ggggkgggg w 2r11p 1");
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point24, &white_declare),
-            Some(Move::win())
-        );
-        let white_decline = pos("8K/9/9/9/9/9/9/gg7/ggggkgggg w 2r10p 1"); // 30
-        assert!(declaration_under(EnteringKingRule::Point24, &white_decline).is_none());
+    fn white_declares_at_its_threshold_and_not_below() {
+        if !POINT_RULE {
+            return;
+        }
+        // Mirror image: White king + 10 golds in White's enemy field (ranks
+        // g-i), with a hand that brings the total to exactly White's threshold.
+        let t = threshold(Color::White);
+        let at = |score: i32| {
+            pos(&format!(
+                "8K/9/9/9/9/9/9/gg7/ggggkgggg w {} 1",
+                hand_worth(score - 10, false)
+            ))
+        };
+        assert_eq!(declaration_win(&at(t)), Some(Move::win()));
+        assert!(declaration_win(&at(t - 1)).is_none());
     }
 
     #[test]
     fn piece_count_gate_needs_eleven_in_the_enemy_field() {
-        // The hand alone makes the score pass for both fields, so the only
-        // thing that can decline the 10-piece case is the count gate.
-        let eleven = pos("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b 2R9P 1"); // king + 10 golds
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point27, &eleven),
-            Some(Move::win())
-        );
-        let ten = pos("GGGGKGGGG/G8/9/9/9/9/9/9/8k b 2R9P 1"); // king + 9 golds
-        assert!(declaration_under(EnteringKingRule::Point27, &ten).is_none());
+        if !POINT_RULE {
+            return;
+        }
+        // The hand makes the score reach the threshold for both fields (board
+        // score 9 with ten pieces, 10 with eleven), so the only thing that can
+        // decline the 10-piece case is the count gate.
+        let hand = hand_worth(threshold(Color::Black) - 9, true);
+        let eleven = pos(&format!("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b {hand} 1")); // king + 10 golds
+        assert_eq!(declaration_win(&eleven), Some(Move::win()));
+        let ten = pos(&format!("GGGGKGGGG/G8/9/9/9/9/9/9/8k b {hand} 1")); // king + 9 golds
+        assert!(declaration_win(&ten).is_none());
     }
 
     #[test]
     fn king_outside_enemy_field_never_declares() {
+        if !POINT_RULE {
+            return;
+        }
         // Black king on rank d (outside the enemy three ranks) with a large hand.
-        let p = pos("9/9/9/4K4/9/9/9/9/8k b 2R4P 1");
-        assert!(declaration_under(EnteringKingRule::Point27, &p).is_none());
+        let p = pos("9/9/9/4K4/9/9/9/9/8k b 2R2B18P 1");
+        assert!(declaration_win(&p).is_none());
     }
 
     #[test]
     fn big_piece_on_board_counts_five() {
+        if !POINT_RULE {
+            return;
+        }
         // king + 8 golds + 1 dragon + 1 gold in the enemy field: p1 = 11, one big
-        // piece → board score 11 + 4·1 − 1 = 14, plus hand 14 (2R4P) = 28. The
-        // dragon's +4 over a small piece is the only reason it reaches 28.
-        let with_dragon = pos("GGGGKGGGG/+RG7/9/9/9/9/9/9/8k b 2R4P 1");
-        assert_eq!(
-            declaration_under(EnteringKingRule::Point27, &with_dragon),
-            Some(Move::win())
-        );
-        // Same shape with the dragon replaced by a small piece → 24 < 28.
-        let all_small = pos("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b 2R4P 1");
-        assert!(declaration_under(EnteringKingRule::Point27, &all_small).is_none());
-    }
-
-    #[test]
-    fn handicap_variants_lower_white_threshold_by_the_deficit() {
-        // Startpos with White's rook and bishop removed: full-set 56 minus two big
-        // pieces (5 + 5) → material total 46, a deficit of 10.
-        let handicap = pos("lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
-
-        // `_H` rules charge the whole deficit to White; Black never moves.
-        assert_eq!(
-            entering_king_points(EnteringKingRule::Point27H, &handicap),
-            [28, 17]
-        );
-        assert_eq!(
-            entering_king_points(EnteringKingRule::Point24H, &handicap),
-            [31, 21]
-        );
-        // The non-handicap rules ignore the deficit entirely.
-        assert_eq!(
-            entering_king_points(EnteringKingRule::Point27, &handicap),
-            [28, 27]
-        );
-        assert_eq!(
-            entering_king_points(EnteringKingRule::Point24, &handicap),
-            [31, 31]
-        );
-        // A complete set leaves every threshold at its base value, even under `_H`.
-        let full = pos(STARTPOS);
-        assert_eq!(
-            entering_king_points(EnteringKingRule::Point27H, &full),
-            [28, 27]
-        );
-        assert_eq!(
-            entering_king_points(EnteringKingRule::Point24H, &full),
-            [31, 31]
-        );
-    }
-
-    #[test]
-    fn no_entering_king_never_declares() {
-        // A clearly declarable 27-point position yields nothing under `None`,
-        // whose thresholds are the inert pair.
-        let p = pos(NYUGYOKU);
-        assert!(declaration_under(EnteringKingRule::None, &p).is_none());
-        assert_eq!(entering_king_points(EnteringKingRule::None, &p), [0, 0]);
+        // piece → board score 11 + 4·1 − 1 = 14, and the hand brings the total
+        // to exactly the threshold. The dragon's +4 over a small piece is the
+        // only reason it reaches it.
+        let hand = hand_worth(threshold(Color::Black) - 14, true);
+        let with_dragon = pos(&format!("GGGGKGGGG/+RG7/9/9/9/9/9/9/8k b {hand} 1"));
+        assert_eq!(declaration_win(&with_dragon), Some(Move::win()));
+        // Same shape with the dragon replaced by a small piece → 4 short.
+        let all_small = pos(&format!("GGGGKGGGG/GG7/9/9/9/9/9/9/8k b {hand} 1"));
+        assert!(declaration_win(&all_small).is_none());
     }
 
     // --- TryRule. ---
@@ -1032,7 +914,7 @@ mod tests {
         let king_sq = sq(4, 1);
         let try_sq = sq(4, 0);
         let expected = Move::make(king_sq, try_sq, p.board().get(king_sq).unwrap());
-        assert_eq!(declaration_under(EnteringKingRule::Try, &p), Some(expected));
+        assert_eq!(declaration_win_try(&p), Some(expected));
         // The returned move is exactly what the normal generator produces.
         let mut legal = Vec::new();
         p.generate_legal_all(&mut legal);
@@ -1046,21 +928,21 @@ mod tests {
         let king_sq = sq(4, 7);
         let try_sq = sq(4, 8);
         let expected = Move::make(king_sq, try_sq, p.board().get(king_sq).unwrap());
-        assert_eq!(declaration_under(EnteringKingRule::Try, &p), Some(expected));
+        assert_eq!(declaration_win_try(&p), Some(expected));
     }
 
     #[test]
     fn try_rule_requires_king_adjacency() {
         // Black king on 5c is two ranks from 5a → not adjacent → no declaration.
         let p = pos("9/9/4K4/9/9/9/9/9/8k b - 1");
-        assert!(declaration_under(EnteringKingRule::Try, &p).is_none());
+        assert!(declaration_win_try(&p).is_none());
     }
 
     #[test]
     fn try_rule_own_piece_on_the_square_blocks() {
         // Black gold sits on 5a → the try square holds an own piece → blocked.
         let p = pos("4G4/4K4/9/9/9/9/9/9/8k b - 1");
-        assert!(declaration_under(EnteringKingRule::Try, &p).is_none());
+        assert!(declaration_win_try(&p).is_none());
     }
 
     #[test]
@@ -1069,7 +951,7 @@ mod tests {
         // not attack 5b, so the king may capture-try onto it.
         let p = pos("4n4/4K4/9/9/9/9/9/9/8k b - 1");
         let expected = Move::make(sq(4, 1), sq(4, 0), p.board().get(sq(4, 1)).unwrap());
-        assert_eq!(declaration_under(EnteringKingRule::Try, &p), Some(expected));
+        assert_eq!(declaration_win_try(&p), Some(expected));
     }
 
     #[test]
@@ -1077,7 +959,7 @@ mod tests {
         // A White rook on 9a rakes rank a, so the try square 5a is attacked
         // (independently of our king) → blocked.
         let p = pos("r8/4K4/9/9/9/9/9/9/8k b - 1");
-        assert!(declaration_under(EnteringKingRule::Try, &p).is_none());
+        assert!(declaration_win_try(&p).is_none());
     }
 
     #[test]
@@ -1089,7 +971,7 @@ mod tests {
         let p = pos("9/4K4/4r4/9/9/9/9/9/8k b - 1");
         let king_sq = sq(4, 1);
         let try_sq = sq(4, 0);
-        assert!(declaration_under(EnteringKingRule::Try, &p).is_none());
+        assert!(declaration_win_try(&p).is_none());
         // Discounting the king reveals the rook; discounting an unrelated empty
         // square leaves the king blocking it — pinpointing the king as the cause.
         assert!(p.is_attacked_discounting(try_sq, Color::White, king_sq));

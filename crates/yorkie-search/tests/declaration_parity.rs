@@ -26,7 +26,7 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use yorkie_search::{EnteringKingConfig, QSearch, RootKind, declaration_win};
+use yorkie_search::{QSearch, RootKind, declaration_win};
 mod text_str;
 
 use text_str::{format_usi_move, parse_sfen, parse_usi_move};
@@ -124,12 +124,12 @@ fn assert_fixture<N: yorkie_eval::NetworkParams>(name: &str, to_declaration: &[&
     // The fixture is what it claims to be: the root cannot declare, and a
     // position below it can.
     assert!(
-        declaration_win(&root, &EnteringKingConfig::new(&root)).is_none(),
+        declaration_win(&root).is_none(),
         "{name}: the root must not declare"
     );
     let below = play(root.clone(), to_declaration);
     assert_eq!(
-        declaration_win(&below, &EnteringKingConfig::new(&root)),
+        declaration_win(&below),
         Some(Move::win()),
         "{name}: {to_declaration:?} must reach a declaration under the CSA 27-point rule"
     );

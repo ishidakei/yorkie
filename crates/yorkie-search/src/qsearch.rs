@@ -57,8 +57,8 @@ use crate::params;
 #[cfg(feature = "verbose2")]
 use crate::pv_sink::PvSink;
 use crate::root::{
-    ENTERING_KING_RULE, EnteringKingConfig, EnteringKingRule, RootKind, RootMove, RootOutcome,
-    declaration_win, generate_root_moves, may_declare,
+    ENTERING_KING_RULE, EnteringKingRule, RootKind, RootMove, RootOutcome, declaration_win,
+    generate_root_moves, may_declare,
 };
 use crate::timeman::TimeManagement;
 use crate::update::{
@@ -1092,14 +1092,6 @@ pub struct QSearch<N: NetworkParams> {
     /// fixed-depth parity path); the driver sets it via [`Self::set_control`]
     /// before an under-clock `go`.
     control: SearchControl,
-    /// The entering-king declaration thresholds for this `go`, read by the two
-    /// in-search `declaration_win` checks (`run_root`'s root shortcut and the
-    /// interior Step-5 check). The rule itself is compiled in, and only its two
-    /// handicap-aware forms make a threshold depend on the root position; under
-    /// every other rule the checks read the compiled pair and never this
-    /// snapshot. The driver installs it per `go` via
-    /// [`Self::set_entering_king`].
-    entering_king: EnteringKingConfig,
     /// The reference `callsCnt` down-counter: `check_time` fires its real check
     /// once this reaches zero, then reloads it (see [`CHECK_INTERVAL`]).
     calls_cnt: i32,
@@ -1695,7 +1687,6 @@ impl<N: NetworkParams> QSearch<N> {
             #[cfg(feature = "verbose2")]
             previous_pvs: Vec::new(),
             control: SearchControl::default(),
-            entering_king: EnteringKingConfig::default(),
             calls_cnt: CHECK_INTERVAL,
             stopped: false,
             completed_depth: 0,
@@ -1837,14 +1828,6 @@ impl<N: NetworkParams> QSearch<N> {
     /// search runs the fixed-depth parity path.
     pub fn set_control(&mut self, control: SearchControl) {
         self.control = control;
-    }
-
-    /// Install the entering-king declaration thresholds for this `go`. Called by
-    /// the driver after computing them from the root position; every worker
-    /// (main + helpers) gets the same snapshot, since the material total is
-    /// invariant across the search.
-    pub fn set_entering_king(&mut self, config: EnteringKingConfig) {
-        self.entering_king = config;
     }
 
     /// Declare whether the coming search's root is the position the engine's
@@ -2470,9 +2453,9 @@ impl<N: NetworkParams> QSearch<N> {
     /// [`declaration_win`] behind the [`may_declare`] guard, so a node whose
     /// king stands outside the declaring ranks pays one bitboard lookup.
     #[inline]
-    fn declaration(&self, pos: &Position) -> Option<Move> {
+    fn declaration(pos: &Position) -> Option<Move> {
         if may_declare(pos) {
-            declaration_win(pos, &self.entering_king)
+            declaration_win(pos)
         } else {
             None
         }
@@ -2931,7 +2914,7 @@ impl<N: NetworkParams> QSearch<N> {
             // Only a point rule's declaration ends the node here. A try is a
             // normal move, which the quiescence search leaves to its move
             // loop, as YaneuraOu does.
-            if self.declaration(pos) == Some(Move::win()) {
+            if Self::declaration(pos) == Some(Move::win()) {
                 // The value is the declaration rule's.
                 #[cfg(feature = "verbose3")]
                 {
@@ -2973,7 +2956,7 @@ impl<N: NetworkParams> QSearch<N> {
         // question is not asked again.
         if ENTERING_KING_RULE == EnteringKingRule::Try
             && tt_mate
-            && self.declaration(pos) == tt_move
+            && Self::declaration(pos) == tt_move
         {
             #[cfg(feature = "verbose3")]
             {
@@ -3302,7 +3285,7 @@ impl<N: NetworkParams> QSearch<N> {
         // `None` rules, for which `declaration_win` returns `Move::win()` or
         // nothing; the `TryRule` root shortcut (which emits an actual king move)
         // is owned by the driver's coordinator (`run_coordinated`), not here.
-        if let Some(mv) = declaration_win(pos, &self.entering_king) {
+        if let Some(mv) = declaration_win(pos) {
             debug_assert_eq!(
                 mv,
                 Move::win(),
@@ -4703,7 +4686,7 @@ impl<N: NetworkParams> QSearch<N> {
             && tt_data.move16.is_some()
             && tt_data.move16 == Move::win().move16_stored()
         {
-            if self.declaration(pos) == Some(Move::win()) {
+            if Self::declaration(pos) == Some(Move::win()) {
                 #[cfg(feature = "verbose3")]
                 {
                     self.marks.decl_rule = true;
@@ -4798,7 +4781,7 @@ impl<N: NetworkParams> QSearch<N> {
         // position, and an entry with a normal move is not asked again.
         let mut unadjusted_static_eval = VALUE_NONE;
         if (tt_move.is_none() || pv_node)
-            && let Some(mv) = self.declaration(pos)
+            && let Some(mv) = Self::declaration(pos)
         {
             // The value is the declaration rule's; a node that asked and was
             // told no is not marked.
@@ -8411,7 +8394,7 @@ mod tests {
             let table = fresh_tt();
             let p = pos(WHITE_TO_MOVE_BEFORE_A_BLACK_DECLARATION);
             assert!(
-                declaration_win(&p, &EnteringKingConfig::new(&p)).is_none(),
+                declaration_win(&p).is_none(),
                 "the side to move must have nothing to declare"
             );
 
@@ -8539,11 +8522,7 @@ mod tests {
         for sfen in [BLACK_DECLARES_WITH_A_CAPTURE, WHITE_DECLARES_WITH_A_CAPTURE] {
             let table = fresh_tt();
             let p = pos(sfen);
-            assert_eq!(
-                declaration_win(&p, &EnteringKingConfig::new(&p)),
-                Some(Move::win()),
-                "`{sfen}` declares"
-            );
+            assert_eq!(declaration_win(&p), Some(Move::win()), "`{sfen}` declares");
             assert!(p.mate_1ply().is_none(), "`{sfen}` has no mate in one");
 
             for m in captures(&p) {
@@ -8642,7 +8621,7 @@ mod tests {
         ] {
             let table = fresh_tt();
             let p = pos(sfen);
-            assert!(declaration_win(&p, &EnteringKingConfig::new(&p)).is_none());
+            assert!(declaration_win(&p).is_none());
             let stale = |table: &TranspositionTable| {
                 table.clear();
                 prewrite(

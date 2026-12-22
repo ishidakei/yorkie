@@ -344,7 +344,13 @@ book_ignore_repeated_root = true
 # Search behaviour
 # ---------------------------------------------------------------------------
 
-# Entering-king (nyugyoku) declaration rule (`EnteringKingRule`).
+# Entering-king (nyugyoku) declaration rule (`EnteringKingRule`), one of:
+#   "NoEnteringKing" - never declare;
+#   "CSARule24"      - 24-point law: 31 points for either side;
+#   "CSARule27"      - 27-point law: 28 points for Black, 27 for White;
+#   "TryRule"        - move the king onto the opponent king's starting square.
+# The points are fixed for each rule: the engine plays even games only, and no
+# rule adjusts them for a handicap.
 entering_king_rule = "CSARule27"
 
 # Per-`go` depth / node ceilings, `0` meaning unlimited (`DepthLimit` /

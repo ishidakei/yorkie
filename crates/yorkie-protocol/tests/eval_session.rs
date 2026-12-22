@@ -223,11 +223,10 @@ fn synthetic_network_reuse_reset_and_mate_resign() {
 /// pieces).
 const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P 1";
 
-/// The rule this build declares under. The other rules (`NoEnteringKing`,
-/// `TryRule`) are not reachable from a session: `EnteringKingRule` is a
-/// compile-time constant, and the rules themselves are covered by
-/// `yorkie-search`'s own `declaration_win` tests, which take the rule as a
-/// parameter.
+/// The rule this build declares under. The other rules are not reachable from
+/// a session: `EnteringKingRule` is a compile-time constant, and
+/// `yorkie-search`'s own `declaration_win` tests run under the rule their
+/// build compiles, as this one does.
 #[cfg_attr(miri, ignore)]
 #[test]
 fn entering_king_configured_rule_declares_win_without_searching() {

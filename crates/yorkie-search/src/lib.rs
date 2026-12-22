@@ -93,7 +93,7 @@ pub use pv_sink::{INFO_BYTES, PvSink, VALUE_DECISIVE, write_pv_info, write_score
 #[cfg(feature = "verbose2")]
 pub use qsearch::{PvBound, PvInfo, PvOutputConfig, fail_lh_pv_gate};
 pub use root::{
-    EnteringKingConfig, EnteringKingRule, RootKind, RootMove, RootOutcome, WorkerVote,
-    declaration_win, generate_root_moves, select_best_worker,
+    EnteringKingRule, RootKind, RootMove, RootOutcome, WorkerVote, declaration_win,
+    generate_root_moves, select_best_worker,
 };
 pub use update::{Histories, SearchStackCell, WorkerHistories};

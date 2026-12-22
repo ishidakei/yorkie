@@ -40,10 +40,9 @@ use yorkie_eval::{NetworkParams, NnueError, network_file};
 use yorkie_numa::{CpuIndex, NumaIndex, NumaLayout, SysfsError, mempolicy};
 use yorkie_search::worker_block::WorkerIndex;
 use yorkie_search::{
-    BEST_MOVE_TALLY, BookConfig, BookHit, EnteringKingConfig, Prng, QSearch, RootMove, RootWidth,
-    SearchControl, SharedHistories, TimeControl, TimeInput, TimeManagement, VALUE_INFINITE,
-    WorkerHistories, WorkerResult, WorkerVote, declaration_win, generate_root_moves, probe_book,
-    select_best_worker,
+    BEST_MOVE_TALLY, BookConfig, BookHit, Prng, QSearch, RootMove, RootWidth, SearchControl,
+    SharedHistories, TimeControl, TimeInput, TimeManagement, VALUE_INFINITE, WorkerHistories,
+    WorkerResult, WorkerVote, declaration_win, generate_root_moves, probe_book, select_best_worker,
 };
 // The PV-line surface: only a `verbose2` build renders one, so only it needs
 // the line's data type, the sink the search emits through and the output
@@ -2216,13 +2215,6 @@ impl<P: EngineSink> Engine<P> {
             multi_pv,
         };
 
-        // Precompute the entering-king thresholds from the root position,
-        // mirroring the reference `set_ekr` on the root worker. The rule itself
-        // is compiled in; only its two handicap-aware forms read a position at
-        // all. The material total is invariant across the search, so every
-        // worker shares this one snapshot.
-        let entering_king = EnteringKingConfig::new(&pos);
-
         // The per-`go` coordinator (worker slot 0) pins itself to its assigned
         // CPU — and points its allocations at that CPU's node — at the start of
         // every `go`. It is spawned per `go`, so it re-pins each time: same
@@ -2247,7 +2239,6 @@ impl<P: EngineSink> Engine<P> {
             path_skip: self.yorkie_path_skip,
             book_seed,
             ponder,
-            entering_king,
             #[cfg(feature = "random")]
             random_seed: self.random_seed,
             #[cfg(feature = "verbose2")]
@@ -2516,8 +2507,6 @@ struct HelperJob {
     /// at the root, its slot being its worker index, and the main worker folds
     /// every slot of the pool.
     pool_workers: usize,
-    /// The entering-king declaration thresholds snapshot for this `go`.
-    entering_king: EnteringKingConfig,
     /// The game's evaluation-noise seed, the same one every worker of this `go`
     /// gets, so they agree on each position's offset.
     #[cfg(feature = "random")]
@@ -2911,7 +2900,6 @@ fn helper_loop<N: NetworkParams>(net: N, worker: WorkerIndex, mut shared: Option
             #[cfg(feature = "verbose2")]
             qs.set_node_tally(worker, job.pool_workers);
             qs.set_best_move_tally(worker, job.pool_workers);
-            qs.set_entering_king(job.entering_king);
             qs.set_thinking_ahead(job.thinking_ahead);
             #[cfg(feature = "random")]
             qs.set_random(RANDOM_AMPLITUDE, job.random_seed);
@@ -3595,7 +3583,6 @@ impl PonderJob {
         // The generation is advanced exactly as it is for a `go`: this is a
         // search of its own, and what it stores belongs to it.
         TranspositionTable::shared().new_search();
-        let entering_king = EnteringKingConfig::new(&root);
 
         macro_rules! ponder_job {
             () => {
@@ -3607,7 +3594,6 @@ impl PonderJob {
                     stop: &PONDER_STOP,
                     thinking_ahead: true,
                     pool_workers: self.pool_workers,
-                    entering_king,
                     #[cfg(feature = "random")]
                     random_seed: self.random_seed,
                     #[cfg(feature = "verbose2")]
@@ -3641,7 +3627,6 @@ impl PonderJob {
         #[cfg(feature = "verbose2")]
         qs.set_node_tally(WorkerIndex::MAIN, self.pool_workers);
         qs.set_best_move_tally(WorkerIndex::MAIN, self.pool_workers);
-        qs.set_entering_king(entering_king);
         // The engine's side is the one that just moved, not the one to move at
         // this root.
         qs.set_thinking_ahead(true);
@@ -3759,8 +3744,6 @@ struct CoordinatorJob<P: EngineSink> {
     book_seed: u64,
     /// What this coordinator keeps searching on once its reply is out.
     ponder: PonderJob,
-    /// The entering-king declaration thresholds snapshot for this `go`.
-    entering_king: EnteringKingConfig,
     /// The evaluation-noise seed for the game this `go` belongs to. Every worker
     /// this coordinator dispatches is given the same one.
     #[cfg(feature = "random")]
@@ -3845,7 +3828,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         path_skip,
         book_seed,
         ponder,
-        entering_king,
         #[cfg(feature = "random")]
         random_seed,
         #[cfg(feature = "verbose2")]
@@ -3897,7 +3879,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // yields the actual king move onto the try square, which must be emitted
     // verbatim so the host plays it. Either way the game is decided by the
     // reply, so nothing is thought past it.
-    if let Some(mv) = declaration_win(&pos, &entering_king) {
+    if let Some(mv) = declaration_win(&pos) {
         let declared = if mv == Move::win() {
             Reply::Win
         } else {
@@ -4005,7 +3987,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 stop: &STOP,
                 thinking_ahead: false,
                 pool_workers,
-                entering_king,
                 #[cfg(feature = "random")]
                 random_seed,
                 #[cfg(feature = "verbose2")]
@@ -4038,7 +4019,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     #[cfg(feature = "verbose2")]
     qs.set_node_tally(WorkerIndex::MAIN, pool_workers);
     qs.set_best_move_tally(WorkerIndex::MAIN, pool_workers);
-    qs.set_entering_king(entering_king);
     #[cfg(feature = "random")]
     qs.set_random(RANDOM_AMPLITUDE, random_seed);
     #[cfg(feature = "verbose2")]
@@ -4991,10 +4971,8 @@ mod tests {
 
     /// A job for helper 1 of a two-worker search, which no test searches.
     fn idle_job() -> HelperJob {
-        let pos = Position::startpos();
         HelperJob {
-            entering_king: EnteringKingConfig::new(&pos),
-            pos,
+            pos: Position::startpos(),
             root_moves: Vec::new(),
             #[cfg(feature = "verbose2")]
             limit_depth: SEARCH_MAX_DEPTH,

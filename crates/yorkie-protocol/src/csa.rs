@@ -1468,10 +1468,8 @@ fn rule_name(rule: EnteringKingRule) -> &'static [u8] {
     let i = match rule {
         R::None => 0,
         R::Point24 => 1,
-        R::Point24H => 2,
-        R::Point27 => 3,
-        R::Point27H => 4,
-        R::Try => 5,
+        R::Point27 => 2,
+        R::Try => 3,
     };
     EnteringKingRule::SPELLINGS[i]
 }

@@ -360,6 +360,20 @@ fn an_unlisted_combo_choice_is_an_error() {
         "message: {err}"
     );
 
+    for removed in ["CSARule24H", "CSARule27H"] {
+        let err = compile(&default_with(
+            "entering_king_rule",
+            Some(&format!("entering_king_rule = \"{removed}\"")),
+        ))
+        .expect_err("must fail");
+        assert!(
+            err.contains("the handicap-aware rules are not supported")
+                && err.contains("use one of: NoEnteringKing, CSARule24, CSARule27, TryRule"),
+            "the message must say the handicap-aware rules are not supported and name the \
+             values that remain: {err}"
+        );
+    }
+
     let err = compile(&default_with(
         "mate_on_max_move",
         Some("mate_on_max_move = \"loss\""),

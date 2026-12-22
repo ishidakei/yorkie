@@ -34,15 +34,15 @@ const MAX_THREADS_SANITY: i64 = 4096;
 /// before the machine is consulted at all.
 const MAX_NUMA_NODES_SANITY: i64 = 1024;
 
-/// The `EnteringKingRule` choice list (`EKR_STRINGS`, in the reference's order).
-const ENTERING_KING_RULE_CHOICES: &[&str] = &[
-    "NoEnteringKing",
-    "CSARule24",
-    "CSARule24H",
-    "CSARule27",
-    "CSARule27H",
-    "TryRule",
-];
+/// The `EnteringKingRule` choice list: the reference's `EKR_STRINGS` in its
+/// order, without the two handicap-aware rules ([`REMOVED_ENTERING_KING_RULES`]).
+const ENTERING_KING_RULE_CHOICES: &[&str] = &["NoEnteringKing", "CSARule24", "CSARule27", "TryRule"];
+
+/// The reference's handicap-aware `EnteringKingRule` values. This engine plays
+/// even games only, so nothing adjusts the declaration points for a handicap;
+/// a config that names one of these is refused with a message that says so,
+/// rather than with the generic list of choices.
+const REMOVED_ENTERING_KING_RULES: &[&str] = &["CSARule24H", "CSARule27H"];
 
 /// The `mate_on_max_move` choice list: a mate on the last move the move limit
 /// allows is the move-limit draw, or a win for the side that mates.
@@ -983,6 +983,20 @@ fn generate(
                 format!("pub const {const_name}: &str = \"{}\";", escape(v))
             }
             (Kind::Choice(choices), Value::Str(v)) => {
+                if spec.key == "entering_king_rule"
+                    && REMOVED_ENTERING_KING_RULES.contains(&v.as_str())
+                {
+                    return Err(at(
+                        label,
+                        entry.line,
+                        &format!(
+                            "`{}` = \"{v}\": the handicap-aware rules are not supported, since \
+                             this engine plays even games only; use one of: {}",
+                            spec.key,
+                            choices.join(", ")
+                        ),
+                    ));
+                }
                 if !choices.contains(&v.as_str()) {
                     return Err(at(
                         label,
