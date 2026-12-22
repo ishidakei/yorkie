@@ -588,17 +588,21 @@ impl<R: Read> LineReader<R> {
                 .iter()
                 .position(|&b| b == b'\n')
             {
-                let text = &self.buf[self.start..self.start + i];
-                self.start += i + 1;
+                let from = self.start;
+                let mut to = from + i;
+                self.start = to + 1;
                 if std::mem::take(&mut self.skipping) {
                     return Ok(Received::TooLong);
                 }
-                let text = text.trim_suffix(b"\r");
-                if text.len() > LINE_BYTES {
+                if to > from && self.buf[to - 1] == b'\r' {
+                    to -= 1;
+                }
+                let len = to - from;
+                if len > LINE_BYTES {
                     return Ok(Received::TooLong);
                 }
-                line[..text.len()].copy_from_slice(text);
-                return Ok(Received::Line(text.len(), self.stamp));
+                line[..len].copy_from_slice(&self.buf[from..to]);
+                return Ok(Received::Line(len, self.stamp));
             }
             if self.start > 0 {
                 self.buf.copy_within(self.start..self.end, 0);

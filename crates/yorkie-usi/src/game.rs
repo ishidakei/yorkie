@@ -105,41 +105,41 @@ impl PositionReader {
     /// Read a command's start and moves; on a refusal the position the last
     /// accepted command named stays.
     pub fn set<'a>(&mut self, start: Start<'a>, moves: &'a [u8]) -> Result<(), Refusal<'a>> {
-        let s = &mut self.scratch;
         match start {
             Start::StartPos => {
-                s.start.reset_startpos();
-                s.pos.reset_startpos();
+                self.scratch.start.reset_startpos();
+                self.scratch.pos.reset_startpos();
             }
             Start::Sfen(fields) => {
-                let text = &mut self.text;
-                text.clear();
+                self.text.clear();
                 for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
-                        text.push(b' ');
+                        self.text.push(b' ');
                     }
-                    text.extend_from_slice(field);
+                    self.text.extend_from_slice(field);
                 }
-                parse_game_sfen_into(&mut s.start, text).map_err(Refusal::Sfen)?;
-                parse_game_sfen_into(&mut s.pos, text).map_err(Refusal::Sfen)?;
+                parse_game_sfen_into(&mut self.scratch.start, &self.text).map_err(Refusal::Sfen)?;
+                parse_game_sfen_into(&mut self.scratch.pos, &self.text).map_err(Refusal::Sfen)?;
             }
         }
-        s.moves.clear();
+        self.scratch.moves.clear();
         for token in yorkie_state::text::tokens(moves) {
-            if s.moves.len() == MAX_POSITION_MOVES {
+            if self.scratch.moves.len() == MAX_POSITION_MOVES {
                 return Err(Refusal::TooManyMoves);
             }
-            let m = parse_usi_move(token, &s.pos).map_err(|_| Refusal::IllegalMove(token))?;
+            let m = parse_usi_move(token, &self.scratch.pos)
+                .map_err(|_| Refusal::IllegalMove(token))?;
             self.legal.clear();
-            s.pos
+            self.scratch
+                .pos
                 .generate_legal_all_with(&mut self.pseudo, &mut self.legal);
             if !self.legal.contains(&m) {
                 return Err(Refusal::IllegalMove(token));
             }
-            s.pos.do_move(m);
-            s.moves.push(m);
+            self.scratch.pos.do_move(m);
+            self.scratch.moves.push(m);
         }
-        s.record_start();
+        self.scratch.record_start();
         std::mem::swap(&mut self.current, &mut self.scratch);
         Ok(())
     }

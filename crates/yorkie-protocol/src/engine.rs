@@ -1462,17 +1462,17 @@ impl<P: EngineSink> Engine<P> {
         }
         self.yorkie_books = None;
         let mut books = Vec::with_capacity(self.yorkie_choices.len());
-        for choice in &self.yorkie_choices {
-            let book = match YorkieBook::open(&choice.path) {
+        for i in 0..self.yorkie_choices.len() {
+            let book = match YorkieBook::open(&self.yorkie_choices[i].path) {
                 Ok(book) => book,
-                Err(e) => return Ok(Some((choice.name.clone(), e))),
+                Err(e) => return Ok(Some((self.yorkie_choices[i].name.clone(), e))),
             };
             // The report names the file as the new game's draw does, so the
             // counts of the book a game draws can be read off the log.
             let mut bytes = [0u8; NOTICE_BYTES];
             let mut out = TextWriter::new(&mut bytes);
             out.bytes(b"yorkie book loaded : ")
-                .path(&choice.name)
+                .path(&self.yorkie_choices[i].name)
                 .bytes(b", ")
                 .u64(book.shared_count() as u64)
                 .bytes(b" shared + ")
@@ -1516,9 +1516,7 @@ impl<P: EngineSink> Engine<P> {
 
     /// The yorkie book the game in progress plays from, if one is loaded.
     fn chosen_yorkie_book(&self) -> Option<&'static YorkieBook> {
-        let (_, books) = self.yorkie_books.as_ref()?;
-        let books: &'static [YorkieBook] = books;
-        books.get(self.yorkie_choice)
+        self.yorkie_books.as_ref()?.1.get(self.yorkie_choice)
     }
 
     /// Give both recorded paths room for the longest game a `position` command
@@ -2796,8 +2794,9 @@ impl HelperSlot {
     }
 }
 
-/// The helpers one search dispatches to: the live pool's slots, and which of
-/// them, if any, is the low-priority helper (`low_priority_worker`).
+/// The helpers one search dispatches to: how many of [`HELPER_SLOTS`] the live
+/// pool runs on, and which of them, if any, is the low-priority helper
+/// (`low_priority_worker`).
 ///
 /// The low-priority helper is the one worker a search does not wait for. It is
 /// handed a job only when it has handed back the last one, it stops on
@@ -2811,8 +2810,9 @@ impl HelperSlot {
 /// for every slot alike, in loops of their own.
 #[derive(Clone, Copy)]
 struct Helpers {
-    slots: &'static [HelperSlot],
-    /// The index into [`Self::slots`] of the low-priority helper.
+    /// The live helpers, parked on the first that many of [`HELPER_SLOTS`].
+    count: usize,
+    /// The index into [`HELPER_SLOTS`] of the low-priority helper.
     #[cfg(low_priority_worker)]
     low: Option<usize>,
 }
@@ -2824,9 +2824,13 @@ impl Helpers {
     /// out of this search while it is still finishing an earlier one.
     fn dispatch(&self, mut job: impl FnMut(usize) -> HelperJob) -> bool {
         let mut low_dispatched = false;
-        for (h, slot) in self.slots.iter().enumerate() {
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+        )]
+        for h in 0..self.count {
             if Some(h) == self.low {
-                low_dispatched = slot.try_assign(|| {
+                low_dispatched = HELPER_SLOTS[h].try_assign(|| {
                     LOW_STOP.store(false, Ordering::Relaxed);
                     HelperJob {
                         stop: &LOW_STOP,
@@ -2834,7 +2838,7 @@ impl Helpers {
                     }
                 });
             } else {
-                slot.assign(job(h));
+                HELPER_SLOTS[h].assign(job(h));
             }
         }
         low_dispatched
@@ -2849,10 +2853,14 @@ impl Helpers {
     fn collect(&self, low_dispatched: bool, mut take: impl FnMut(WorkerResult)) {
         LOW_STOP.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + LATE_HELPER_WAIT;
-        for (h, slot) in self.slots.iter().enumerate() {
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+        )]
+        for h in 0..self.count {
             if Some(h) != self.low {
-                take(slot.collect());
-            } else if low_dispatched && let Some(result) = slot.collect_by(deadline) {
+                take(HELPER_SLOTS[h].collect());
+            } else if low_dispatched && let Some(result) = HELPER_SLOTS[h].collect_by(deadline) {
                 take(result);
             }
         }
@@ -2867,19 +2875,16 @@ impl Helpers {
 /// `shared` is this helper's node's shared correction / pawn tables, which the
 /// pool hands over when it spawns the helper. A pool built by a unit test that
 /// never dispatches a job hands over none.
-fn helper_loop<N: NetworkParams>(
-    net: N,
-    worker: WorkerIndex,
-    slot: &'static HelperSlot,
-    mut shared: Option<SharedHistories>,
-) {
+fn helper_loop<N: NetworkParams>(net: N, worker: WorkerIndex, mut shared: Option<SharedHistories>) {
+    // Worker `h + 1` parks on slot `h`.
+    let h = worker.get() - 1;
     // The per-worker tables persist across `go`s (game-scoped) and are built on
     // the first job, attached to the node's shared tables, so a pool that is
     // rebuilt before it searches allocates none.
     let mut histories: Option<WorkerHistories> = None;
     loop {
         // Park until the coordinator assigns a job or the pool asks us to exit.
-        let Some(job) = slot.take_job() else {
+        let Some(job) = HELPER_SLOTS[h].take_job() else {
             return;
         };
 
@@ -2927,7 +2932,7 @@ fn helper_loop<N: NetworkParams>(
         };
         histories = Some(reclaimed);
 
-        slot.finish(result);
+        HELPER_SLOTS[h].finish(result);
     }
 }
 
@@ -3011,11 +3016,12 @@ impl ThreadPool {
         if low.is_some() {
             LOW_PRIORITY_OUTCOME.store(LOWERING_PENDING, Ordering::Relaxed);
         }
-        for ((worker_id, worker), slot) in (1..size).zip(WorkerIndex::helpers()).zip(&HELPER_SLOTS)
-        {
+        for (worker_id, worker) in (1..size).zip(WorkerIndex::helpers()) {
             // The slot is left `EXIT` by the pool that used it last, with both
             // of its cells empty, and no thread of that pool is left.
-            slot.state.store(SLOT_PARKED, Ordering::Relaxed);
+            HELPER_SLOTS[worker_id - 1]
+                .state
+                .store(SLOT_PARKED, Ordering::Relaxed);
             let shared = shared.get(worker_id).cloned();
             #[cfg(low_priority_worker)]
             let lowered = low == Some(worker_id);
@@ -3033,7 +3039,7 @@ impl ThreadPool {
                 pin_worker(&plan, worker_id);
                 // The one place this helper's node becomes the network type its
                 // search is compiled for. Once per thread, before it parks.
-                with_eval_network!(node, |net| helper_loop(net, worker, slot, shared));
+                with_eval_network!(node, |net| helper_loop(net, worker, shared));
             }));
         }
         self.helpers = size - 1;
@@ -3052,7 +3058,7 @@ impl ThreadPool {
     /// The helpers a search dispatches to.
     fn helpers(&self) -> Helpers {
         Helpers {
-            slots: self.helper_slots(),
+            count: self.helpers,
             #[cfg(low_priority_worker)]
             low: self.low,
         }
@@ -3064,8 +3070,12 @@ impl ThreadPool {
     /// are the callers.
     #[cfg(low_priority_worker)]
     fn settle(&self) {
-        for slot in self.helper_slots() {
-            slot.settle();
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+        )]
+        for h in 0..self.helpers {
+            HELPER_SLOTS[h].settle();
         }
     }
 
@@ -3075,10 +3085,14 @@ impl ThreadPool {
     /// and the low-priority one is waited for, so the `Exit` is never
     /// overwritten by a late `Finished` write.
     fn shutdown(&mut self) {
-        for slot in self.helper_slots() {
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+        )]
+        for h in 0..self.helpers {
             #[cfg(low_priority_worker)]
-            slot.settle();
-            slot.exit();
+            HELPER_SLOTS[h].settle();
+            HELPER_SLOTS[h].exit();
         }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
@@ -3093,12 +3107,6 @@ impl ThreadPool {
     /// The configured pool size: the main-worker slot plus the live helpers.
     fn size(&self) -> usize {
         self.helpers + 1
-    }
-
-    /// The slots of the live helpers, which a coordinator dispatches to and
-    /// collects from for one `go`.
-    fn helper_slots(&self) -> &'static [HelperSlot] {
-        &HELPER_SLOTS[..self.helpers]
     }
 }
 
@@ -3611,8 +3619,12 @@ impl PonderJob {
             };
         }
         #[cfg(not(low_priority_worker))]
-        for slot in self.helpers.slots.iter() {
-            slot.assign(ponder_job!());
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+        )]
+        for h in 0..self.helpers.count {
+            HELPER_SLOTS[h].assign(ponder_job!());
         }
         #[cfg(low_priority_worker)]
         let low_dispatched = self.helpers.dispatch(|_| ponder_job!());
@@ -3658,11 +3670,15 @@ impl PonderJob {
         // for: it is left to be settled by the next search that needs it.
         PONDER_STOP.store(true, Ordering::Relaxed);
         #[cfg(not(low_priority_worker))]
-        for slot in self.helpers.slots {
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+        )]
+        for h in 0..self.helpers.count {
             #[cfg(feature = "verbose1")]
-            crate::stats::add_search([&slot.collect()]);
+            crate::stats::add_search([&HELPER_SLOTS[h].collect()]);
             #[cfg(not(feature = "verbose1"))]
-            slot.collect();
+            HELPER_SLOTS[h].collect();
         }
         #[cfg(low_priority_worker)]
         self.helpers.collect(low_dispatched, |result| {
@@ -4001,8 +4017,12 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         };
     }
     #[cfg(not(low_priority_worker))]
-    for slot in helpers.slots.iter() {
-        slot.assign(go_job!());
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+    )]
+    for h in 0..helpers.count {
+        HELPER_SLOTS[h].assign(go_job!());
     }
     #[cfg(low_priority_worker)]
     let low_dispatched = helpers.dispatch(|_| go_job!());
@@ -4056,8 +4076,12 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     results.clear();
     results.push(main_result);
     #[cfg(not(low_priority_worker))]
-    for slot in helpers.slots {
-        results.push(slot.collect());
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each slot is named in its static where it is used, not held by an iterator over the slots"
+    )]
+    for h in 0..helpers.count {
+        results.push(HELPER_SLOTS[h].collect());
     }
     #[cfg(low_priority_worker)]
     helpers.collect(low_dispatched, |result| results.push(result));
@@ -5057,7 +5081,7 @@ mod tests {
         let _session = serial_session();
         let pool = ThreadPool::new(POOL_CAPACITY);
         assert_eq!(pool.size(), POOL_CAPACITY, "1 main + the rest helpers");
-        assert_eq!(pool.helper_slots().len(), POOL_CAPACITY - 1);
+        assert_eq!(pool.helpers().count, POOL_CAPACITY - 1);
         drop(pool);
         let single = ThreadPool::new(1);
         assert_eq!(single.size(), 1, "1 slot = main only, no helpers");
@@ -5086,20 +5110,15 @@ mod tests {
     }
 
     #[test]
-    fn a_go_is_handed_the_static_helper_slots() {
+    fn a_go_is_handed_as_many_helper_slots_as_the_pool_runs() {
         // Nothing about dispatching to the helpers builds a list: every `go`
-        // gets the session's own slots, as many as the pool has helpers.
+        // reaches the session's own slots by index, as many as the pool has
+        // helpers.
         let _session = serial_session();
         let mut pool = ThreadPool::new(POOL_CAPACITY);
-        let first = pool.helper_slots();
-        assert_eq!(first.len(), POOL_CAPACITY - 1);
-        assert!(std::ptr::eq(first.as_ptr(), HELPER_SLOTS.as_ptr()));
+        assert_eq!(pool.helpers().count, POOL_CAPACITY - 1);
         pool.set(1);
-        assert_eq!(pool.helper_slots().len(), 0, "a rebuilt pool's helpers");
-        assert!(std::ptr::eq(
-            pool.helper_slots().as_ptr(),
-            HELPER_SLOTS.as_ptr()
-        ));
+        assert_eq!(pool.helpers().count, 0, "a rebuilt pool's helpers");
     }
 
     // --- the flags, counters and buffers a `go` reuses --------------------
@@ -5760,7 +5779,7 @@ mod tests {
         /// two-worker search. No pool is live while a test holds the session.
         fn lone_low_helper() -> Helpers {
             Helpers {
-                slots: std::slice::from_ref(first_helper_slot()),
+                count: 1,
                 low: Some(0),
             }
         }

@@ -181,13 +181,20 @@ impl Totals {
     }
 
     /// The totals line, or nothing when no search reported a count.
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each item is named by its path where it is read, not held by an iterator over it"
+    )]
     pub fn write_line(&self, out: &mut TextWriter<'_>) -> bool {
         if self.items.is_empty() {
             return false;
         }
         out.bytes(b"info string stats");
-        for (key, value) in &self.items {
-            out.byte(b' ').bytes(key).byte(b'=').u64(*value);
+        for i in 0..self.items.len() {
+            out.byte(b' ')
+                .bytes(&self.items[i].0)
+                .byte(b'=')
+                .u64(self.items[i].1);
         }
         true
     }
@@ -277,16 +284,20 @@ impl Breakdown {
     }
 
     /// Hand `emit` each line to print after `info string `, in order.
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each line is named by its path where it is read, not held by an iterator over it"
+    )]
     pub fn write_lines<E>(&self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         if self.positions.is_empty() {
             return Ok(());
         }
         let mut run: Vec<Vec<u8>> = Vec::new();
-        for pos in &self.positions {
-            for (i, line) in pos.hist.iter().enumerate() {
+        for p in 0..self.positions.len() {
+            for i in 0..self.positions[p].hist.len() {
                 match run.get_mut(i) {
-                    Some(sum) => add_counts(sum, line),
-                    None => run.push(line.clone()),
+                    Some(sum) => add_counts(sum, &self.positions[p].hist[i]),
+                    None => run.push(self.positions[p].hist[i].clone()),
                 }
             }
         }
@@ -294,40 +305,40 @@ impl Breakdown {
             emit(line)?;
         }
         let mut out = Vec::new();
-        for pos in &self.positions {
-            for rest in &pos.iters {
+        for p in 0..self.positions.len() {
+            for i in 0..self.positions[p].iters.len() {
                 out.clear();
                 out.extend_from_slice(b"iter pos=");
-                push_u64(&mut out, pos.index);
+                push_u64(&mut out, self.positions[p].index);
                 out.push(b' ');
-                out.extend_from_slice(rest);
+                out.extend_from_slice(&self.positions[p].iters[i]);
                 emit(&out)?;
             }
         }
-        for pos in &self.positions {
+        for p in 0..self.positions.len() {
             out.clear();
             out.extend_from_slice(b"posstats pos=");
-            push_u64(&mut out, pos.index);
+            push_u64(&mut out, self.positions[p].index);
             out.extend_from_slice(b" time_ms=");
-            push_u64(&mut out, pos.time_ms);
+            push_u64(&mut out, self.positions[p].time_ms);
             out.extend_from_slice(b" bench_nodes=");
-            push_u64(&mut out, pos.nodes);
-            out.extend_from_slice(&pos.items);
+            push_u64(&mut out, self.positions[p].nodes);
+            out.extend_from_slice(&self.positions[p].items);
             emit(&out)?;
-            for line in &pos.hist {
+            for i in 0..self.positions[p].hist.len() {
                 out.clear();
                 out.extend_from_slice(b"pos=");
-                push_u64(&mut out, pos.index);
+                push_u64(&mut out, self.positions[p].index);
                 out.push(b' ');
-                out.extend_from_slice(line);
+                out.extend_from_slice(&self.positions[p].hist[i]);
                 emit(&out)?;
             }
-            for rest in &pos.node_hists {
+            for i in 0..self.positions[p].node_hists.len() {
                 out.clear();
                 out.extend_from_slice(b"nodehist pos=");
-                push_u64(&mut out, pos.index);
+                push_u64(&mut out, self.positions[p].index);
                 out.push(b' ');
-                out.extend_from_slice(rest);
+                out.extend_from_slice(&self.positions[p].node_hists[i]);
                 emit(&out)?;
             }
         }

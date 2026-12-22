@@ -42,8 +42,9 @@ impl Clock {
 
     /// Charge `side` for a move the server timed at `units`.
     pub(crate) fn charge(&mut self, side: Color, units: u64) {
-        let c = &mut self.sides[side.index()];
-        c.remaining = (c.remaining + c.time.increment).saturating_sub(units);
+        let i = side.index();
+        self.sides[i].remaining =
+            (self.sides[i].remaining + self.sides[i].time.increment).saturating_sub(units);
     }
 
     /// What is left on `side`'s main clock, in the server's unit.
@@ -53,8 +54,10 @@ impl Clock {
 
     /// What is left on `side`'s main clock, in milliseconds.
     pub(crate) fn remaining_ms(&self, side: Color) -> u64 {
-        let c = &self.sides[side.index()];
-        c.remaining.saturating_mul(c.time.unit_ms)
+        let i = side.index();
+        self.sides[i]
+            .remaining
+            .saturating_mul(self.sides[i].time.unit_ms)
     }
 
     /// The limits a USI `go btime … wtime … binc … winc … byoyomi …` would carry

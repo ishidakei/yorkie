@@ -93,6 +93,10 @@ impl Commentary {
     /// Append the comment for `mv` to `out`, a comma first; nothing when no
     /// reported line starts with `mv`, or when the comment would not fit in
     /// `room` bytes of `out`.
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "each move is read from the variation by its index, not held by an iterator over it"
+    )]
     pub(crate) fn write(&self, mv: Move, out: &mut TextWriter<'_>, room: usize) {
         let Some(root) = &self.root else {
             return;
@@ -111,7 +115,8 @@ impl Commentary {
         let mut pos = root.clone();
         let _ = pos.do_move(mv);
         let mut buf = CsaMoveBuf::new();
-        for &m in &self.pv[1..] {
+        for i in 1..self.pv.len() {
+            let m = self.pv[i];
             if out.len() + 1 + CSA_MOVE_LEN > room || !legal(&pos, m) {
                 break;
             }

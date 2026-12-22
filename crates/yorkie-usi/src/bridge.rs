@@ -836,11 +836,10 @@ impl Bridge {
         let Some(game) = &mut self.game else {
             return Ok(false);
         };
-        let spec = self.positions.current();
         let (Some(clocks), Some(held)) = (game.clocks, game.held) else {
             return Ok(false);
         };
-        let Some(reply) = game.reply_in(spec) else {
+        let Some(reply) = game.reply_in(self.positions.current()) else {
             self.note(&[
                 b"the position does not continue the game in progress; offering a new game from it",
             ]);

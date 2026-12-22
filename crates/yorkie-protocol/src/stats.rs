@@ -280,7 +280,7 @@ impl Spread {
     /// How many counts a value holds.
     const WORDS: usize = 9;
 
-    /// Every count, in the order [`Self::words_mut`] gives them in.
+    /// Every count, in the order [`Self::from_words`] reads them in.
     fn words(&self) -> [u64; Self::WORDS] {
         let [h0, h1, h2, h3] = self.behind_hist;
         [
@@ -296,20 +296,28 @@ impl Spread {
         ]
     }
 
-    /// Every count, writable, in the order [`Self::words`] reads them in.
-    fn words_mut(&mut self) -> [&mut u64; Self::WORDS] {
-        let [h0, h1, h2, h3] = &mut self.behind_hist;
-        [
-            &mut self.searches,
-            &mut self.workers,
-            &mut self.behind,
+    /// The value whose counts are `words`, in the order [`Self::words`]
+    /// gives them in.
+    fn from_words(words: [u64; Self::WORDS]) -> Self {
+        let [
+            searches,
+            workers,
+            behind,
             h0,
             h1,
             h2,
             h3,
-            &mut self.stopped,
-            &mut self.root_moves,
-        ]
+            stopped,
+            root_moves,
+        ] = words;
+        Self {
+            searches,
+            workers,
+            behind,
+            behind_hist: [h0, h1, h2, h3],
+            stopped,
+            root_moves,
+        }
     }
 
     /// The items the statistics line writes after the duplication counts, in
@@ -405,15 +413,15 @@ impl Tally {
                 .fetch_add(r.defer.entries, Ordering::Relaxed);
         }
         #[cfg(feature = "dupstats")]
-        for (sum, n) in self.dup.iter().zip(r.dup.words()) {
-            sum.fetch_add(n, Ordering::Relaxed);
+        for (i, n) in r.dup.words().enumerate() {
+            self.dup[i].fetch_add(n, Ordering::Relaxed);
         }
     }
 
     #[cfg(feature = "dupstats")]
     fn add_spread(&self, spread: &Spread) {
-        for (sum, n) in self.spread.iter().zip(spread.words()) {
-            sum.fetch_add(n, Ordering::Relaxed);
+        for (i, n) in spread.words().into_iter().enumerate() {
+            self.spread[i].fetch_add(n, Ordering::Relaxed);
         }
     }
 
@@ -421,14 +429,14 @@ impl Tally {
         #[cfg(feature = "dupstats")]
         let (dup, spread) = {
             let mut dup = DupCounts::ZERO;
-            for (n, sum) in dup.words_mut().zip(&self.dup) {
-                *n = sum.swap(0, Ordering::Relaxed);
+            for (i, n) in dup.words_mut().enumerate() {
+                *n = self.dup[i].swap(0, Ordering::Relaxed);
             }
-            let mut spread = Spread::default();
-            for (n, sum) in spread.words_mut().into_iter().zip(&self.spread) {
-                *n = sum.swap(0, Ordering::Relaxed);
+            let mut words = [0; Spread::WORDS];
+            for (i, n) in words.iter_mut().enumerate() {
+                *n = self.spread[i].swap(0, Ordering::Relaxed);
             }
-            (dup, spread)
+            (dup, Spread::from_words(words))
         };
         SearchCounts {
             nodes: self.nodes.swap(0, Ordering::Relaxed),
