@@ -759,6 +759,7 @@ name = "xtask"
 version = "3.4.0"
 dependencies = [
  "clap",
+ "yorkie-eval",
  "yorkie-state",
 ]
 

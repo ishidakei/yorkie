@@ -8,6 +8,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use yorkie_state::packed_sfen::sfen_pack;
 use yorkie_state::{Position, parse_game_sfen, parse_usi_move};
 
+#[cfg(feature = "eval-file")]
+mod eval_file;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "xtask",
@@ -36,6 +39,10 @@ enum Command {
     /// Convert a hand-authored `.db` text book into a `.ybb` binary book plus an
     /// expected-results JSON, using the workspace PackedSfen encoder.
     CaptureBook(CaptureBookArgs),
+    /// Read an evaluation file in the SFNN-1536 source format, print its header
+    /// and the static evaluation it gives a list of positions.
+    #[cfg(feature = "eval-file")]
+    EvalFile(eval_file::EvalFileArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -236,6 +243,14 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("xtask capture-book: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        #[cfg(feature = "eval-file")]
+        Command::EvalFile(args) => match eval_file::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("xtask eval-file: {e}");
                 ExitCode::FAILURE
             }
         },
