@@ -187,7 +187,8 @@ fn synthetic_network_reuse_reset_and_mate_resign() {
     };
 
     // A mate for the side to move (White): no legal move → the client resigns.
-    let mate = "4k4/4G4/3S5/9/9/9/9/9/4K4 w - 1";
+    // Black holds every other piece of the set.
+    let mate = "4k4/4G4/3S5/9/9/9/9/9/4K4 w 2R2B3G3S4N4L18P 1";
 
     // A depth-1 limit pins each search to the depth-1 root path, so the choice
     // is the deterministic `run_root(pos, 1)` above.
@@ -219,9 +220,9 @@ fn synthetic_network_reuse_reset_and_mate_resign() {
 }
 
 /// A CSA-27-point-declarable position for the side to move (Black king walled
-/// into the enemy field with 12 own pieces there, all from one set of
-/// pieces).
-const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P 1";
+/// into the enemy field with 12 own pieces there; White holds the knights,
+/// lances and pawns Black has not).
+const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P4n4l16p 1";
 
 /// The rule this build declares under. The other rules are not reachable from
 /// a session: `EnteringKingRule` is a compile-time constant, and

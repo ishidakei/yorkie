@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use text_str::parse_sfen;
 use yorkie_state::{
     Color, Hand, Move, PackedSfen, Piece, PieceKind, Position, SSPF_LEN, Square, Sspf, SspfError,
-    position_from_sspf, sfen_pack, sspf_flip, sspf_pack, sspf_pack_checked,
+    check_game_position, position_from_sspf, sfen_pack, sspf_flip, sspf_pack,
 };
 
 /// The start position with black to move, from the format's specification.
@@ -134,7 +134,7 @@ fn assert_same_position(a: &Position, b: &Position) {
 #[track_caller]
 fn assert_round_trip(pos: &Position) {
     let bytes = sspf_pack(pos);
-    assert_eq!(sspf_pack_checked(pos), Ok(bytes));
+    assert_eq!(check_game_position(pos), Ok(()));
     let back = position_from_sspf(&bytes).expect("the writer's bytes read back");
     assert_same_position(&back, pos);
     assert_eq!(back.ply(), 1);
@@ -395,41 +395,10 @@ fn the_start_position_flipped_is_itself_with_white_to_move() {
     assert_eq!(sspf_flip(&START), bytes(w));
 }
 
-#[test]
-fn the_checked_pack_refuses_what_the_layout_does_not_cover() {
-    let refused = [
-        (
-            "4k4/9/9/9/9/9/9/9/9 b 9P2L2N2S2GRB9p2l2n2s2grb 1",
-            SspfError::MissingKing(Color::Black),
-        ),
-        (
-            "9/9/9/9/9/9/9/9/4K4 b 9P2L2N2S2GRB9p2l2n2s2grb 1",
-            SspfError::MissingKing(Color::White),
-        ),
-        (
-            "4k4/9/9/9/9/9/9/9/3KK4 b 9P2L2N2S2GRB9p2l2n2s2grb 1",
-            SspfError::ExtraKing(Color::Black),
-        ),
-        // A handicap position: the bishop and the rook are off the game.
-        (
-            "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
-            SspfError::TooFew(PieceKind::Bishop),
-        ),
-        (
-            "4k4/9/9/9/9/9/9/9/4K4 b 9P2L2N2S2GR2B9p2l2n2s2grb 1",
-            SspfError::TooMany(PieceKind::Bishop),
-        ),
-    ];
-    for (sfen, err) in refused {
-        let pos = parse_sfen(sfen).unwrap();
-        assert_eq!(sspf_pack_checked(&pos), Err(err), "{sfen}");
-    }
-}
-
-/// Positions the pack is not made for, built through the public setters, as
-/// a caller that skipped [`sspf_pack_checked`] could hand it: no king, extra
-/// kings, a board full of pawns, full hands on both sides on top of a full
-/// board, and fewer pieces than a set. The pack returns bytes for each, with
+/// Positions the pack is not made for, built through the public setters and
+/// refused by the entry check, as a caller that skipped it could hand them:
+/// no king, extra kings, a board full of pawns, full hands on both sides on
+/// top of a full board, and fewer pieces than a set. The pack returns bytes for each, with
 /// overflow checks on in this build and, under miri, every operation checked
 /// for undefined behaviour; what the bytes say is unspecified, so they are
 /// only read, and the reader answers either way.
@@ -497,7 +466,7 @@ fn the_pack_returns_on_positions_it_is_not_made_for() {
     }
     for pos in &cases {
         let b = sspf_pack(pos);
-        assert!(sspf_pack_checked(pos).is_err());
+        assert!(check_game_position(pos).is_err());
         let _ = position_from_sspf(&b);
         let _ = sspf_flip(&b);
     }

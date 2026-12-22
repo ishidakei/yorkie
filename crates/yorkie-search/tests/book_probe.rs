@@ -6,6 +6,9 @@
 //!
 //! Each query key is recomputed from the SFEN via `sfen_pack`, so this
 //! exercises the full encoder → binary-search → decode path in both read modes.
+//! Only the book's positions with the whole set on the board or in a hand are
+//! probed: the engine plays even games only, so the others are positions it
+//! never packs, and their keys hold a piece box its encoder does not write.
 
 use std::path::PathBuf;
 
@@ -13,7 +16,7 @@ use serde::Deserialize;
 mod text_str;
 
 use text_str::parse_sfen;
-use yorkie_state::sfen_pack;
+use yorkie_state::{check_game_position, sfen_pack};
 use yorkie_storage::{Book, BookMove};
 
 fn fixture(rel: &str) -> PathBuf {
@@ -51,6 +54,12 @@ fn load_expected() -> Expected {
     serde_json::from_str(&text).expect("parse expected.json")
 }
 
+/// Whether the engine can reach `sfen`: one king a side and the whole set on
+/// the board or in a hand.
+fn holds_the_whole_set(sfen: &str) -> bool {
+    check_game_position(&parse_sfen(sfen).expect("valid sfen")).is_ok()
+}
+
 fn packed_of(sfen: &str) -> [u8; 32] {
     sfen_pack(&parse_sfen(sfen).expect("valid sfen"))
 }
@@ -81,7 +90,13 @@ fn probe_matches_expected_in_both_modes() {
     assert_eq!(on_the_fly.has_move_depth(), expected.with_depth);
     assert_eq!(memory.record_count(), expected.positions.len() as u64);
 
-    for pos in &expected.positions {
+    let even: Vec<&ExpectedPos> = expected
+        .positions
+        .iter()
+        .filter(|p| holds_the_whole_set(&p.sfen))
+        .collect();
+    assert!(!even.is_empty(), "the book holds a whole-set position");
+    for pos in even {
         let packed = packed_of(&pos.sfen);
         let want = to_book_moves(&pos.moves);
 
@@ -144,6 +159,7 @@ fn truncated_or_corrupt_files_never_panic() {
     let keys: Vec<([u8; 32], u16)> = expected
         .positions
         .iter()
+        .filter(|p| holds_the_whole_set(&p.sfen))
         .map(|p| (packed_of(&p.sfen), p.ply))
         .collect();
 

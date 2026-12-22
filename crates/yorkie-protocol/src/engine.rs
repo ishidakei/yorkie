@@ -196,8 +196,9 @@ impl RetainedPosition {
     /// Build the starting position into `pos`, reusing the buffers it holds.
     ///
     /// This is where a position enters the engine, so an explicit SFEN is held
-    /// to the shape every position of a game has — one king a side, no more of
-    /// a kind than one set — and refused here without it. Every position the
+    /// to the shape every position of a game has — one king a side and exactly
+    /// one set of every other kind, on the board or in a hand — and refused
+    /// here without it. Every position the
     /// command's moves lead to keeps that shape, which is what lets the packed
     /// game path below, and every packed position after it, be written with no
     /// check at all.
@@ -4736,8 +4737,9 @@ mod tests {
         assert_eq!(engine.last_position.moves.len(), 2);
     }
 
-    /// A position without one king a side, or with more of a kind than one set
-    /// holds, is refused where it enters, before anything is packed: with a
+    /// A position without one king a side, or with more or fewer of a kind
+    /// than one set holds, is refused where it enters, before anything is
+    /// packed: with a
     /// yorkie book loaded the command's every position would be, and the
     /// accepted position, its game path and its retained command stay as they
     /// were.
@@ -4785,8 +4787,18 @@ mod tests {
             ),
             (
                 b"4k4/9/9/9/9/9/9/9/4K4",
-                b"2Rr",
+                b"2Rr2B4G4S4N4L18P",
                 SfenError::TooManyPieces(PieceKind::Rook),
+            ),
+            (
+                b"4k4/9/9/9/9/9/9/9/4K4",
+                b"RBr",
+                SfenError::MissingPieces(PieceKind::Pawn),
+            ),
+            (
+                b"lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL",
+                b"-",
+                SfenError::MissingPieces(PieceKind::Rook),
             ),
         ] {
             assert_eq!(
@@ -4802,13 +4814,19 @@ mod tests {
             assert_eq!(game_path(&engine), accepted);
         }
 
-        // One king a side and part of a set is a position like any other.
+        // One king a side and the rest of the set in the hands is a position
+        // like any other.
         engine
             .set_position(
-                PositionSfen::Sfen([b"4k4/9/9/9/9/9/9/9/4K4", b"b", b"RBr", b"1"]),
+                PositionSfen::Sfen([
+                    b"4k4/9/9/9/9/9/9/9/4K4",
+                    b"b",
+                    b"RB2G2S2N2L9Prb2g2s2n2l9p",
+                    b"1",
+                ]),
                 b"5i5h",
             )
-            .expect("one king a side and part of a set");
+            .expect("one king a side and the whole set");
         assert_eq!(game_path(&engine).len(), 2);
     }
 

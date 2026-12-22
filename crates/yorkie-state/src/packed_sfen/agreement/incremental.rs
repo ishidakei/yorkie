@@ -41,8 +41,8 @@ fn walk<B: Backend>(pos: &mut Position, t: &mut Tracker<B>, depth: u32, kinds: &
 fn perft_trees<B: Backend>() {
     let depth = if cfg!(miri) { 1 } else { 2 };
     let mut kinds = Vec::new();
-    for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
-        let mut pos = parse_sfen(root).unwrap();
+    for root in PERFT_ROOTS.iter().chain(&IN_HAND_ROOTS) {
+        let mut pos = whole_set(root);
         let mut t = Tracker::<B>::new(&pos);
         assert_follows(&t, &pos);
         walk(&mut pos, &mut t, depth, &mut kinds);
@@ -76,13 +76,13 @@ fn fixture_lines<B: Backend>() {
 
 /// Under miri, one move and its answer from each perft root: the fixture
 /// games walk longer lines both ways, and the perft walk takes White's moves
-/// from a handicap start.
+/// from a start with pieces in hand.
 fn random_lines<B: Backend>() {
     let (games, plies) = if cfg!(miri) { (1, 2) } else { (100, 256) };
-    let handicaps: &[&str] = if cfg!(miri) { &[] } else { &HANDICAP_ROOTS };
+    let in_hand: &[&str] = if cfg!(miri) { &[] } else { &IN_HAND_ROOTS };
     let mut rng = Rng::new(3);
-    for root in PERFT_ROOTS.iter().chain(handicaps) {
-        let root = parse_sfen(root).unwrap();
+    for root in PERFT_ROOTS.iter().chain(in_hand) {
+        let root = whole_set(root);
         for _ in 0..games {
             let line = random_game(&root, &mut rng, plies);
             line_both_ways::<B>(&root, &line);
@@ -125,7 +125,7 @@ fn native_follows_random_games_both_ways() {
 
 #[test]
 fn public_value_follows_a_null_move() {
-    let mut pos = parse_sfen(PERFT_ROOTS[3]).unwrap();
+    let mut pos = whole_set(PERFT_ROOTS[3]);
     let mut t = IncrementalPackedSfen::new(&pos);
     pos.do_null_move();
     t.pass();
@@ -137,7 +137,7 @@ fn public_value_follows_a_null_move() {
 
 #[test]
 fn public_value_follows_a_game_and_restores() {
-    let root = parse_sfen(PERFT_ROOTS[0]).unwrap();
+    let root = whole_set(PERFT_ROOTS[0]);
     let plies = if cfg!(miri) { 12 } else { 120 };
     let line = random_game(&root, &mut Rng::new(4), plies);
     let mut pos = root.clone();
@@ -158,8 +158,8 @@ fn public_value_follows_a_game_and_restores() {
 }
 
 #[test]
-fn starts_from_handicaps_and_random_boards() {
-    for sfen in HANDICAP_ROOTS {
+fn starts_from_pieces_in_hand_and_random_boards() {
+    for sfen in IN_HAND_ROOTS {
         let pos = parse_sfen(sfen).unwrap();
         assert_eq!(
             IncrementalPackedSfen::new(&pos).packed(),

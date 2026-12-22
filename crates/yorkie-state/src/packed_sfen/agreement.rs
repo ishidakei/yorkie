@@ -1,7 +1,10 @@
 //! The word-at-a-time encoder against the bit-by-bit one, on every position
-//! set the tests can reach: perft trees, fixture games, handicap and mate
-//! problem shapes, random legal games, and random boards of one king a side
-//! and part of one set of pieces, placed with no regard for legality.
+//! set the tests can reach: perft trees, fixture games, starts with pieces in
+//! hand, random legal games, and random boards of one king a side and one set
+//! of pieces, placed with no regard for legality. Every position holds the
+//! whole set on the board or in a hand, as every position of an even game
+//! does: a root that leaves pieces out gets them in a hand from
+//! [`whole_set`].
 
 mod incremental;
 
@@ -30,7 +33,7 @@ impl Rng {
     }
 }
 
-/// The roots of the perft fixtures.
+/// The roots of the perft fixtures, each taken through [`whole_set`].
 pub(super) const PERFT_ROOTS: [&str; 6] = [
     "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
     "4k4/9/4r4/9/9/9/4K3B/9/9 b RG2gs2n3p 1",
@@ -40,13 +43,44 @@ pub(super) const PERFT_ROOTS: [&str; 6] = [
     "9/4k4/9/9/9/9/9/4K4/9 b 9P9p 1",
 ];
 
-/// Handicap starts: the odds pieces sit in the piece box.
-pub(super) const HANDICAP_ROOTS: [&str; 4] = [
-    "lnsgkgsn1/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
-    "lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
-    "1nsgkgsn1/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
-    "4k4/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
+/// Starts with pieces in hand: the initial position with some of White's
+/// pieces taken off the board and held by Black.
+pub(super) const IN_HAND_ROOTS: [&str; 4] = [
+    "lnsgkgsn1/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w L 1",
+    "lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w R 1",
+    "1nsgkgsn1/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w RB2L 1",
+    "4k4/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w RB2G2S2N2L 1",
 ];
+
+/// How many of each kind but the king one set holds, indexed by
+/// [`PieceKind::index`].
+const SET: [i32; 7] = [18, 4, 4, 4, 4, 2, 2];
+
+/// The position `sfen` spells, with every piece it leaves out of the set put
+/// in the hand of the side not to move: its board as a position of an even
+/// game.
+pub(super) fn whole_set(sfen: &str) -> Position {
+    let mut pos = parse_sfen(sfen).unwrap();
+    let mut left = SET;
+    for piece in pos.board().squares().iter().flatten() {
+        if piece.kind != PieceKind::King {
+            left[piece.kind.index()] -= 1;
+        }
+    }
+    for color in [Color::Black, Color::White] {
+        for kind in HAND_ORDER {
+            left[kind.index()] -= i32::from(pos.hand(color).count(kind));
+        }
+    }
+    let defender = pos.side_to_move().flip();
+    for kind in HAND_ORDER {
+        for _ in 0..left[kind.index()] {
+            pos.hand_mut(defender).increment(kind);
+        }
+    }
+    pos.refresh_keys();
+    pos
+}
 
 /// The search fixtures: each a root, the moves played from it, and the
 /// principal variation the search recorded after them.
@@ -95,7 +129,7 @@ pub(super) fn fixture_games() -> Vec<(Position, Vec<Move>)> {
         .iter()
         .map(|text| {
             let json: serde_json::Value = serde_json::from_str(text).unwrap();
-            let root = parse_sfen(json["sfen"].as_str().unwrap()).unwrap();
+            let root = whole_set(json["sfen"].as_str().unwrap());
             let mut pos = root.clone();
             let mut line = Vec::new();
             let empty = Vec::new();
@@ -177,7 +211,7 @@ pub(super) fn perft_positions(root: &str, depth: u32, kinds: &mut Vec<MoveKind>)
         }
     }
     let mut out = Vec::new();
-    walk(&mut parse_sfen(root).unwrap(), depth, kinds, &mut out);
+    walk(&mut whole_set(root), depth, kinds, &mut out);
     out
 }
 
@@ -198,14 +232,14 @@ pub(super) fn random_game(root: &Position, rng: &mut Rng, plies: usize) -> Vec<M
     line
 }
 
-/// A random arrangement of one set of pieces, or part of one: a king for each
-/// side on random squares, then pieces at random density drawn from what the
-/// set has left, any of them promoted, and random hands from the rest. Nothing
-/// else about it need be legal — a side not to move may stand in check, a pawn
-/// may sit on the last rank.
+/// A random arrangement of one set of pieces: a king for each side on random
+/// squares, then pieces at random density drawn from what the set has left,
+/// any of them promoted, and the rest in random hands. Nothing else about it
+/// need be legal — a side not to move may stand in check, a pawn may sit on
+/// the last rank.
 pub(super) fn random_board(rng: &mut Rng) -> Position {
     let mut pos = Position::empty();
-    let mut left = PIECE_BOX_START;
+    let mut left = SET;
     let color_of = |rng: &mut Rng| {
         if rng.next() & 1 == 0 {
             Color::Black
@@ -244,9 +278,8 @@ pub(super) fn random_board(rng: &mut Rng) -> Position {
         }
     }
     for kind in HAND_ORDER {
-        for _ in 0..rng.below(left[kind.index()] as usize + 1) {
+        for _ in 0..left[kind.index()] {
             pos.hand_mut(color_of(rng)).increment(kind);
-            left[kind.index()] -= 1;
         }
     }
     if rng.next() & 1 == 0 {
@@ -272,7 +305,7 @@ fn assert_same(pos: &Position) {
 fn matches_the_bitwise_writer_on_perft_trees() {
     let depth = if cfg!(miri) { 1 } else { 2 };
     let mut kinds = Vec::new();
-    for root in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS) {
+    for root in PERFT_ROOTS.iter().chain(&IN_HAND_ROOTS) {
         for pos in perft_positions(root, depth, &mut kinds) {
             assert_same(&pos);
             assert_eq!(sfen_pack(&pos), sfen_pack_bitwise(&pos).0);
@@ -295,8 +328,8 @@ fn matches_the_bitwise_writer_on_fixture_games() {
 fn matches_the_bitwise_writer_on_random_legal_games() {
     let (games, plies) = if cfg!(miri) { (2, 20) } else { (200, 256) };
     let mut rng = Rng::new(1);
-    for (i, root) in PERFT_ROOTS.iter().chain(&HANDICAP_ROOTS).enumerate() {
-        let root = parse_sfen(root).unwrap();
+    for (i, root) in PERFT_ROOTS.iter().chain(&IN_HAND_ROOTS).enumerate() {
+        let root = whole_set(root);
         for _ in 0..games / 10 + usize::from(i == 0) * games {
             let mut pos = root.clone();
             for m in random_game(&root, &mut rng, plies) {
@@ -307,8 +340,9 @@ fn matches_the_bitwise_writer_on_random_legal_games() {
     }
 }
 
-/// Boards no game need reach — kings anywhere, pieces left out of the set at
-/// random — still pack as the bit-by-bit writer packs them, and decode back.
+/// Boards no game need reach — kings anywhere, the pieces scattered between the
+/// board and the hands at random — still pack as the bit-by-bit writer packs
+/// them, and decode back.
 #[test]
 fn matches_the_bitwise_writer_on_random_boards() {
     let n = if cfg!(miri) { 20 } else { 20_000 };

@@ -15,9 +15,8 @@
 //!   so a capture (origin `L → 1`, destination `C → L`, hand `0 → C − 1`) and
 //!   a drop (hand `H → 0`, square `1 → H + 1`) both sum to zero, and nothing
 //!   above the hand edit moves;
-//! - the piece box never changes in a game, so where each hand group starts
-//!   follows from the hand counts alone, counted down from the start of the
-//!   piece box.
+//! - the hands end the stream, so where each hand group starts follows from
+//!   the hand counts alone, counted down from the stream's last bit.
 //!
 //! The way back is the same pass with the roles of the two squares and the
 //! hand edit reversed. Locating the codes takes the four board-code-length
@@ -29,9 +28,8 @@ use core::marker::PhantomData;
 
 use super::bits::{Backend, Native};
 use super::{
-    BOARD_CODES, Code, EMPTY, HAND_CODES, HAND_ORDER, PACKED_SFEN_BITS, PIECE_BOX_CODES,
-    PIECE_BOX_START, PackedSfen, bytes_to_words, kind_counts, pack_words, piece_index,
-    words_to_bytes,
+    BOARD_CODES, Code, EMPTY, HAND_CODES, HAND_ORDER, PACKED_SFEN_BITS, PackedSfen, bytes_to_words,
+    kind_counts, pack_words, piece_index, words_to_bytes,
 };
 use crate::color::Color;
 use crate::move_::Move;
@@ -210,8 +208,6 @@ pub(crate) struct Tracker<B: Backend> {
     /// The squares of each length class, by [`CLASS_LEN`]; the kings' squares
     /// are in none, since a king has no board code.
     len_sets: [u128; 4],
-    /// Where the piece box starts: 256 less its codes' length.
-    top: u32,
     _backend: PhantomData<B>,
 }
 
@@ -224,7 +220,7 @@ impl<B: Backend> Copy for Tracker<B> {}
 
 impl<B: Backend> PartialEq for Tracker<B> {
     fn eq(&self, other: &Self) -> bool {
-        self.words == other.words && self.len_sets == other.len_sets && self.top == other.top
+        self.words == other.words && self.len_sets == other.len_sets
     }
 }
 impl<B: Backend> Eq for Tracker<B> {}
@@ -250,30 +246,20 @@ struct Change {
 }
 
 impl<B: Backend> Tracker<B> {
-    /// The value for `pos`, which has one king a side and no more of a kind
-    /// than one set holds; [`pack_words`] asserts it in a debug build.
+    /// The value for `pos`, which has one king a side and exactly one set of
+    /// every other kind; [`pack_words`] asserts it in a debug build.
     pub(crate) fn new(pos: &Position) -> Self {
         let mut len_sets = [0u128; 4];
-        let mut counts = kind_counts(pos.hand(Color::Black)) + kind_counts(pos.hand(Color::White));
         for (sq, square) in pos.board().squares().iter().enumerate() {
             match square {
                 None => len_sets[0] |= 1 << sq,
                 Some(p) if p.kind == PieceKind::King => {}
-                Some(p) => {
-                    len_sets[class_of(p.kind)] |= 1 << sq;
-                    counts += 1 << (8 * p.kind.index());
-                }
+                Some(p) => len_sets[class_of(p.kind)] |= 1 << sq,
             }
-        }
-        let mut box_len = 0;
-        for (k, &start) in PIECE_BOX_START.iter().enumerate() {
-            let left = start - i32::from((counts >> (8 * k)) as u8);
-            box_len += left as u32 * u32::from(PIECE_BOX_CODES[k].len);
         }
         Self {
             words: pack_words(pos),
             len_sets,
-            top: PACKED_SFEN_BITS as u32 - box_len,
             _backend: PhantomData,
         }
     }
@@ -298,12 +284,12 @@ impl<B: Backend> Tracker<B> {
         s
     }
 
-    /// Where hand group `(color, kind)` starts in `pos`: below the piece box
-    /// lie the group, the groups after it, and nothing else.
+    /// Where hand group `(color, kind)` starts in `pos`: below the end of the
+    /// stream lie the group, the groups after it, and nothing else.
     #[inline(always)]
-    fn hand_start(&self, pos: &Position, color: Color, kind: PieceKind) -> u32 {
+    fn hand_start(pos: &Position, color: Color, kind: PieceKind) -> u32 {
         let below = (1u128 << (8 * (color.index() * HAND_ORDER.len() + kind.index()))) - 1;
-        self.top - byte_sum(hand_bits(hand_counts(pos) & !below))
+        PACKED_SFEN_BITS as u32 - byte_sum(hand_bits(hand_counts(pos) & !below))
     }
 
     /// Toggle the length sets for `c`. Every change is an XOR, so the same
@@ -341,7 +327,7 @@ impl<B: Backend> Tracker<B> {
         if c.drop {
             let code = BOARD_CODES[piece_index(c.piece)];
             let hand = HAND_CODES[mover.index()][c.piece.kind.index()];
-            let h = self.hand_start(before, mover, c.piece.kind);
+            let h = Self::hand_start(before, mover, c.piece.kind);
             // The hand lies above the board, so the board edit comes first.
             return splice2::<B>(
                 v,
@@ -378,7 +364,7 @@ impl<B: Backend> Tracker<B> {
                 // `1 − (captured length)`: always right.
                 let cc = u32::from(BOARD_CODES[piece_index(cap)].len);
                 let hand = HAND_CODES[mover.index()][cap.kind.index()];
-                let h = Edit::new(self.hand_start(before, mover, cap.kind), 0, hand);
+                let h = Edit::new(Self::hand_start(before, mover, cap.kind), 0, hand);
                 if king {
                     if a <= b {
                         splice3::<B>(
@@ -445,7 +431,7 @@ impl<B: Backend> Tracker<B> {
         if c.drop {
             let code = BOARD_CODES[piece_index(c.piece)];
             let hand = HAND_CODES[mover.index()][c.piece.kind.index()];
-            let h = self.hand_start(after, mover, c.piece.kind);
+            let h = Self::hand_start(after, mover, c.piece.kind);
             return splice2::<B>(
                 v,
                 Edit::new(b, u32::from(code.len), EMPTY),
@@ -478,7 +464,10 @@ impl<B: Backend> Tracker<B> {
                 // `(captured length) − 1`: always left.
                 let capc = BOARD_CODES[piece_index(cap)];
                 let hand = HAND_CODES[mover.index()][cap.kind.index()];
-                let h = Edit::delete(self.hand_start(after, mover, cap.kind), u32::from(hand.len));
+                let h = Edit::delete(
+                    Self::hand_start(after, mover, cap.kind),
+                    u32::from(hand.len),
+                );
                 if king {
                     if a < b {
                         splice3::<B>(
@@ -632,11 +621,11 @@ impl<B: Backend> Tracker<B> {
         let mover = before.side_to_move();
         let mut s = self.offset(c.to);
         if c.drop {
-            s += self.hand_start(before, mover, c.piece.kind);
+            s += Self::hand_start(before, mover, c.piece.kind);
         } else {
             s += self.offset(c.from);
             if let Some(cap) = c.captured {
-                s += self.hand_start(before, mover, cap.kind);
+                s += Self::hand_start(before, mover, cap.kind);
             }
         }
         self.toggle(c);
@@ -667,10 +656,9 @@ const fn after_piece(c: Change) -> Piece {
 /// bytes are always what [`super::sfen_pack`] would return for the position it
 /// follows.
 ///
-/// It covers every position with exactly one king per side and no more of a
-/// kind than the piece set holds — the even game and every handicap — and
-/// every legal move between such positions, the shape every [`PackedSfen`]
-/// has. On a build targeting AVX-512F, VL and VBMI2 the string is edited in
+/// It covers every position with exactly one king per side and exactly one set
+/// of every other kind — the even game — and every legal move between such
+/// positions, the shape every [`PackedSfen`] has. On a build targeting AVX-512F, VL and VBMI2 the string is edited in
 /// one 256-bit register, otherwise in four 64-bit words; the bytes are the
 /// same either way.
 ///
@@ -695,9 +683,9 @@ const fn after_piece(c: Change) -> Piece {
 pub struct IncrementalPackedSfen(Tracker<Native>);
 
 impl IncrementalPackedSfen {
-    /// The value for `pos`, which has one king a side and no more of a kind
-    /// than one set of pieces holds, as [`super::sfen_pack`] requires; nothing
-    /// here checks it.
+    /// The value for `pos`, which has one king a side and exactly one set of
+    /// every other kind, as [`super::sfen_pack`] requires; nothing here checks
+    /// it.
     pub fn new(pos: &Position) -> Self {
         Self(Tracker::new(pos))
     }

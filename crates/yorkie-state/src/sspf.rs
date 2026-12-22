@@ -42,12 +42,13 @@
 //!
 //! **The layout covers a position with one king a side and exactly the pieces
 //! of one set**, on the board or in hand: the even game and every position a
-//! legal move leads to from it. Handicap positions are not covered (the
-//! format's extension for them is not implemented).
+//! legal move leads to from it, which is every position this program plays.
+//! The format's extension for positions with pieces out of the game is not
+//! implemented.
 //!
-//! - [`sspf_pack`] is for this program's own positions: it takes that shape
-//!   for granted and checks nothing. [`sspf_pack_checked`] is for a position
-//!   from outside: it checks the shape once, then packs.
+//! - [`sspf_pack`] takes that shape for granted and checks nothing: a position
+//!   from outside the program has already been held to it where it entered
+//!   ([`crate::check_game_position`]).
 //! - [`position_from_sspf`] reads bytes from anywhere, so it checks that they
 //!   describe such a position.
 //! - [`sspf_flip`] gives the bytes of the colour-flipped position (the board
@@ -373,76 +374,18 @@ pub(crate) fn assemble(pos: &Position, s: &BoardSets, f: &PieceFields) -> [u64; 
 
 /// The SSPFv1 bytes of `pos`.
 ///
-/// For this program's own positions: `pos` has one king a side and exactly
-/// the pieces of one set, on the board or in hand — the even game and every
-/// position legal moves lead to from it — and nothing of that is checked
-/// here. A position from outside goes through [`sspf_pack_checked`].
+/// `pos` has one king a side and exactly the pieces of one set, on the board
+/// or in hand — the even game and every position legal moves lead to from it,
+/// the shape [`crate::check_game_position`] holds a position from outside to —
+/// and nothing of that is checked here.
 ///
 /// On a position without that shape (a missing or an extra king, more or
-/// fewer of a kind than one set, a handicap position) the bytes are
+/// fewer of a kind than one set) the bytes are
 /// unspecified: they may read back as another position or be refused by
 /// [`position_from_sspf`]. The call still returns, in every build: it does
 /// not panic, and its behaviour is defined.
 pub fn sspf_pack(pos: &Position) -> Sspf {
     bytes_of(pack_words(pos))
-}
-
-/// [`sspf_pack`] for a position from outside the program: the shape the
-/// layout covers — one king a side and exactly the pieces of one set — is
-/// checked first, and a position without it is refused.
-pub fn sspf_pack_checked(pos: &Position) -> Result<Sspf, SspfError> {
-    check_shape(pos)?;
-    Ok(sspf_pack(pos))
-}
-
-/// One king a side, and exactly one set of every other kind on the board and
-/// in the hands together.
-///
-/// The board's counts are the popcounts of its piece sets, but for the gold
-/// pattern's set, which holds the golds and the promoted pawns, lances,
-/// knights and silvers together: its few squares are read one by one.
-fn check_shape(pos: &Position) -> Result<(), SspfError> {
-    let board = pos.board();
-    for color in [Color::Black, Color::White] {
-        match board.pieces_pattern(color, pat::KING).popcount() {
-            0 => return Err(SspfError::MissingKing(color)),
-            1 => {}
-            _ => return Err(SspfError::ExtraKing(color)),
-        }
-    }
-    let both = |p: usize| {
-        (board.pieces_pattern(Color::Black, p) | board.pieces_pattern(Color::White, p)).popcount()
-    };
-    let mut counts = [0u32; PieceKind::COUNT];
-    counts[PieceKind::Pawn.index()] = both(pat::PAWN);
-    counts[PieceKind::Lance.index()] = both(pat::LANCE);
-    counts[PieceKind::Knight.index()] = both(pat::KNIGHT);
-    counts[PieceKind::Silver.index()] = both(pat::SILVER);
-    counts[PieceKind::Bishop.index()] = both(pat::BISHOP) + both(pat::HORSE);
-    counts[PieceKind::Rook.index()] = both(pat::ROOK) + both(pat::DRAGON);
-    let golds = board.pieces_pattern(Color::Black, pat::GOLD)
-        | board.pieces_pattern(Color::White, pat::GOLD);
-    for sq in golds.squares() {
-        if let Some(piece) = board.get(sq) {
-            counts[piece.kind.index()] += 1;
-        }
-    }
-    let (black, white) = (
-        pos.hand(Color::Black).counts(),
-        pos.hand(Color::White).counts(),
-    );
-    for kind in HAND_ORDER {
-        let k = kind.index();
-        let total = counts[k] + u32::from(black[k]) + u32::from(white[k]);
-        let set = u32::from(SET[k]);
-        if total > set {
-            return Err(SspfError::TooMany(kind));
-        }
-        if total < set {
-            return Err(SspfError::TooFew(kind));
-        }
-    }
-    Ok(())
 }
 
 #[inline(always)]
@@ -463,26 +406,18 @@ pub(crate) fn words_of(bytes: &Sspf) -> [u64; 4] {
     w
 }
 
-/// Why a position cannot be packed, or bytes are not the SSPFv1 value of a
-/// position with one king a side and one set of pieces.
+/// Why bytes are not the SSPFv1 value of a position with one king a side and
+/// one set of pieces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SspfError {
     /// A king-square field reads 81 or more.
     KingSquare { color: Color, field: u8 },
     /// Both king-square fields name the same square.
     KingSquaresCollide(u8),
-    /// More of a kind than one set has: on the board, when reading bytes; on
-    /// the board and in the hands, when packing a position.
+    /// More of a kind on the board than one set has.
     TooMany(PieceKind),
     /// A bit past the end of a field's used part is set.
     Padding,
-    /// The position to pack has no king of this colour.
-    MissingKing(Color),
-    /// The position to pack has more than one king of this colour.
-    ExtraKing(Color),
-    /// The position to pack holds fewer of a kind than one set, on the board
-    /// and in the hands together (a handicap position, for one).
-    TooFew(PieceKind),
 }
 
 impl fmt::Display for SspfError {
@@ -498,11 +433,6 @@ impl fmt::Display for SspfError {
                 write!(f, "the position holds more {kind:?} than one set has")
             }
             SspfError::Padding => write!(f, "a padding bit is set"),
-            SspfError::MissingKing(color) => write!(f, "{color:?} has no king"),
-            SspfError::ExtraKing(color) => write!(f, "{color:?} has more than one king"),
-            SspfError::TooFew(kind) => {
-                write!(f, "the position holds fewer {kind:?} than one set has")
-            }
         }
     }
 }

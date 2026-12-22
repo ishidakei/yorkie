@@ -13,9 +13,8 @@
 //!
 //! A position is the block of lines a game summary carries between
 //! `BEGIN Position` and `END Position`. The standard record format spells the
-//! board three ways and this reads all of them: `PI` (the initial position,
-//! optionally followed by the pieces taken off it for a handicap), the nine
-//! rank lines `P1`..`P9`, and `P+` / `P-` lines placing single pieces — on a
+//! board three ways and this reads all of them: `PI` (the initial position),
+//! the nine rank lines `P1`..`P9`, and `P+` / `P-` lines placing single pieces — on a
 //! square, or in hand as `00<piece>`, or, with `00AL`, every piece not placed
 //! elsewhere. A line holding only `+` or `-` names the side to move and ends
 //! the position. The `shogi-server` implementation of the protocol writes the
@@ -76,11 +75,13 @@ pub enum CsaError {
     MissingRank(u8),
     /// A piece placed on a square that already holds one.
     SquareOccupied([u8; 2]),
-    /// A `PI` line taking off a piece the initial position does not have there.
-    PieceNotThere([u8; 2]),
     /// More pieces of one kind than a set holds, more than one king a side, or
     /// a second `00AL`.
     TooManyPieces,
+    /// Fewer pieces of a kind than a set holds, or a side without its king.
+    /// This build plays even games only, where every piece of the set is on
+    /// the board or in a hand.
+    MissingPieces(PieceKind),
     /// The block ended before its side-to-move line.
     MissingSideToMove,
     /// Something other than blank or comment lines after the side-to-move line,
@@ -149,12 +150,14 @@ impl CsaError {
                 quote_pair(out, f);
                 out.bytes(b" already holds a piece");
             }
-            Self::PieceNotThere(f) => {
-                out.bytes(b"initial position has no such piece on ");
-                quote_pair(out, f);
-            }
             Self::TooManyPieces => {
                 out.bytes(b"more pieces than a set holds");
+            }
+            Self::MissingPieces(kind) => {
+                out.bytes(b"fewer ").bytes(piece_code(*kind, false)).bytes(
+                    b" than a set holds; only positions with the whole set, \
+                          on the board or in a hand, are supported",
+                );
             }
             Self::MissingSideToMove => {
                 out.bytes(b"side-to-move line missing");
@@ -470,7 +473,7 @@ impl Builder {
         Ok(())
     }
 
-    fn initial_position(&mut self, removals: &[u8]) -> Result<(), CsaError> {
+    fn initial_position(&mut self) -> Result<(), CsaError> {
         if self.initial || self.ranks != 0 {
             return Err(CsaError::DuplicateBoard);
         }
@@ -497,24 +500,6 @@ impl Builder {
             for file in 0..Square::FILES {
                 let sq = Square::new(file, rank(2)).unwrap();
                 self.place(sq, Piece::new(PieceKind::Pawn, color), [0; 2])?;
-            }
-        }
-
-        for &[f, r, c0, c1] in items_of(removals)? {
-            let field = [f, r];
-            let sq = board_square(f, r).ok_or(CsaError::InvalidSquare(field))?;
-            let code = [c0, c1];
-            let (kind, promoted) = parse_piece_code(code).ok_or(CsaError::UnknownPiece(code))?;
-            match self.board[sq.index() as usize] {
-                Some(p) if p.kind == kind && p.promoted == promoted => {
-                    self.board[sq.index() as usize] = None;
-                    if kind == PieceKind::King {
-                        self.kings[p.color.index()] -= 1;
-                    } else {
-                        self.placed[kind.index()] -= 1;
-                    }
-                }
-                _ => return Err(CsaError::PieceNotThere(field)),
             }
         }
         Ok(())
@@ -587,6 +572,15 @@ impl Builder {
                 self.placed[kind.index()] += rest;
             }
         }
+        if self.kings != [1; Color::COUNT] {
+            return Err(CsaError::MissingPieces(PieceKind::King));
+        }
+        if let Some(kind) = HAND_ORDER
+            .into_iter()
+            .find(|kind| self.placed[kind.index()] != SET[kind.index()])
+        {
+            return Err(CsaError::MissingPieces(kind));
+        }
 
         pos.reset_empty();
         {
@@ -648,7 +642,9 @@ fn is_ignorable(line: &[u8]) -> bool {
 /// The position is ply 1 with no history. A block with no `PI` and no rank
 /// lines starts from an empty board, as the standard format has it. Every
 /// piece counts against one set, so a block placing more than a set holds is
-/// refused rather than clamped.
+/// refused rather than clamped. This build plays even games only, so a block
+/// that leaves a piece of the set out — on neither the board nor in a hand —
+/// is refused too ([`CsaError::MissingPieces`]).
 ///
 /// A rejected block leaves `pos` untouched: the block is read whole before
 /// `pos` is written.
@@ -677,7 +673,7 @@ pub fn parse_csa_position_into<'a>(
                 builder.finish(pos, Color::White)?;
                 return Ok(rest);
             }
-            [b'P', b'I', removals @ ..] => builder.initial_position(removals)?,
+            b"PI" => builder.initial_position()?,
             [b'P', b'+', items @ ..] => builder.pieces_line(Color::Black, items)?,
             [b'P', b'-', items @ ..] => builder.pieces_line(Color::White, items)?,
             [b'P', r @ b'1'..=b'9', cells @ ..] => builder.rank_line(r - b'1', cells)?,
@@ -1012,16 +1008,45 @@ mod tests {
         assert_eq!(pi, Position::startpos());
     }
 
+    /// A block that leaves a piece of the set out — on neither the board nor
+    /// in a hand — or a side without its king is refused, and so is a `PI`
+    /// line naming pieces to take off: this build plays even games only.
     #[test]
-    fn pi_takes_off_the_named_pieces() {
-        let pos = csa_position(b"PI82HI22KA\n-\n").unwrap();
-        let expected =
-            parse_sfen(b"lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1").unwrap();
-        assert_eq!(pos, expected);
-        assert_eq!(pos.key(), expected.key());
+    fn a_block_without_the_whole_set_is_refused() {
+        let start = Position::startpos();
+        let rook_off = render_position(
+            &parse_sfen(b"lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1").unwrap(),
+        );
+        for (block, expected) in [
+            (&rook_off[..], CsaError::MissingPieces(PieceKind::Rook)),
+            (
+                b"P-51OU\nP+59OU\n+\n",
+                CsaError::MissingPieces(PieceKind::Rook),
+            ),
+            (
+                b"P-51OU\nP+59OU\nP+00HI00HI00KA00KA\n+\n",
+                CsaError::MissingPieces(PieceKind::Gold),
+            ),
+            (
+                b"P+59OU\nP+00AL\n+\n",
+                CsaError::MissingPieces(PieceKind::King),
+            ),
+            (b"PI82HI22KA\n-\n", CsaError::MalformedLine),
+            (b"PI55FU\n+\n", CsaError::MalformedLine),
+        ] {
+            let mut pos = start.clone();
+            assert_eq!(
+                parse_csa_position(&mut pos, block),
+                Err(expected),
+                "{:?}",
+                String::from_utf8_lossy(block)
+            );
+            assert_eq!(pos, start, "a refused block leaves pos alone");
+        }
         assert_eq!(
-            csa_position(b"PI82KA\n-\n"),
-            Err(CsaError::PieceNotThere(*b"82"))
+            message(CsaError::MissingPieces(PieceKind::Rook)),
+            b"csa: fewer HI than a set holds; only positions with the whole set, \
+              on the board or in a hand, are supported"
         );
     }
 
@@ -1042,8 +1067,8 @@ mod tests {
 
     #[test]
     fn single_pieces_and_al_fill_the_hands() {
-        // A mating-problem shape: three pieces placed, the attacker holding a
-        // gold, and every other piece but the kings to the defender.
+        // Three pieces placed, Black holding a gold, and every other piece but
+        // the kings to White.
         let pos = csa_position(b"P-51OU\nP+53TO59OU\nP+00KI\nP-00AL\n+\n").unwrap();
         let expected = parse_sfen(b"4k4/9/4+P4/9/9/9/9/9/4K4 b G2r2b3g4s4n4l17p 1").unwrap();
         assert_eq!(pos, expected);
@@ -1124,7 +1149,6 @@ mod tests {
                 CsaError::InvalidSign(b'*'),
             ),
             (with(b""), CsaError::MissingSideToMove),
-            (b"PI55FU\n+\n".to_vec(), CsaError::PieceNotThere(*b"55")),
         ];
         let start = Position::startpos();
         for (block, expected) in cases {
@@ -1157,7 +1181,7 @@ mod tests {
             CsaError::DuplicateBoard,
             CsaError::MissingRank(4),
             CsaError::SquareOccupied(*b"55"),
-            CsaError::PieceNotThere(*b"82"),
+            CsaError::MissingPieces(PieceKind::Gold),
             CsaError::TooManyPieces,
             CsaError::MissingSideToMove,
             CsaError::TrailingLines,

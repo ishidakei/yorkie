@@ -33,19 +33,19 @@ const STARTPOS: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSN
 
 /// Black to move with a mate-in-1: `G*8a` mates the White king on 9a. After
 /// that move the position has no legal reply at all.
-const MATE_IN_1_BLACK: &str = "k8/9/G1N6/9/9/9/9/9/8K b G 1";
+const MATE_IN_1_BLACK: &str = "k8/9/G1N6/9/9/9/9/9/8K b G2r2b2g4s3n4l18p 1";
 
 /// Black to move, forced mated-in-2 by White: Black's only legal move is the 5e
 /// pawn push, and White then drops `g*8i` for mate. The position the engine's
 /// move reaches is therefore a mate the search proves and then stops on.
-const MATED_IN_2_BLACK: &str = "8k/9/9/9/4P4/9/g1n6/9/K8 b g 1";
+const MATED_IN_2_BLACK: &str = "8k/9/9/9/4P4/9/g1n6/9/K8 b 2r2b3g4s3n4l17p 1";
 
 /// Black to move and checkmated: no legal move, so the reply is a resignation.
-const MATED_BLACK: &str = "4K4/3ggg3/4k4/9/9/9/9/9/9 b - 1";
+const MATED_BLACK: &str = "4K4/3ggg3/4k4/9/9/9/9/9/9 b 2r2bg4s4n4l18p 1";
 
 /// A CSA-27-point-declarable position for the side to move, whose reply is a
 /// declaration of the win.
-const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P 1";
+const DECLARABLE_SFEN: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/4k4 b 2P4n4l16p 1";
 
 /// A game clock small enough that the move comes promptly: the budget is
 /// clamped to what is left after the network delay, which is the floor.

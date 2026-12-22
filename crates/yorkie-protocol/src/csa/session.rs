@@ -937,15 +937,51 @@ END Game_Summary";
     fn a_position_other_than_the_initial_one_is_named_by_its_sfen() {
         let mut s = Session::new(UNLIMITED);
         run(&mut s, "LOGIN:black OK");
-        // The initial position without Black's bishop.
-        let summary = SUMMARY.replace("PI\n", "PI88KA\n");
+        // The initial position with Black's bishop in White's hand.
+        let board = "P1-KY-KE-GI-KI-OU-KI-GI-KE-KY\n\
+                     P2 * -HI *  *  *  *  * -KA * \n\
+                     P3-FU-FU-FU-FU-FU-FU-FU-FU-FU\n\
+                     P4 *  *  *  *  *  *  *  *  * \n\
+                     P5 *  *  *  *  *  *  *  *  * \n\
+                     P6 *  *  *  *  *  *  *  *  * \n\
+                     P7+FU+FU+FU+FU+FU+FU+FU+FU+FU\n\
+                     P8 *  *  *  *  *  *  * +HI * \n\
+                     P9+KY+KE+GI+KI+OU+KI+GI+KE+KY\n\
+                     P-00KA\n";
+        let summary = SUMMARY.replace("PI\n", board);
         assert_eq!(run(&mut s, &summary), [OFFERED]);
         let fields = s.game().unwrap().start_fields().unwrap();
         assert_eq!(
             fields[0],
             b"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/7R1/LNSGKGSNL"
         );
-        assert_eq!(&fields[1..], [&b"b"[..], b"-", b"1"]);
+        assert_eq!(&fields[1..], [&b"b"[..], b"b", b"1"]);
+    }
+
+    /// A game summary whose position leaves a piece of the set out is
+    /// unreadable: this build plays even games only.
+    #[test]
+    fn a_position_without_the_whole_set_is_unreadable() {
+        let mut s = Session::new(UNLIMITED);
+        run(&mut s, "LOGIN:black OK");
+        let board = "P1-KY-KE-GI-KI-OU-KI-GI-KE-KY\n\
+                     P2 * -HI *  *  *  *  * -KA * \n\
+                     P3-FU-FU-FU-FU-FU-FU-FU-FU-FU\n\
+                     P4 *  *  *  *  *  *  *  *  * \n\
+                     P5 *  *  *  *  *  *  *  *  * \n\
+                     P6 *  *  *  *  *  *  *  *  * \n\
+                     P7+FU+FU+FU+FU+FU+FU+FU+FU+FU\n\
+                     P8 *  *  *  *  *  *  * +HI * \n\
+                     P9+KY+KE+GI+KI+OU+KI+GI+KE+KY\n";
+        let steps = run(&mut s, &SUMMARY.replace("PI\n", board));
+        assert_eq!(
+            steps,
+            [format!(
+                "Unreadable(Position(MissingPieces({:?})))",
+                yorkie_state::PieceKind::Bishop
+            )]
+        );
+        assert!(s.game().is_none());
     }
 
     /// [`SUMMARY`] with `Max_Moves` and `Declaration` lines, each left out

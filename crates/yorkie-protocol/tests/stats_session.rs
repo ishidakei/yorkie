@@ -345,8 +345,9 @@ fn a_single_threaded_reply_counts_its_stores_and_no_other_worker() {
 }
 
 /// White to move and checkmated: the gold on 5b, guarded by the pawn on 5c,
-/// covers every square the king could step to.
-const WHITE_CHECKMATED: &str = "4k4/4G4/4P4/9/9/9/9/9/4K4 w - 1";
+/// covers every square the king could step to. Black holds every other piece
+/// of the set.
+const WHITE_CHECKMATED: &str = "4k4/4G4/4P4/9/9/9/9/9/4K4 w 2R2B3G4S4N4L17P 1";
 
 /// A reply that starts no search — the position has no move, so the client
 /// resigns — still ends its interval with a statistics line.
@@ -389,7 +390,7 @@ fn below_verbose3_a_repetition_reply_carries_no_mark_and_no_cause() {
     }
     let _session = common::serial_session();
     let out = searched(
-        "sfen 4k4/9/9/4P4/9/9/9/9/3LKL3 b - 1 moves 5i5h 5a5b 5h5i 5b5a 5i5h 5a5b 5h5i",
+        "sfen 4k4/9/9/4P4/9/9/9/9/3LKL3 b 2R2B4G4S4N2L17P 1 moves 5i5h 5a5b 5h5i 5b5a 5i5h 5a5b 5h5i",
         None,
     );
     let bestmoves = bestmove_indices(&out);
@@ -420,18 +421,19 @@ mod value_marks {
     /// the position a fourfold one ply into the search. The perpetually-checking
     /// side loses that repetition, which makes the escape White's winning move
     /// and its value a repetition judgement's.
-    const PERPETUAL_CHECK: &str = "4k4/R8/9/9/9/9/9/9/8K b - 1";
+    const PERPETUAL_CHECK: &str = "4k4/R8/9/9/9/9/9/9/8K b R2B4G4S4N4L18P 1";
     const PERPETUAL_CYCLE: &str = "9b9a 5a5b 9a9b 5b5a 9b9a 5a5b 9a9b 5b5a 9b9a 5a5b 9a9b";
 
     /// Black's king on 5b with twelve pieces in the enemy field and two pawns
     /// in hand — 30 points, past either point rule's threshold — against a lone
     /// White king in the far corner, with Black to move. The reply is the
     /// declaration itself.
-    const BLACK_TO_MOVE_AND_DECLARING: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/8k b 2P 1";
+    const BLACK_TO_MOVE_AND_DECLARING: &str = "+R+R+B+B5/3GKG3/2SGSGSS1/9/9/9/9/9/8k b 2P4n4l16p 1";
 
-    /// Two kings and three pawns a side, on files of their own, with three
-    /// more pawns a side in hand for [`sixty_ply_game`] to drop.
-    const PAWNS_AND_HANDS: &str = "4k4/9/ppp6/9/9/9/6PPP/9/4K4 b 3P3p 1";
+    /// Two kings and three pawns a side, on files of their own, with six more
+    /// pawns a side in hand for [`sixty_ply_game`] to drop from, and every other
+    /// piece of the set in Black's hand.
+    const PAWNS_AND_HANDS: &str = "4k4/9/ppp6/9/9/9/6PPP/9/4K4 b 2R2B4G4S4N4L6P6p 1";
 
     /// The ten moves one side plays on `file` in [`sixty_ply_game`]: the
     /// pawn there steps along `first` and promotes on its last rank, the first
@@ -582,7 +584,7 @@ mod value_marks {
         }
         let _session = common::serial_session();
         let out = depth_two(
-            "sfen 4k4/9/9/4P4/9/9/9/9/3LKL3 b - 1 moves 5i5h 5a5b 5h5i 5b5a 5i5h 5a5b 5h5i",
+            "sfen 4k4/9/9/4P4/9/9/9/9/3LKL3 b 2R2B4G4S4N2L17P 1 moves 5i5h 5a5b 5h5i 5b5a 5i5h 5a5b 5h5i",
         );
         assert_eq!(played(&out), "5b5a", "White's one move, in:\n{out}");
         assert_eq!(reply_marks(&out), [true, false, false], "in:\n{out}");
@@ -605,7 +607,9 @@ mod value_marks {
             return;
         }
         let _session = common::serial_session();
-        let out = depth_two("sfen 4k4/9/9/9/9/9/9/9/4K4 b P 1 moves P*5b 5a5b 5i5h 5b4a 5h5i");
+        let out = depth_two(
+            "sfen 4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L18P 1 moves P*5b 5a5b 5i5h 5b4a 5h5i",
+        );
         let (plies, _) = reply_causes(&out);
         assert!(!plies.contains(&0), "in:\n{out}");
     }
@@ -626,7 +630,9 @@ mod value_marks {
             return;
         }
         let _session = common::serial_session();
-        let out = depth_two("sfen 4k4/9/9/4P4/9/9/9/9/3LKL3 b p 1 moves 5i4h P*5h 4h5h 5a5b 5h5i");
+        let out = depth_two(
+            "sfen 4k4/9/9/4P4/9/9/9/9/3LKL3 b 2R2B4G4S4N2L16Pp 1 moves 5i4h P*5h 4h5h 5a5b 5h5i",
+        );
         assert!(
             matches!(played(&out), "5b5a" | "resign"),
             "White's one move, or a resignation on its score, in:\n{out}"

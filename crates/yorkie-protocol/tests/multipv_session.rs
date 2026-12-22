@@ -24,21 +24,27 @@ mod text_str;
 
 use text_str::parse_usi_move;
 
-/// Black to move with five legal moves: four king steps off 5i, and the pawn
-/// on 5h one square forward.
+/// Black to move with seven legal moves: the king on 9e and the gold on 9f.
+/// Every other piece of the set stands where it cannot move: each side's
+/// other pieces fill the far edge rank, where nothing of theirs has a square
+/// to go to, and its pawns stand one rank short of it, stopped by them; so
+/// only a king and a gold a side move. The pieces held in the
+/// promotion zones are worth too few points for either king to declare there.
 ///
 /// A build can compile a node ceiling in, and a build carrying the `random`
 /// feature draws a fresh evaluation-noise seed for each game, which reshapes the
 /// tree: an opening position searched several PVs wide can spend a ceiling's
 /// worth of nodes on one iteration under one seed and reach the requested depth
 /// under the next, so an assertion about a completed iteration would hold or not
-/// by luck of the draw. A search to depth 4 from this position stays under two
+/// by luck of the draw. A search to depth 3 from this position stays near a
 /// thousand nodes whatever the seed, which is inside every ceiling the suite
 /// builds with, so every iteration a test asks for is one the search completed.
-const FEW_LEGAL_MOVES: &str = "4k4/4p4/9/9/9/9/9/4P4/4K4 b - 1";
+const FEW_LEGAL_MOVES: &str = "LSGNRBNSL/PPPPPPPPP/9/8g/K7k/G8/9/ppppppppp/lsnbrngsl b - 1";
 /// White to move with exactly one legal move: the king on 5a must capture the
-/// checking gold on 5b (every other escape square is covered by that gold).
-const ONE_LEGAL_MOVE: &str = "4k4/4G4/9/9/9/9/9/9/4K4 w - 1";
+/// checking gold on 5b (every other escape square is covered by that gold, and
+/// no piece of White's hand can be dropped between a king and an adjacent
+/// checker).
+const ONE_LEGAL_MOVE: &str = "4k4/4G4/9/9/9/9/9/9/4K4 w 2r2b3g4s4n4l18p 1";
 
 /// Stage the synthetic network, start a client, and play one game from
 /// `position` (the arguments of a USI `position` command) searched to `depth`.

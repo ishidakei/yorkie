@@ -31,6 +31,11 @@ pub enum SfenError {
     /// More copies of a kind on the board and in the two hands together than
     /// one set of pieces holds.
     TooManyPieces(PieceKind),
+    /// Fewer copies of a kind on the board and in the two hands together than
+    /// one set of pieces holds. [`parse_game_sfen_into`] refuses it: this
+    /// build plays even games only, where every piece of the set is on the
+    /// board or in a hand.
+    MissingPieces(PieceKind),
 }
 
 impl SfenError {
@@ -90,6 +95,14 @@ impl SfenError {
                     .byte(piece_byte(*kind, Color::Black))
                     .bytes(b" than one set of pieces holds");
             }
+            SfenError::MissingPieces(kind) => {
+                out.bytes(b"fewer ")
+                    .byte(piece_byte(*kind, Color::Black))
+                    .bytes(
+                        b" than one set of pieces holds; only positions with the whole set, \
+                          on the board or in a hand, are supported",
+                    );
+            }
         }
     }
 }
@@ -106,8 +119,9 @@ const fn color_name(color: Color) -> &'static [u8] {
 const SET: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 
 /// Whether `pos` is a position a game can be played from: one king a side, and
-/// no more of a kind on the board and in the hands together than one set of
-/// pieces holds. Fewer is fine — a handicap leaves pieces out.
+/// of every other kind exactly as many on the board and in the hands together
+/// as one set of pieces holds. This engine plays even games only, so a
+/// position with pieces left out of the game is refused like one with too many.
 ///
 /// Every position a legal move leads to from such a position is one as well,
 /// which is what lets the code past this check — the packed-position writer
@@ -133,8 +147,12 @@ pub fn check_game_position(pos: &Position) -> Result<(), SfenError> {
         let total = u32::from(counts[kind.index()])
             + u32::from(pos.hand(Color::Black).count(kind))
             + u32::from(pos.hand(Color::White).count(kind));
-        if total > u32::from(SET[kind.index()]) {
+        let set = u32::from(SET[kind.index()]);
+        if total > set {
             return Err(SfenError::TooManyPieces(kind));
+        }
+        if total < set {
+            return Err(SfenError::MissingPieces(kind));
         }
     }
     Ok(())
@@ -154,7 +172,7 @@ const HAND_KINDS_BY_INDEX: [PieceKind; 7] = [
 /// [`parse_sfen_into`] for a position a game is to be played from: the SFEN
 /// is parsed, then held to [`check_game_position`]. This is where a position
 /// from outside the engine is refused when it has a king missing, a side with
-/// two, or more pieces than one set holds.
+/// two, or more or fewer pieces than one set holds.
 pub fn parse_game_sfen_into(pos: &mut Position, s: &[u8]) -> Result<(), SfenError> {
     parse_sfen_into(pos, s)?;
     check_game_position(pos)
@@ -676,40 +694,60 @@ mod tests {
         out.as_bytes().to_vec()
     }
 
-    /// A position a game is played from has one king a side and no more of a
-    /// kind than one set holds; the plain parser takes any board.
+    /// A position a game is played from has one king a side and exactly one
+    /// set of every other kind, on the board or in a hand; the plain parser
+    /// takes any board.
     #[test]
-    fn a_game_position_needs_both_kings_and_one_set() {
-        let cases: [(&[u8], SfenError, &[u8]); 6] = [
+    fn a_game_position_needs_both_kings_and_the_whole_set() {
+        const MISSING: &[u8] =
+            b" than one set of pieces holds; only positions with the whole set, \
+                                  on the board or in a hand, are supported";
+        let missing = |kind: &[u8]| [&b"sfen: fewer "[..], kind, MISSING].concat();
+        let cases: [(&[u8], SfenError, Vec<u8>); 9] = [
             (
-                b"4k4/9/9/9/9/9/9/9/9 b - 1",
+                b"4k4/9/9/9/9/9/9/9/9 b 2R2B4G4S4N4L18P 1",
                 SfenError::MissingKing(Color::Black),
-                b"sfen: black has no king; positions without both kings are not supported",
+                b"sfen: black has no king; positions without both kings are not supported".to_vec(),
             ),
             (
-                b"9/9/9/9/9/9/9/9/4K4 w P 1",
+                b"9/9/9/9/9/9/9/9/4K4 w 2R2B4G4S4N4L18P 1",
                 SfenError::MissingKing(Color::White),
-                b"sfen: white has no king; positions without both kings are not supported",
+                b"sfen: white has no king; positions without both kings are not supported".to_vec(),
             ),
             (
                 b"9/9/9/9/9/9/9/9/9 b - 1",
                 SfenError::MissingKing(Color::Black),
-                b"sfen: black has no king; positions without both kings are not supported",
+                b"sfen: black has no king; positions without both kings are not supported".to_vec(),
             ),
             (
-                b"4k4/9/9/9/9/9/9/9/3KK4 b - 1",
+                b"4k4/9/9/9/9/9/9/9/3KK4 b 2R2B4G4S4N4L18P 1",
                 SfenError::ExtraKing(Color::Black),
-                b"sfen: black has more than one king",
+                b"sfen: black has more than one king".to_vec(),
             ),
             (
-                b"4k4/9/ppppppppp/9/9/9/PPPPPPPPP/9/4K4 b P 1",
+                b"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b P 1",
                 SfenError::TooManyPieces(PieceKind::Pawn),
-                b"sfen: more P than one set of pieces holds",
+                b"sfen: more P than one set of pieces holds".to_vec(),
             ),
             (
-                b"4k4/9/9/9/4R4/9/9/9/4K4 b R2r 1",
+                b"4k4/9/9/9/4R4/9/9/9/4K4 b R2r2B4G4S4N4L18P 1",
                 SfenError::TooManyPieces(PieceKind::Rook),
-                b"sfen: more R than one set of pieces holds",
+                b"sfen: more R than one set of pieces holds".to_vec(),
+            ),
+            (
+                b"lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
+                SfenError::MissingPieces(PieceKind::Rook),
+                missing(b"R"),
+            ),
+            (
+                b"4k4/9/9/9/9/9/9/9/4K4 b - 1",
+                SfenError::MissingPieces(PieceKind::Pawn),
+                missing(b"P"),
+            ),
+            (
+                b"4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L17P 1",
+                SfenError::MissingPieces(PieceKind::Pawn),
+                missing(b"P"),
             ),
         ];
         for (sfen, err, message) in cases {
@@ -719,6 +757,7 @@ mod tests {
         }
         assert!(parse_game_sfen(STARTPOS_SFEN).is_ok());
         assert!(parse_game_sfen(b"4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L18P 1").is_ok());
+        assert!(parse_game_sfen(b"4k4/9/9/9/9/9/9/9/4K4 b RB2G2S2N2L9Prb2g2s2n2l9p 1").is_ok());
         assert_eq!(
             parse_game_sfen(b"4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L18Pp 1"),
             Err(SfenError::TooManyPieces(PieceKind::Pawn))

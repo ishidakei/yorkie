@@ -45,12 +45,13 @@ use text_str::parse_usi_move;
 
 /// Black to move and in check from the silver on 2d, whose only legal move is
 /// to take it with the king: every other square is covered or blocked, no other
-/// black piece reaches 2d, and a check from an adjacent piece cannot be blocked.
+/// black piece reaches 2d, and a check from an adjacent piece cannot be blocked,
+/// by a drop from Black's hand either.
 /// The king stepping off file 1 opens the lance on 1d onto the White king on
 /// 1a, and White's only answer is the rook on 1h taking the lance, promoting or
 /// not. Both sides keep a camp of pieces that touch none of this, so the search
 /// after the engine's move has a real game to read.
-const FORCED: &str = "lnsg2gpk/1b4s2/pppp3PK/7sL/9/9/PPPP5/1B6r/LNSG5 b - 1";
+const FORCED: &str = "lnsg2gpk/1b4s2/pppp3PK/7sL/9/9/PPPP5/1B6r/LNSG5 b RG2NL8P 1";
 const ENGINE_MOVE: &str = "1c2d";
 /// The reply the search after the engine's move searches: its only root move.
 const SEARCHED_REPLY: &str = "1h1d+";

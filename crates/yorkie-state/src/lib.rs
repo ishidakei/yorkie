@@ -46,8 +46,6 @@ pub use sfen::{
     write_sfen,
 };
 pub use square::Square;
-pub use sspf::{
-    SSPF_LEN, Sspf, SspfError, position_from_sspf, sspf_flip, sspf_pack, sspf_pack_checked,
-};
+pub use sspf::{SSPF_LEN, Sspf, SspfError, position_from_sspf, sspf_flip, sspf_pack};
 pub use text::TextWriter;
 pub use threats::{LesserThreats, Threats};

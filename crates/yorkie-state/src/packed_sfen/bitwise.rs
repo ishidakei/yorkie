@@ -5,9 +5,7 @@
 //!
 //! [`sfen_pack`]: super::sfen_pack
 
-use super::{
-    HAND_ORDER, PACKED_SFEN_LEN, PIECE_BOX_START, PackedSfen, huffman_board, huffman_piece_box,
-};
+use super::{HAND_ORDER, PACKED_SFEN_LEN, PackedSfen, huffman_board};
 use crate::color::Color;
 use crate::piece::{Piece, PieceKind};
 use crate::position::Position;
@@ -67,17 +65,6 @@ pub(super) fn write_hand_piece(w: &mut BitWriter, kind: PieceKind, color: Color)
     w.write_one_bit(color == Color::White);
 }
 
-/// A piece-box piece (`write_piecebox_piece_to_stream`): the piece-box code,
-/// then a zero colour bit except for gold, which encodes its colour
-/// implicitly.
-fn write_piece_box_piece(w: &mut BitWriter, kind: PieceKind) {
-    let (code, bits) = huffman_piece_box(kind);
-    w.write_n_bit(code, bits);
-    if kind != PieceKind::Gold {
-        w.write_one_bit(false);
-    }
-}
-
 /// Locate a colour's king, or `SQ_NB` when it is absent.
 fn king_square(pos: &Position, color: Color) -> u32 {
     for index in 0..Square::COUNT as u8 {
@@ -93,8 +80,8 @@ fn king_square(pos: &Position, color: Color) -> u32 {
 }
 
 /// The PackedSfen of `pos`, one bit at a time, with the number of bits the
-/// stream asked for (256 for every position within the piece complement that
-/// has both kings).
+/// stream asked for (256 for every position with both kings and the whole set
+/// on the board or in a hand, which leaves the reference's piece box empty).
 pub(super) fn sfen_pack_bitwise(pos: &Position) -> (PackedSfen, usize) {
     let mut w = BitWriter::new();
 
@@ -103,33 +90,20 @@ pub(super) fn sfen_pack_bitwise(pos: &Position) -> (PackedSfen, usize) {
     w.write_n_bit(king_square(pos, Color::Black), 7);
     w.write_n_bit(king_square(pos, Color::White), 7);
 
-    let mut box_count = PIECE_BOX_START;
     for index in 0..Square::COUNT as u8 {
         let sq = Square::from_index(index).expect("index < COUNT");
         match pos.board().get(sq) {
             Some(p) if p.kind == PieceKind::King => {}
-            Some(p) => {
-                write_board_piece(&mut w, p);
-                box_count[p.kind.index()] -= 1;
-            }
+            Some(p) => write_board_piece(&mut w, p),
             None => w.write_one_bit(false),
         }
     }
 
     for color in [Color::Black, Color::White] {
         for kind in HAND_ORDER {
-            let n = pos.hand(color).count(kind);
-            for _ in 0..n {
+            for _ in 0..pos.hand(color).count(kind) {
                 write_hand_piece(&mut w, kind, color);
             }
-            box_count[kind.index()] -= i32::from(n);
-        }
-    }
-
-    for kind in HAND_ORDER {
-        let leftover = box_count[kind.index()].max(0);
-        for _ in 0..leftover {
-            write_piece_box_piece(&mut w, kind);
         }
     }
 

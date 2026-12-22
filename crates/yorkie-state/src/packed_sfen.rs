@@ -7,18 +7,20 @@
 //!
 //! Bits are packed least-significant-first within each byte, bytes ascending.
 //! The serialization order is side to move, both king squares, the board in
-//! square-index order with the kings skipped, both hands in Apery order, then
-//! the "piece box" of every piece on neither the board nor in a hand. The box
-//! pads the leftover pieces, so the stream is exactly 256 bits.
+//! square-index order with the kings skipped, then both hands in Apery order.
 //!
-//! **A `PackedSfen` here is a position with one king a side and no more of a
-//! kind than one set of pieces holds** — the even game, every handicap, and
-//! every position a legal move leads to from one of them. The 256 bits budget
-//! for exactly that shape: both king squares are written outright, every other
-//! piece is a code in the stream. YaneuraOu also writes positions with one king
-//! or none, marking the missing king with a king-square field of 81 or 82 and
-//! growing the stream past 256 bits to make room; those forms are neither
-//! written nor read here.
+//! **A `PackedSfen` here is a position with one king a side and exactly one
+//! set of every other kind, on the board or in a hand** — the even game and
+//! every position a legal move leads to from it. Such a position fills the 256
+//! bits exactly: both king squares are written outright, every other piece is
+//! a code in the stream, and a piece's board code is one bit longer than its
+//! hand code, which the empty square it leaves makes up. YaneuraOu's format
+//! also has a "piece box", a run of codes after the hands for the pieces of a
+//! handicap game that are on neither the board nor in a hand; an even game
+//! leaves it empty, so it is neither written nor read here. YaneuraOu also
+//! writes positions with one king or none, marking the missing king with a
+//! king-square field of 81 or 82 and growing the stream past 256 bits to make
+//! room; those forms are neither written nor read here either.
 //!
 //! The writer, [`sfen_pack`], takes the shape for granted and checks nothing:
 //! a position reaches it only through [`check_game_position`], where a
@@ -26,11 +28,11 @@
 //! legal moves from such a position. The reader,
 //! [`position_from_packed_sfen`], takes 32 bytes from anywhere, so it checks
 //! what it reads: a king-square field of 81 or more is refused as a missing
-//! king, and a stream that runs past its 256 bits or holds more pieces than
-//! one set is refused too.
+//! king, a piece-box code is refused, and a stream that runs past its 256 bits
+//! or holds more or fewer pieces than one set is refused too.
 //!
-//! Every field is a whole prefix code of at most 8 bits, and a run of hand or
-//! piece-box copies of one kind is at most 54 bits, so [`sfen_pack`] appends
+//! Every field is a whole prefix code of at most 8 bits, and a run of hand
+//! copies of one kind is at most 54 bits, so [`sfen_pack`] appends
 //! codes from tables into 64-bit words rather than writing the stream a bit at
 //! a time. [`IncrementalPackedSfen`] keeps the same 32 bytes up to date move by
 //! move, forwards and backwards, without re-encoding.
@@ -61,8 +63,7 @@ mod measure;
 pub const PACKED_SFEN_LEN: usize = 32;
 
 /// Width in bits of a [`PackedSfen`]: the stream is exactly this long, so it
-/// doubles as the end-of-stream mark that terminates the hand and piece-box
-/// run.
+/// doubles as the end-of-stream mark that terminates the hand run.
 const PACKED_SFEN_BITS: usize = PACKED_SFEN_LEN * 8;
 
 /// Widest board code in the Huffman table.
@@ -89,8 +90,9 @@ const HAND_ORDER: [PieceKind; 7] = [
     PieceKind::Rook,
 ];
 
-/// Starting piece-box counts. A king is never boxed.
-const PIECE_BOX_START: [i32; 7] = [18, 4, 4, 4, 4, 2, 2];
+/// How many of each kind but the king one set holds, indexed by
+/// [`PieceKind::index`].
+const SET: [i32; 7] = [18, 4, 4, 4, 4, 2, 2];
 
 /// The on-board and hand Huffman code of a raw piece kind (`huffman_table[]`).
 const fn huffman_board(kind: PieceKind) -> (u32, u32) {
@@ -105,21 +107,6 @@ const fn huffman_board(kind: PieceKind) -> (u32, u32) {
         // A king is encoded by its square, not the Huffman stream, and never
         // sits in a hand.
         PieceKind::King => panic!("king is not Huffman-coded as a board/hand piece"),
-    }
-}
-
-/// The piece-box Huffman code of a raw piece kind
-/// (`huffman_table_piecebox[]`).
-const fn huffman_piece_box(kind: PieceKind) -> (u32, u32) {
-    match kind {
-        PieceKind::Pawn => (0x02, 2),
-        PieceKind::Lance => (0x09, 4),
-        PieceKind::Knight => (0x0d, 4),
-        PieceKind::Silver => (0x0b, 4),
-        PieceKind::Gold => (0x1b, 5),
-        PieceKind::Bishop => (0x2f, 6),
-        PieceKind::Rook => (0x3f, 6),
-        PieceKind::King => panic!("king is never in the piece box"),
     }
 }
 
@@ -201,18 +188,6 @@ const fn hand_code(kind: PieceKind, color: Color) -> Code {
     c.push(matches!(color, Color::White))
 }
 
-/// A piece-box piece's code (`write_piecebox_piece_to_stream`): the piece-box
-/// code, then a zero colour bit except for gold, which encodes its colour
-/// implicitly.
-const fn piece_box_code(kind: PieceKind) -> Code {
-    let c = Code::from_huffman(huffman_piece_box(kind));
-    if matches!(kind, PieceKind::Gold) {
-        c
-    } else {
-        c.push(false)
-    }
-}
-
 /// The board code of every [`square_index`]: the empty square's at
 /// [`EMPTY_INDEX`], and a zero-length entry for a king — whose square is
 /// written in the header instead — and for the indices no piece takes.
@@ -237,26 +212,6 @@ const BOARD_CODES: [Code; 32] = {
     t
 };
 
-/// What a square's content adds to the per-kind piece count of
-/// [`pack_words`]: one in the kind's byte for a piece other than a king,
-/// nothing for a king or an empty square.
-const PIECE_COUNT_STEP: [u64; 32] = {
-    let mut t = [0; 32];
-    let mut k = 0;
-    while k < HAND_ORDER_KINDS {
-        let kind = HAND_ORDER[k];
-        let mut i = 0;
-        while i < 32 {
-            if i & 7 == kind.index() && !(kind.index() == PieceKind::Gold.index() && i & 8 != 0) {
-                t[i] = 1 << (8 * kind.index());
-            }
-            i += 1;
-        }
-        k += 1;
-    }
-    t
-};
-
 /// Hand codes, `[colour][kind]`.
 const HAND_CODES: [[Code; HAND_ORDER_KINDS]; 2] = {
     let mut t = [[Code::NONE; HAND_ORDER_KINDS]; 2];
@@ -264,17 +219,6 @@ const HAND_CODES: [[Code; HAND_ORDER_KINDS]; 2] = {
     while k < HAND_ORDER_KINDS {
         t[0][k] = hand_code(HAND_ORDER[k], Color::Black);
         t[1][k] = hand_code(HAND_ORDER[k], Color::White);
-        k += 1;
-    }
-    t
-};
-
-/// Piece-box codes, by kind.
-const PIECE_BOX_CODES: [Code; HAND_ORDER_KINDS] = {
-    let mut t = [Code::NONE; HAND_ORDER_KINDS];
-    let mut k = 0;
-    while k < HAND_ORDER_KINDS {
-        t[k] = piece_box_code(HAND_ORDER[k]);
         k += 1;
     }
     t
@@ -303,28 +247,6 @@ const HAND_RUNS: [[u64; HAND_ORDER_KINDS]; 2] = {
         k += 1;
     }
     t
-};
-
-/// [`PIECE_BOX_CODES`], each [`repeated`].
-const PIECE_BOX_RUNS: [u64; HAND_ORDER_KINDS] = {
-    let mut t = [0; HAND_ORDER_KINDS];
-    let mut k = 0;
-    while k < HAND_ORDER_KINDS {
-        t[k] = repeated(PIECE_BOX_CODES[k]);
-        k += 1;
-    }
-    t
-};
-
-/// [`PIECE_BOX_START`] as one byte per kind, the layout of [`kind_counts`].
-const PIECE_BOX_START_BYTES: u64 = {
-    let mut v = 0;
-    let mut k = 0;
-    while k < HAND_ORDER_KINDS {
-        v |= (PIECE_BOX_START[k] as u64) << (8 * k);
-        k += 1;
-    }
-    v
 };
 
 /// A hand's counts as one byte per kind, in [`PieceKind::index`] order.
@@ -422,9 +344,10 @@ fn bytes_to_words(b: &PackedSfen) -> [u64; 4] {
 
 /// The encoding as four little-endian words.
 ///
-/// Each square's code and its share of the piece count are two table lookups by
-/// [`square_index`], a king's being an empty code and no count, and each hand
-/// or piece-box run is one masked append whatever its length, none included.
+/// Each square's code is one table lookup by [`square_index`], a king's being
+/// an empty code, and each hand run is one masked append whatever its length,
+/// none included. The hands end the stream: with the whole set on the board or
+/// in a hand there is nothing for the piece box.
 /// Each king's square is the lowest bit of the board's set of that side's
 /// kings, a set with exactly one bit in it.
 #[inline(always)]
@@ -446,33 +369,16 @@ fn pack_words(pos: &Position) -> [u64; 4] {
         15,
     );
 
-    // One byte per kind: at most 79 on the board plus 36 in the hands.
-    let mut counts = 0u64;
     for &content in board.squares() {
-        let i = square_index(content);
-        w.put_code(BOARD_CODES[i]);
-        counts += PIECE_COUNT_STEP[i];
+        w.put_code(BOARD_CODES[square_index(content)]);
     }
 
     for (c, color) in [Color::Black, Color::White].into_iter().enumerate() {
-        let hand = pos.hand(color);
-        counts += kind_counts(hand);
-        let held = hand.counts();
+        let held = pos.hand(color).counts();
         for k in 0..HAND_ORDER_KINDS {
             let (bits, width) = run(HAND_RUNS[c][k], HAND_CODES[c][k].len, held[k]);
             w.put(bits, width);
         }
-    }
-
-    // No kind outnumbers its set, so no byte borrows from the next.
-    let boxed = PIECE_BOX_START_BYTES - counts;
-    for k in 0..HAND_ORDER_KINDS {
-        let (bits, width) = run(
-            PIECE_BOX_RUNS[k],
-            PIECE_BOX_CODES[k].len,
-            (boxed >> (8 * k)) as u8,
-        );
-        w.put(bits, width);
     }
 
     w.finish()
@@ -481,10 +387,9 @@ fn pack_words(pos: &Position) -> [u64; 4] {
 /// Pack a [`Position`] into its 32-byte [`PackedSfen`], bit-identical to
 /// YaneuraOu's `Position::sfen_pack`.
 ///
-/// `pos` has one king a side and no more of a kind than one set of pieces
-/// holds — what [`check_game_position`] admits, and every position legal moves
-/// lead to from one it admitted. Nothing here checks it; a debug build
-/// asserts it.
+/// `pos` has one king a side and exactly one set of every other kind — what
+/// [`check_game_position`] admits, and every position legal moves lead to from
+/// one it admitted. Nothing here checks it; a debug build asserts it.
 ///
 /// [`check_game_position`]: crate::sfen::check_game_position
 pub fn sfen_pack(pos: &Position) -> PackedSfen {
@@ -577,10 +482,11 @@ fn read_board_piece(r: &mut BitReader) -> Result<Option<Piece>, PackedSfenError>
     }))
 }
 
-/// One hand or piece-box entry, the inverse of [`hand_code`] and
-/// [`piece_box_code`]. The promote bit a hand piece writes as zero is what
-/// tells the two apart.
-fn read_hand_piece(r: &mut BitReader) -> Result<HandEntry, PackedSfenError> {
+/// One hand entry, the inverse of [`hand_code`]. A hand piece writes its
+/// promote bit as zero; a one there begins a piece-box code instead, which a
+/// position with the whole set on the board or in a hand never has, so it is
+/// refused.
+fn read_hand_piece(r: &mut BitReader) -> Result<(PieceKind, Color), PackedSfenError> {
     let mut code = 0;
     let mut bits = 0;
     let kind = loop {
@@ -596,33 +502,10 @@ fn read_hand_piece(r: &mut BitReader) -> Result<HandEntry, PackedSfenError> {
         }
     };
 
-    let in_piece_box = kind != PieceKind::Gold && r.read_one_bit()?;
-    let color = read_color(r)?;
-    Ok(HandEntry {
-        kind,
-        color,
-        in_piece_box,
-    })
-}
-
-/// A hand or piece-box entry as the stream spells it. A boxed gold arrives as a
-/// promoted white silver: gold has no promote bit of its own, so the piece box
-/// spells it with the silver code and the colour bit that a boxed silver leaves
-/// zero. [`Self::piece_box_kind`] undoes that.
-struct HandEntry {
-    kind: PieceKind,
-    color: Color,
-    in_piece_box: bool,
-}
-
-impl HandEntry {
-    fn piece_box_kind(&self) -> PieceKind {
-        if self.kind == PieceKind::Silver && self.color == Color::White {
-            PieceKind::Gold
-        } else {
-            self.kind
-        }
+    if kind != PieceKind::Gold && r.read_one_bit()? {
+        return Err(PackedSfenError::PieceBox);
     }
+    Ok((kind, read_color(r)?))
 }
 
 fn read_color(r: &mut BitReader) -> Result<Color, PackedSfenError> {
@@ -652,9 +535,12 @@ pub enum PackedSfenError {
     /// More copies of a kind than the piece complement holds.
     TooManyPieces(PieceKind),
     /// Fewer copies of a kind than the piece complement holds — pieces the
-    /// stream accounts for neither on the board, nor in a hand, nor in the
-    /// piece box.
+    /// stream accounts for neither on the board nor in a hand.
     MissingPieces(PieceKind),
+    /// A piece-box code after the hands: YaneuraOu's place for a piece that is
+    /// out of a handicap game. This build plays even games only, where every
+    /// piece is on the board or in a hand.
+    PieceBox,
 }
 
 impl fmt::Display for PackedSfenError {
@@ -680,6 +566,10 @@ impl fmt::Display for PackedSfenError {
             PackedSfenError::MissingPieces(kind) => {
                 write!(f, "packed sfen: fewer {kind:?} than the piece set holds")
             }
+            PackedSfenError::PieceBox => f.write_str(
+                "packed sfen: a piece in the piece box; only positions with the whole set, \
+                 on the board or in a hand, are supported",
+            ),
         }
     }
 }
@@ -703,8 +593,9 @@ fn take_piece(remaining: &mut [i32; 7], kind: PieceKind) -> Result<(), PackedSfe
 /// The bytes may come from anywhere, so they are checked as they are read: a
 /// king-square field of 81 or more — YaneuraOu's mark for a missing king — is
 /// [`PackedSfenError::MissingKing`], refused before anything after it is read,
-/// and a stream that runs past its 256 bits or accounts for a different set of
-/// pieces than one is refused too.
+/// a piece-box code is [`PackedSfenError::PieceBox`], and a stream that runs
+/// past its 256 bits or accounts for a different set of pieces than one is
+/// refused too.
 ///
 /// The ply is not part of the 32 bytes, so the result carries ply 1; a caller
 /// that needs the real one keeps it outside the code. Everything else — the
@@ -715,7 +606,7 @@ pub fn position_from_packed_sfen(packed: &PackedSfen) -> Result<Position, Packed
     let side_to_move = read_color(&mut r)?;
 
     let mut pos = Position::empty();
-    let mut remaining = PIECE_BOX_START;
+    let mut remaining = SET;
     {
         // One guard over the whole board phase: it recomputes the check info on
         // drop, which is worth doing once rather than once per square.
@@ -747,13 +638,9 @@ pub fn position_from_packed_sfen(packed: &PackedSfen) -> Result<Position, Packed
     }
 
     while !r.at_end() {
-        let entry = read_hand_piece(&mut r)?;
-        if entry.in_piece_box {
-            take_piece(&mut remaining, entry.piece_box_kind())?;
-            continue;
-        }
-        take_piece(&mut remaining, entry.kind)?;
-        pos.hand_mut(entry.color).increment(entry.kind);
+        let (kind, color) = read_hand_piece(&mut r)?;
+        take_piece(&mut remaining, kind)?;
+        pos.hand_mut(color).increment(kind);
     }
 
     if let Some(kind) = HAND_ORDER
@@ -774,7 +661,8 @@ pub fn position_from_packed_sfen(packed: &PackedSfen) -> Result<Position, Packed
 mod tests {
     use std::collections::HashMap;
 
-    use super::bitwise::{BitWriter, write_hand_piece};
+    use super::agreement::whole_set;
+    use super::bitwise::{BitWriter, sfen_pack_bitwise, write_hand_piece};
     use super::*;
     use crate::move_::Move;
     use crate::text::test_text::{parse_sfen_str as parse_sfen, sfen_string as format_sfen};
@@ -807,10 +695,9 @@ mod tests {
         assert_eq!(decoded.ply(), 1, "ply of {what}");
     }
 
-    /// The eight standard handicaps, plus the two one-lance ones, as the
-    /// weaker side sees them: the odds pieces sit in the piece box, which the
-    /// even game leaves empty.
-    const HANDICAP_SFENS: [&str; 10] = [
+    /// The initial position with some of White's pieces off the board, each
+    /// taken through [`whole_set`], which puts them in Black's hand.
+    const IN_HAND_SFENS: [&str; 10] = [
         "lnsgkgsn1/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
         "1nsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
         "lnsgkgsnl/1r7/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
@@ -823,9 +710,9 @@ mod tests {
         "4k4/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1",
     ];
 
-    /// Mate-problem shapes: sparse boards, promoted pieces, both hands full,
-    /// and — the two-king budget being what it is — a king for each side.
-    const TSUME_SFENS: [&str; 6] = [
+    /// Sparse boards, promoted pieces and pieces in both hands, each taken
+    /// through [`whole_set`].
+    const SPARSE_SFENS: [&str; 6] = [
         "4k4/9/4r4/9/9/9/4K3B/9/9 b RG2gs2n3p 1",
         "k8/1P7/G8/1N2P4/9/9/9/9/8K b 2PG2pg 1",
         "4k4/3P3+PL/2N2PR2/1L2BNS2/4N4/9/9/9/4K4 b - 1",
@@ -835,8 +722,9 @@ mod tests {
     ];
 
     /// Vectors transcribed from YaneuraOu's own PackedSfen unit test, whose
-    /// bytes came from a third implementation. They exercise the board, both
-    /// hands, and the piece box.
+    /// bytes came from a third implementation. Each position leaves pieces out
+    /// of the set, so after the board and both hands each vector holds a piece
+    /// box.
     const CSHOGI_VECTORS: [(&str, [u8; 32]); 4] = [
         (
             "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -",
@@ -868,12 +756,28 @@ mod tests {
         ),
     ];
 
+    /// The board and hand codes, all an even game's stream holds, are the
+    /// third implementation's bit for bit: the bit-by-bit writer, which the
+    /// agreement tests hold [`sfen_pack`] to on every whole-set position, writes
+    /// each vector's position up to where its piece box starts. The reader
+    /// refuses the piece box that follows.
     #[test]
-    fn matches_reference_cshogi_vectors() {
+    fn reference_cshogi_vectors_match_up_to_the_piece_box() {
         for (sfen, expected) in CSHOGI_VECTORS {
-            let pos = parse(sfen);
-            let packed = sfen_pack(&pos);
-            assert_eq!(packed, expected, "packed sfen mismatch for {sfen}");
+            let (written, bits) = sfen_pack_bitwise(&parse(sfen));
+            assert!(bits < PACKED_SFEN_BITS, "{sfen} leaves pieces out");
+            for bit in 0..bits {
+                assert_eq!(
+                    written[bit / 8] >> (bit % 8) & 1,
+                    expected[bit / 8] >> (bit % 8) & 1,
+                    "bit {bit} of {sfen}"
+                );
+            }
+            assert_eq!(
+                position_from_packed_sfen(&expected),
+                Err(PackedSfenError::PieceBox),
+                "{sfen}"
+            );
         }
     }
 
@@ -898,8 +802,8 @@ mod tests {
 
     #[test]
     fn fixture_sfens_pack_to_full_width() {
-        // The parity fixtures reach promoted board pieces, both-colour hands
-        // and sparse boards, which the transcribed vectors do not.
+        // The parity fixtures' boards reach promoted board pieces, both-colour
+        // hands and sparse boards, which the transcribed vectors do not.
         for sfen in [
             "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
             "4k4/9/4r4/9/9/9/4K3B/9/9 b RG2gs2n3p 1",
@@ -908,33 +812,17 @@ mod tests {
             "4k4/3P3+PL/2N2PR2/1L2BNS2/4N4/9/9/9/4K4 b - 1",
             "9/4k4/9/9/9/9/9/4K4/9 b 9P9p 1",
         ] {
-            let pos = parse_sfen(sfen).unwrap();
-            let packed = sfen_pack(&pos);
-            assert_eq!(packed.len(), 32, "sfen {sfen}");
-        }
-    }
-
-    /// The bit-identity check in the decoding direction: the transcribed bytes
-    /// rebuild the positions they were transcribed for.
-    #[test]
-    fn reference_cshogi_vectors_decode_back() {
-        for (sfen, packed) in CSHOGI_VECTORS {
-            let decoded = position_from_packed_sfen(&packed).expect("a reference vector decodes");
-            // Compared through the parser rather than against the literal: the
-            // vectors write a hand in a different order than `format_sfen`.
-            assert_eq!(
-                sfen_without_ply(&decoded),
-                sfen_without_ply(&parse(sfen)),
-                "decoded {sfen}"
-            );
+            let pos = whole_set(sfen);
+            assert_eq!(sfen_pack(&pos), sfen_pack_bitwise(&pos).0, "sfen {sfen}");
+            assert_eq!(sfen_pack_bitwise(&pos).1, PACKED_SFEN_BITS, "sfen {sfen}");
         }
     }
 
     #[test]
-    fn start_handicap_and_tsume_positions_round_trip() {
+    fn start_and_pieces_in_hand_positions_round_trip() {
         assert_round_trips(&Position::startpos(), "the start position");
-        for sfen in HANDICAP_SFENS.into_iter().chain(TSUME_SFENS) {
-            assert_round_trips(&parse_sfen(sfen).unwrap(), sfen);
+        for sfen in IN_HAND_SFENS.into_iter().chain(SPARSE_SFENS) {
+            assert_round_trips(&whole_set(sfen), sfen);
         }
     }
 
@@ -1079,6 +967,55 @@ mod tests {
         );
     }
 
+    /// A piece-box code after the hands — here a pawn's, where the hands end
+    /// three bits short with every piece but a pawn in Black's hand — is
+    /// refused; the last pawn in the hand instead decodes.
+    #[test]
+    fn rejects_a_piece_box_code() {
+        let all_but_a_pawn = || {
+            let mut w = BitWriter::new();
+            w.write_one_bit(false);
+            w.write_n_bit(0, 7);
+            w.write_n_bit(1, 7);
+            for _ in 0..Square::COUNT - 2 {
+                w.write_one_bit(false);
+            }
+            for (kind, n) in [
+                (PieceKind::Rook, 2),
+                (PieceKind::Bishop, 2),
+                (PieceKind::Gold, 4),
+                (PieceKind::Silver, 4),
+                (PieceKind::Knight, 4),
+                (PieceKind::Lance, 4),
+                (PieceKind::Pawn, 17),
+            ] {
+                for _ in 0..n {
+                    write_hand_piece(&mut w, kind, Color::Black);
+                }
+            }
+            w
+        };
+        // YaneuraOu's piece-box pawn: the code `0b10` in two bits, then a zero
+        // colour bit.
+        let mut boxed = all_but_a_pawn();
+        boxed.write_n_bit(0b10, 2);
+        boxed.write_one_bit(false);
+        assert_eq!(boxed.cursor, PACKED_SFEN_BITS);
+        let err = position_from_packed_sfen(&boxed.data).unwrap_err();
+        assert_eq!(err, PackedSfenError::PieceBox);
+        assert!(
+            err.to_string()
+                .contains("only positions with the whole set, on the board or in a hand"),
+            "{err}"
+        );
+
+        let mut held = all_but_a_pawn();
+        write_hand_piece(&mut held, PieceKind::Pawn, Color::White);
+        assert_eq!(held.cursor, PACKED_SFEN_BITS);
+        let pos = position_from_packed_sfen(&held.data).expect("the whole set decodes");
+        assert_eq!(pos.hand(Color::White).count(PieceKind::Pawn), 1);
+    }
+
     #[test]
     fn rejects_a_truncated_stream() {
         let mut packed = sfen_pack(&Position::startpos());
@@ -1121,8 +1058,8 @@ mod tests {
     }
 
     /// Whatever the bits say, the answer is a `Result`. The king squares are
-    /// seeded with real ones so the random bits are spent on the board, the
-    /// hands and the piece box rather than on the field that guards them.
+    /// seeded with real ones so the random bits are spent on the board and the
+    /// hands rather than on the field that guards them.
     #[test]
     #[cfg_attr(miri, ignore)] // 2k decodes; over the miri budget.
     fn random_streams_decode_or_err_but_never_panic() {

@@ -1245,10 +1245,9 @@ impl CsaEngine {
         #[cfg(feature = "verbose2")]
         wire::comment_from(&game.pos);
         if engine.set_position(sfen, game.usi_moves()).is_err() {
-            // The moves were each checked as they arrived, so only the length
-            // of the game, or a starting position without one king a side or
-            // with more pieces than one set, can be refused; there is nothing
-            // left to search.
+            // The moves were each checked as they arrived, and the starting
+            // position as the game summary was read, so only the length of the
+            // game can be refused; there is nothing left to search.
             LOG.note(&[b"the engine refused the game's position; resigning"]);
             send_reply(Reply::Resign);
             return;

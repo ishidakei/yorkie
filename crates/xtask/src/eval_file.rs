@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn labels_positions_and_moves_are_read() {
         let text = "# a comment\n\nstart startpos\nopened startpos moves 7g7f 3c3d\n\
-                    edge sfen k7l/1s7/9/9/9/9/9/7S1/L7K b - 1\n";
+                    edge sfen k7l/1s7/9/9/9/9/9/7S1/L7K b 2R2B4G2S4N2L18P 1\n";
         let got = parse_positions(text).expect("the file parses");
         let labels: Vec<&str> = got.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(labels, ["start", "opened", "edge"]);
@@ -164,6 +164,7 @@ mod tests {
             ),
             ("lonely\n", "line 1:"),
             ("x sfen 9/9 b - 1\n", "line 1: bad SFEN"),
+            ("x sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1\n", "line 1: bad SFEN"),
             (
                 "x startpos moves 7g7e\n",
                 "line 1: the move \"7g7e\" is not legal",

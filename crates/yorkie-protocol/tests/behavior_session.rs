@@ -24,9 +24,10 @@ use yorkie_protocol::config;
 
 /// Black to move, forced mated-in-2 by White: the Black king on 9i is boxed in
 /// (every escape covered by the White gold on 9g / knight on 7g), and Black's
-/// only legal move is the 5e pawn push; White then drops `g*8i` for mate. A real
-/// search returns a decisive mated score, so `ResignValue` can fire.
-const MATED_IN_2_BLACK: &str = "8k/9/9/9/4P4/9/g1n6/9/K8 b g 1";
+/// only legal move is the 5e pawn push; White, holding every other piece of the
+/// set, then drops `g*8i` for mate. A real search returns a decisive mated
+/// score, so `ResignValue` can fire.
+const MATED_IN_2_BLACK: &str = "8k/9/9/9/4P4/9/g1n6/9/K8 b 2r2b3g4s3n4l17p 1";
 
 /// The `cp` value of the last `info ... score cp N ...` line in `text`, if any.
 fn last_score_cp(text: &str) -> Option<i64> {
