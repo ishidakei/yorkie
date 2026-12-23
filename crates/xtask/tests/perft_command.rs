@@ -1,11 +1,11 @@
-//! The built `yorkie` binary's `perft` subcommand: the leaf count of a move tree
+//! The built `xtask` binary's `perft` subcommand: the leaf count of a move tree
 //! on standard output, and a usage message with status 2 for arguments it
 //! cannot read.
 
 use std::process::{Command, Output};
 
-fn yorkie(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_yorkie"))
+fn xtask(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(args)
         .output()
         .expect("run the binary")
@@ -23,7 +23,7 @@ fn perft_prints_the_leaf_count() {
         (&["perft", "sfen", STARTPOS, "moves", "7g7f", "1"], "30\n"),
         (&["perft", "startpos", "0"], "1\n"),
     ] {
-        let out = yorkie(args);
+        let out = xtask(args);
         assert!(
             out.status.success(),
             "{args:?}: {:?}\n{}",
@@ -34,8 +34,8 @@ fn perft_prints_the_leaf_count() {
     }
 }
 
-/// Arguments it cannot read, and a subcommand it does not have, are refused
-/// with the reason and the usage, on standard error, and status 2.
+/// Arguments it cannot read are refused with the reason and the usage, on
+/// standard error, and status 2.
 #[cfg_attr(miri, ignore)]
 #[test]
 fn unreadable_arguments_are_refused_with_the_usage() {
@@ -54,15 +54,14 @@ fn unreadable_arguments_are_refused_with_the_usage() {
             "invalid usi move `9z9z`",
         ),
         (&["perft"], "perft expects"),
-        (&["perfect"], "unknown subcommand `perfect`"),
     ] {
-        let out = yorkie(args);
+        let out = xtask(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(stderr.contains(reason), "{args:?}: {stderr}");
         assert!(
-            stderr.contains("yorkie perft startpos <depth>"),
+            stderr.contains("xtask perft startpos <depth>"),
             "{args:?}: {stderr}"
         );
     }

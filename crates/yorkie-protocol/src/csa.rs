@@ -127,7 +127,7 @@ use yorkie_storage::clear_alloc_count;
 
 use crate::ENGINE_NAME;
 use crate::engine::{
-    Engine, EngineSink, GoOutcome, NOTICE_BYTES, PositionSfen, ReadyOutcome, Reply,
+    Engine, EngineSink, GoOutcome, MAX_POSITION_MOVES, NOTICE_BYTES, ReadyOutcome, Reply,
 };
 use session::{BuildRules, EndReason, LimitCheck, Phase, Resumption, RuleCheck, Session, Step};
 #[cfg(feature = "verbose2")]
@@ -1032,6 +1032,11 @@ impl CsaEngine {
                     self.engine.new_game()?;
                 }
                 let game = self.session.game().expect("an offered game");
+                // The engine follows the game from here: the position the
+                // summary was read into, checked there, with the moves it
+                // listed. Each move after these reaches the engine as it is
+                // owed one.
+                self.engine.set_game(game.start(), game.moves());
                 let mut bytes = [0u8; 512];
                 let mut agree = TextWriter::new(&mut bytes);
                 agree.bytes(b"AGREE ").bytes(&game.summary.game_id);
@@ -1084,6 +1089,20 @@ impl CsaEngine {
                     b", which this position does not allow (",
                     out.as_bytes(),
                     b"); following the server",
+                ]);
+                WIRE.disarm();
+                self.engine.stop();
+            }
+            Step::PastLength(line) => {
+                let mut bytes = [0u8; 32];
+                let mut out = TextWriter::new(&mut bytes);
+                out.u64(MAX_POSITION_MOVES as u64);
+                LOG.note(&[
+                    b"the server relayed ",
+                    line,
+                    b", past the ",
+                    out.as_bytes(),
+                    b" moves a game this client follows may have; following the server",
                 ]);
                 WIRE.disarm();
                 self.engine.stop();
@@ -1170,21 +1189,14 @@ impl CsaEngine {
         // position would, leaves the wire's commentary and connection this
         // thread's own until the search below starts.
         engine.finish_search_join();
-        let sfen = match game.start_fields() {
-            None => PositionSfen::StartPos,
-            Some(fields) => PositionSfen::Sfen(fields),
-        };
         WIRE.arm();
         #[cfg(feature = "verbose2")]
         wire::comment_from(&game.pos);
-        if engine.set_position(sfen, game.usi_moves()).is_err() {
-            // The moves were each checked as they arrived, and the starting
-            // position as the game summary was read, so only the length of the
-            // game can be refused; there is nothing left to search.
-            LOG.note(&[b"the engine refused the game's position; resigning"]);
-            send_reply(Reply::Resign);
-            return;
-        }
+        // The engine was handed the game's start and the moves before these
+        // when it last followed it, so what it is handed now is only the moves
+        // since: its own last move and the reply. Each was checked against the
+        // client's position as it arrived.
+        engine.play_moves(&game.moves()[engine.moves_played()..]);
         match engine.go_at(game.go_params(), at) {
             GoOutcome::Started => {}
             GoOutcome::NoNetwork => {

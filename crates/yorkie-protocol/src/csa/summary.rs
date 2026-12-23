@@ -23,6 +23,7 @@ use yorkie_state::{Color, CsaError, Move, Position, parse_csa_move, parse_csa_po
 
 #[cfg(feature = "verbose2")]
 use crate::engine::GoParams;
+use crate::engine::MAX_POSITION_MOVES;
 
 /// The key that bounds every search of the game by a node count or a depth,
 /// in place of the clock: `Yorkie_Search_Limit:nodes <N>` or
@@ -180,6 +181,9 @@ pub(crate) enum SummaryError {
     Position(CsaError),
     /// A move after the position that it does not allow; its index from zero.
     Move(usize, CsaError),
+    /// More moves after the position than the [`MAX_POSITION_MOVES`] a game
+    /// this client follows may have.
+    TooManyMoves,
     /// `To_Move` disagrees with the position section's side-to-move line.
     ToMoveMismatch,
     /// The summary is longer than [`MAX_SUMMARY_BYTES`].
@@ -213,6 +217,11 @@ impl SummaryError {
             }
             Self::ToMoveMismatch => {
                 out.bytes(b"To_Move disagrees with the position");
+            }
+            Self::TooManyMoves => {
+                out.bytes(b"more than ")
+                    .u64(MAX_POSITION_MOVES as u64)
+                    .bytes(b" moves");
             }
             Self::TooLong => {
                 out.bytes(b"summary too long");
@@ -475,7 +484,8 @@ pub(crate) fn split_move_line(line: &[u8]) -> Option<(&[u8], Option<u64>)> {
 }
 
 /// The moves listed after the position's side-to-move line, played from
-/// `start` to check each is legal where it stands.
+/// `start` to check each is legal where it stands, and counted against the
+/// longest game this client follows.
 fn read_moves(start: &Position, rest: &[u8]) -> Result<Vec<(Move, Option<u64>)>, SummaryError> {
     let mut pos = start.clone();
     let mut moves = Vec::new();
@@ -484,6 +494,9 @@ fn read_moves(start: &Position, rest: &[u8]) -> Result<Vec<(Move, Option<u64>)>,
             continue;
         }
         let i = moves.len();
+        if i == MAX_POSITION_MOVES {
+            return Err(SummaryError::TooManyMoves);
+        }
         let (text, time) =
             split_move_line(line).ok_or(SummaryError::Move(i, CsaError::MalformedLine))?;
         let m = parse_csa_move(text, &pos).map_err(|e| SummaryError::Move(i, e))?;

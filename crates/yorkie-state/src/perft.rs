@@ -1,8 +1,8 @@
 //! Perft: total number of leaf nodes reachable from a position at exactly
 //! `depth` plies of legal play. Used as a parity check against the reference
-//! engine — see `crates/yorkie/tests/parity/perft.rs`.
+//! engine's move generator.
 
-use yorkie_state::{Move, Position};
+use crate::{Move, Position};
 
 pub fn perft(pos: &mut Position, depth: u32) -> u64 {
     if depth == 0 {

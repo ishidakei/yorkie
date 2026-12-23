@@ -200,13 +200,14 @@ USI オプションは存在しないため、`option name …` 行は出力さ�
 「コンパイル時に埋め込む設定」を参照）。エンジンの起動と初期化までを
 確かめるには、`usi` のあとに `isready` を送り、`readyok` が返ることを確かめます。
 
-コマンドライン用のサブコマンドとして、perft（指し手生成の数え上げ）も利用できます
-（[`crates/yorkie/src/main.rs`](crates/yorkie/src/main.rs)）。
+perft（指し手生成の数え上げ）は開発用のコマンド `cargo xtask perft` で実行します
+（[`crates/xtask/src/perft.rs`](crates/xtask/src/perft.rs)）。エンジン本体の `yorkie` は
+引数を取らず、局面を SFEN で読むこともないため、このコマンドを持ちません。
 
 ```bash
-yorkie perft startpos <depth>
-yorkie perft sfen <SFEN> <depth>
-yorkie perft sfen <SFEN> moves <m1> [<m2> …] <depth>
+cargo xtask perft startpos <depth>
+cargo xtask perft sfen <SFEN> <depth>
+cargo xtask perft sfen <SFEN> moves <m1> [<m2> …] <depth>
 ```
 
 ### 大きな領域を固定アドレスに置くビルド（`YORKIE_REGIONS`）
@@ -726,6 +727,10 @@ info string stats alloc=40321 nodes=1834762 tt_update=1290311 eval_dup=4127 eval
   相手の手を受信した時点から、自分の持ち時間として数えます。
 - 相手の手が手元の局面では指せない手だった場合は、ログに記録してその対局では
   探索をやめ、勝敗はサーバーの判定に従います。
+- 1 局で扱える手数は 1024 手までです。局面の節に 1024 手より多くの指し手が並んだ
+  対局条件には `REJECT` を返します。対局中にサーバーが 1025 手目を送ってきたときは、
+  指せない手が届いたときと同じく、ログに記録してその対局では探索をやめ、勝敗は
+  サーバーの判定に従います。
 - `ponder` 設定（設定一覧を参照）が有効なビルドは、自分の手を送ったあとも相手の
   手番の局面を探索し、その探索は相手の手が届いた時点で止まります。
 - 指せる手がない場合や、探索が投了を選んだ場合は `%TORYO` を送ります。

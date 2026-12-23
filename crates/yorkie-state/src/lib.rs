@@ -10,6 +10,7 @@ pub mod mate;
 pub mod move_;
 pub mod movegen;
 pub mod packed_sfen;
+pub mod perft;
 pub mod piece;
 pub mod position;
 pub mod search_movegen;

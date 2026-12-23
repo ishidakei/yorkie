@@ -13,7 +13,7 @@ pub(crate) mod settings;
 #[cfg(feature = "verbose1")]
 pub(crate) mod stats;
 
-pub use engine::{Engine, EngineSink, GoOutcome, GoParams, PositionSfen, ReadyOutcome, Reply};
+pub use engine::{Engine, EngineSink, GoOutcome, GoParams, ReadyOutcome, Reply};
 
 /// The engine's name as it introduces itself: the first note of the CSA
 /// client's log.

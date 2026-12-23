@@ -15,16 +15,14 @@
 //! ends it. The caller gives up on it when none of these comes
 //! ([`Session::abandon_interrupted`]).
 
-use yorkie_state::{Color, CsaError, Move, Position, SfenBuf, format_sfen, parse_csa_move};
+use yorkie_state::{Color, CsaError, Move, Position, parse_csa_move};
 
 use super::clock::Clock;
 use super::summary::{
     GameSummary, MAX_SUMMARY_BYTES, SummaryError, parse_game_summary, split_move_line,
 };
-use crate::engine::GoParams;
+use crate::engine::{GoParams, MAX_POSITION_MOVES};
 use yorkie_search::EnteringKingRule;
-use yorkie_state::STARTPOS_SFEN;
-use yorkie_state::write_usi_move;
 
 /// Where the exchange with the server stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +237,10 @@ pub(crate) enum Step<'a> {
     /// server is the authority on the game, so the client stops playing it and
     /// waits for the server to end it.
     Unplayable(&'a [u8], CsaError),
+    /// The server relayed a move past the [`MAX_POSITION_MOVES`] moves a game
+    /// this client follows may have. The client stops playing it, as for an
+    /// unplayable move.
+    PastLength(&'a [u8]),
     /// The game ended.
     GameOver {
         reason: Option<EndReason>,
@@ -254,42 +256,26 @@ pub(crate) enum Step<'a> {
 pub(crate) struct Game {
     pub(crate) summary: GameSummary,
     pub(crate) clock: Clock,
-    /// The position after every move played so far.
+    /// The position after every move played so far, which each move line is
+    /// read against as it arrives.
     pub(crate) pos: Position,
-    /// The game's starting position as an SFEN, or empty for the initial
-    /// position.
-    start_sfen: Vec<u8>,
-    /// Every move played from the start, as USI moves separated by spaces: the
-    /// move list a USI `position` command would carry.
-    usi_moves: Vec<u8>,
+    /// Every move played from [`GameSummary::start`], each legal where it was
+    /// played.
+    moves: Vec<Move>,
     /// The server relayed a move this client could not play, so it no longer
     /// knows the position.
     lost_track: bool,
-    /// The moves the server relayed since the game started, after those the
-    /// summary listed.
-    relayed: usize,
 }
-
-/// Room for a whole game's move list: the engine refuses one longer than
-/// this many moves anyway.
-const USI_MOVES_CAPACITY: usize = crate::engine::MAX_POSITION_MOVES * 6;
 
 impl Game {
     fn new(summary: GameSummary) -> Self {
-        let mut buf = SfenBuf::new();
-        let sfen = format_sfen(&summary.start, &mut buf);
-        let start_sfen = if sfen == STARTPOS_SFEN {
-            Vec::new()
-        } else {
-            sfen.to_vec()
-        };
+        // Room for the longest game, made once, so that no move line read
+        // during the game reaches the allocator.
         let mut game = Self {
             clock: Clock::new(&summary.time),
-            pos: summary.start.clone(),
-            start_sfen,
-            usi_moves: Vec::with_capacity(USI_MOVES_CAPACITY),
+            pos: summary.start.clone_reserving(MAX_POSITION_MOVES),
+            moves: Vec::with_capacity(MAX_POSITION_MOVES),
             lost_track: false,
-            relayed: 0,
             summary,
         };
         for i in 0..game.summary.moves.len() {
@@ -301,13 +287,7 @@ impl Game {
 
     fn play(&mut self, m: Move) {
         self.pos.do_move(m);
-        if !self.usi_moves.is_empty() {
-            self.usi_moves.push(b' ');
-        }
-        let mut bytes = [0u8; yorkie_state::MAX_USI_MOVE_LEN];
-        let mut out = yorkie_state::TextWriter::new(&mut bytes);
-        write_usi_move(m, &mut out);
-        self.usi_moves.extend_from_slice(out.as_bytes());
+        self.moves.push(m);
     }
 
     /// The side this client plays.
@@ -317,21 +297,19 @@ impl Game {
 
     /// The number of moves played so far.
     pub(crate) fn ply(&self) -> usize {
-        self.summary.moves.len() + self.relayed
+        self.moves.len()
     }
 
     /// Whether this game, as the server states it, continues `earlier` as the
     /// client knew it: the same start, and the moves of one the first moves of
     /// the other.
     pub(crate) fn continues(&self, earlier: &Game) -> bool {
-        let (long, short) = if self.usi_moves.len() >= earlier.usi_moves.len() {
-            (&self.usi_moves, &earlier.usi_moves)
+        let (long, short) = if self.moves.len() >= earlier.moves.len() {
+            (&self.moves, &earlier.moves)
         } else {
-            (&earlier.usi_moves, &self.usi_moves)
+            (&earlier.moves, &self.moves)
         };
-        self.start_sfen == earlier.start_sfen
-            && long.starts_with(short)
-            && (short.is_empty() || long.len() == short.len() || long[short.len()] == b' ')
+        self.summary.start == earlier.summary.start && long.starts_with(short)
     }
 
     /// Whether the engine owes the server a move now.
@@ -339,22 +317,15 @@ impl Game {
         !self.lost_track && self.pos.side_to_move() == self.us()
     }
 
-    /// The starting position: `None` for the initial one, else the four SFEN
-    /// fields.
-    pub(crate) fn start_fields(&self) -> Option<[&[u8]; 4]> {
-        if self.start_sfen.is_empty() {
-            return None;
-        }
-        let mut fields = [&b""[..]; 4];
-        for (slot, field) in fields.iter_mut().zip(self.start_sfen.split(|&b| b == b' ')) {
-            *slot = field;
-        }
-        Some(fields)
+    /// The position the game started from, checked where the summary was
+    /// read.
+    pub(crate) fn start(&self) -> &Position {
+        &self.summary.start
     }
 
-    /// The moves played so far, as a USI `position` command lists them.
-    pub(crate) fn usi_moves(&self) -> &[u8] {
-        &self.usi_moves
+    /// The moves played so far, from [`Self::start`].
+    pub(crate) fn moves(&self) -> &[Move] {
+        &self.moves
     }
 
     /// The limits for the engine's next move: the summary's search limit when
@@ -591,11 +562,17 @@ impl Session {
                     game.lost_track = true;
                     return Step::Unplayable(line, CsaError::MalformedLine);
                 };
+                // The summary listed at most this many moves, and each move
+                // line is held to it here, as it arrives: the engine is handed
+                // no game longer than it follows.
+                if game.moves.len() == MAX_POSITION_MOVES {
+                    game.lost_track = true;
+                    return Step::PastLength(line);
+                }
                 let mover = game.pos.side_to_move();
                 match parse_csa_move(text, &game.pos) {
                     Ok(m) => {
                         game.play(m);
-                        game.relayed += 1;
                         game.clock.charge(mover, time.unwrap_or(0));
                         Step::Moved {
                             ours: mover == game.us(),
@@ -674,6 +651,26 @@ END Game_Summary";
     /// What [`SUMMARY`] offers a build of [`UNLIMITED`].
     const OFFERED: &str = "Offered { limit: Same, rule: NotNamed }";
 
+    /// The game's moves as USI moves separated by spaces, for the assertions
+    /// to read.
+    fn usi(game: &Game) -> Vec<u8> {
+        let mut bytes = [0u8; 8192];
+        let mut out = yorkie_state::TextWriter::new(&mut bytes);
+        for (i, &m) in game.moves().iter().enumerate() {
+            if i > 0 {
+                out.byte(b' ');
+            }
+            yorkie_state::write_usi_move(m, &mut out);
+        }
+        out.as_bytes().to_vec()
+    }
+
+    /// `n` moves of both kings stepping forward and back, as CSA move lines.
+    fn king_shuffle(n: usize) -> String {
+        const CYCLE: [&str; 4] = ["+5958OU", "-5152OU", "+5859OU", "-5251OU"];
+        (0..n).map(|i| format!("{}\n", CYCLE[i % 4])).collect()
+    }
+
     /// Feed `transcript` line by line and collect what each line asked for,
     /// leaving out the lines that ask for nothing.
     fn run(session: &mut Session, transcript: &str) -> Vec<String> {
@@ -715,7 +712,8 @@ END Game_Summary";
         let g = s.game().unwrap();
         assert_eq!(g.summary.game_id, b"test-game");
         assert!(g.our_move());
-        assert_eq!(g.start_fields(), None);
+        assert_eq!(*g.start(), Position::startpos());
+        assert!(g.moves().is_empty());
         let p = g.go_params();
         assert_eq!((p.btime, p.wtime), (Some(180_000), Some(600_000)));
     }
@@ -768,7 +766,7 @@ END Game_Summary";
         let g = s.game().unwrap();
         assert_eq!(g.clock.remaining_units(Color::Black), 179);
         assert_eq!(g.clock.remaining_units(Color::White), 595);
-        assert_eq!(g.usi_moves(), b"7g7f 3c3d");
+        assert_eq!(usi(g), b"7g7f 3c3d");
         assert!(g.our_move());
         let p = g.go_params();
         assert_eq!((p.btime, p.wtime), (Some(179_000), Some(595_000)));
@@ -851,7 +849,7 @@ END Game_Summary";
         let summary = SUMMARY.replace("PI\n+\n", "PI\n+\n+7776FU,T1\n-3334FU,T1\n");
         assert_eq!(run(&mut s, &summary), [OFFERED]);
         let g = s.game().unwrap();
-        assert_eq!(g.usi_moves(), b"7g7f 3c3d");
+        assert_eq!(usi(g), b"7g7f 3c3d");
         assert!(g.our_move());
         // The server starts the clocks afresh at `START`.
         assert_eq!(g.clock.remaining_units(Color::Black), 180);
@@ -910,7 +908,7 @@ END Game_Summary";
             nodes: Some(5000),
             ..GoParams::default()
         };
-        assert_eq!(s.game().unwrap().usi_moves(), b"7g7f 3c3d");
+        assert_eq!(usi(s.game().unwrap()), b"7g7f 3c3d");
         assert_eq!(s.game().unwrap().go_params(), want);
         s.agreed();
         run(&mut s, "START:test-game");
@@ -934,7 +932,7 @@ END Game_Summary";
     }
 
     #[test]
-    fn a_position_other_than_the_initial_one_is_named_by_its_sfen() {
+    fn a_position_other_than_the_initial_one_is_the_games_start() {
         let mut s = Session::new(UNLIMITED);
         run(&mut s, "LOGIN:black OK");
         // The initial position with Black's bishop in White's hand.
@@ -950,12 +948,55 @@ END Game_Summary";
                      P-00KA\n";
         let summary = SUMMARY.replace("PI\n", board);
         assert_eq!(run(&mut s, &summary), [OFFERED]);
-        let fields = s.game().unwrap().start_fields().unwrap();
+        let mut buf = yorkie_state::SfenBuf::new();
         assert_eq!(
-            fields[0],
-            b"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/7R1/LNSGKGSNL"
+            yorkie_state::format_sfen(s.game().unwrap().start(), &mut buf),
+            b"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/7R1/LNSGKGSNL b b 1"
         );
-        assert_eq!(&fields[1..], [&b"b"[..], b"b", b"1"]);
+    }
+
+    /// A summary listing more moves than a game this client follows may have
+    /// is unreadable; one listing exactly that many is a game like any other.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_summary_of_more_moves_than_a_game_may_have_is_unreadable() {
+        let mut s = Session::new(UNLIMITED);
+        run(&mut s, "LOGIN:black OK");
+        let longest = SUMMARY.replace(
+            "PI\n+\n",
+            &format!("PI\n+\n{}", king_shuffle(MAX_POSITION_MOVES)),
+        );
+        assert_eq!(run(&mut s, &longest), [OFFERED]);
+        assert_eq!(s.game().unwrap().ply(), MAX_POSITION_MOVES);
+        let past = SUMMARY.replace(
+            "PI\n+\n",
+            &format!("PI\n+\n{}", king_shuffle(MAX_POSITION_MOVES + 1)),
+        );
+        assert_eq!(run(&mut s, &past), ["Unreadable(TooManyMoves)"]);
+        assert!(s.game().is_none());
+    }
+
+    /// A move the server relays past the longest game this client follows is
+    /// not played: the client stops playing the game, and reads the server's
+    /// lines to its end.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_move_past_the_longest_game_stops_play() {
+        let mut s = started();
+        let steps = run(&mut s, &king_shuffle(MAX_POSITION_MOVES));
+        assert_eq!(steps.len(), MAX_POSITION_MOVES);
+        assert!(s.game().unwrap().our_move());
+        assert_eq!(
+            run(&mut s, "+5958OU,T1"),
+            ["PastLength([43, 53, 57, 53, 56, 79, 85, 44, 84, 49])"]
+        );
+        assert!(!s.game().unwrap().our_move());
+        assert_eq!(s.game().unwrap().ply(), MAX_POSITION_MOVES);
+        assert_eq!(run(&mut s, "-5152OU,T1"), Vec::<String>::new());
+        assert_eq!(
+            run(&mut s, "#MAX_MOVES\n#CENSORED"),
+            ["GameOver { reason: Some(MaxMoves), result: Censored, declared: false }"]
+        );
     }
 
     /// A game summary whose position leaves a piece of the set out is
@@ -1156,7 +1197,7 @@ END Game_Summary";
         assert_eq!(s.resumption(), Resumption::Resumes);
         let g = s.game().unwrap();
         assert!(g.continues(s.interrupted().unwrap()));
-        assert_eq!(g.usi_moves(), b"7g7f 3c3d");
+        assert_eq!(usi(g), b"7g7f 3c3d");
         assert!(g.our_move());
         // The server's clocks, not the 179 and 595 the client had.
         let p = g.go_params();
@@ -1204,7 +1245,7 @@ END Game_Summary";
         assert_eq!(s.resumption(), Resumption::Resumes);
         let g = s.game().unwrap();
         assert!(!g.continues(s.interrupted().unwrap()));
-        assert_eq!(g.usi_moves(), b"2g2f 8c8d");
+        assert_eq!(usi(g), b"2g2f 8c8d");
     }
 
     #[test]

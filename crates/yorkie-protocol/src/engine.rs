@@ -5,10 +5,10 @@
 //! is the second of them. An [`Engine`] holds the position, the worker pool and
 //! its handles, the placed transposition table and evaluation network, the
 //! opening book, the per-game seeds and the time-management carry-forward; it
-//! offers [`Engine::set_position`], [`Engine::go`], [`Engine::stop`],
-//! [`Engine::new_game`] and [`Engine::ready`] as plain functions over typed
-//! arguments and typed results. Nothing here knows what a reply line looks
-//! like.
+//! offers [`Engine::set_game`], [`Engine::play_moves`], [`Engine::go`],
+//! [`Engine::stop`], [`Engine::new_game`] and [`Engine::ready`] as plain
+//! functions over typed arguments and typed results. Nothing here knows what a
+//! reply line or a position in text looks like.
 //!
 //! Where the engine has something to say — a reply, an initialisation notice, a
 //! diagnostic — it says it through [`EngineSink`], a generic parameter rather
@@ -54,10 +54,7 @@ use yorkie_search::{PvInfo, PvOutputConfig, PvSink};
 use yorkie_search::causes::ReplyMarks;
 #[cfg(feature = "random")]
 use yorkie_search::new_game_seed;
-use yorkie_state::{
-    ExtMove, Move, PackedSfen, Position, SfenError, TextWriter, parse_game_sfen_into,
-    parse_usi_move, sfen_pack,
-};
+use yorkie_state::{Move, PackedSfen, Position, TextWriter, sfen_pack};
 #[cfg(feature = "verbose3")]
 use yorkie_storage::ValueMarks;
 use yorkie_storage::{Book, TranspositionTable, Value, YorkieBook, YorkieBookError};
@@ -93,16 +90,11 @@ const SEARCH_MAX_DEPTH: i32 = 245;
 /// this binary was built for.
 const SYSFS_ROOT: &str = "/sys";
 
-// The moves one `position` command may carry, and so the positions one game
-// path holds. A command that exceeds the bound is refused before any of its
-// positions is recorded ([`Engine::set_position`]).
+// The moves one game the engine follows may have, and so the positions one game
+// path holds. The CSA client refuses a game summary listing more, and stops
+// following a game the server takes past it, so no game handed to the engine
+// is longer.
 pub(crate) use yorkie_search::book::{GAME_PATH_CAPACITY, MAX_POSITION_MOVES};
-
-/// Room the retained SFEN buffer starts with: enough for the longest SFEN a
-/// board can spell — every square occupied by a promoted piece, both hands
-/// full, a five-digit ply — so a game's `position` commands are written into
-/// the buffer already there.
-const SFEN_CAPACITY: usize = yorkie_state::SFEN_CAPACITY;
 
 /// Room an initialisation-phase notice is composed in.
 ///
@@ -122,10 +114,6 @@ fn outcome(accepted: bool) -> &'static [u8] {
 #[cfg(feature = "verbose1")]
 const BOOK_DIAGNOSTIC_BYTES: usize = 256;
 
-/// Legal moves the widest shogi position offers, which is what the replay's
-/// legality buffer is built to hold (the reference's `MAX_MOVES`).
-const MAX_LEGAL_MOVES: usize = 600;
-
 /// The game ply past which the search adjudicates a draw, with the reference's
 /// `0 → unlimited` remap — the same horizon the search itself compiles in.
 ///
@@ -136,99 +124,6 @@ const DRAW_HORIZON: i32 = if config::MAX_MOVES_TO_DRAW == 0 {
 } else {
     config::MAX_MOVES_TO_DRAW as i32
 };
-
-/// A position command in the form the engine replays it from: where the game
-/// starts, and the moves that reached the position it names, already parsed and
-/// verified legal in sequence.
-///
-/// Both buffers are filled in place and never handed back to the allocator, so
-/// a game's worth of `position` commands reaches it only for the first one.
-struct RetainedPosition {
-    /// The command named `startpos` rather than an explicit SFEN, in which case
-    /// [`Self::sfen`] is empty.
-    startpos: bool,
-    /// The four SFEN fields joined by single spaces — the form
-    /// [`parse_game_sfen_into`] reads.
-    sfen: Vec<u8>,
-    /// The moves in the order they were applied.
-    moves: Vec<Move>,
-    /// Every position the replay passed through, packed: the starting position,
-    /// then the one after each move. Recorded only while a yorkie book is read,
-    /// and empty otherwise; its room is reserved when that book is loaded.
-    path: Vec<PackedSfen>,
-}
-
-impl RetainedPosition {
-    /// `position startpos`, with room for a whole game ahead of it.
-    fn new() -> Self {
-        Self {
-            startpos: true,
-            sfen: Vec::with_capacity(SFEN_CAPACITY),
-            moves: Vec::with_capacity(MAX_POSITION_MOVES),
-            path: Vec::new(),
-        }
-    }
-
-    /// Back to `position startpos`, every buffer keeping its room.
-    fn reset(&mut self) {
-        self.startpos = true;
-        self.sfen.clear();
-        self.moves.clear();
-        self.path.clear();
-    }
-
-    /// Take the starting position of a freshly parsed command, joining an
-    /// explicit SFEN's four fields into the buffer already held. The move list
-    /// is emptied for the replay that follows.
-    fn set_start(&mut self, sfen: PositionSfen<'_>) {
-        self.reset();
-        if let PositionSfen::Sfen(fields) = sfen {
-            self.startpos = false;
-            for (i, field) in fields.iter().enumerate() {
-                if i > 0 {
-                    self.sfen.push(b' ');
-                }
-                self.sfen.extend_from_slice(field);
-            }
-        }
-    }
-
-    /// Build the starting position into `pos`, reusing the buffers it holds.
-    ///
-    /// This is where a position enters the engine, so an explicit SFEN is held
-    /// to the shape every position of a game has — one king a side and exactly
-    /// one set of every other kind, on the board or in a hand — and refused
-    /// here without it. Every position the
-    /// command's moves lead to keeps that shape, which is what lets the packed
-    /// game path below, and every packed position after it, be written with no
-    /// check at all.
-    fn start_into(&self, pos: &mut Position) -> Result<(), SfenError> {
-        if self.startpos {
-            pos.reset_startpos();
-            Ok(())
-        } else {
-            parse_game_sfen_into(pos, &self.sfen)
-        }
-    }
-}
-
-/// Why a position command was refused. Each carries what a diagnostic would
-/// name, borrowed from the command line itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PositionRefusal<'a> {
-    Sfen(SfenError),
-    IllegalMove(&'a [u8]),
-    TooManyMoves,
-}
-
-/// Where a position starts: the implicit initial position, or an explicit SFEN
-/// whose four fields — board, side to move, hands, ply — are borrowed from the
-/// command that named them rather than copied out of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PositionSfen<'a> {
-    StartPos,
-    Sfen([&'a [u8]; 4]),
-}
 
 /// Everything that bounds one search: the clock, or a node count or depth in
 /// place of it.
@@ -407,12 +302,15 @@ struct ActiveSearch {
 }
 
 /// The session-owned search state a `go` lends to its worker and reclaims when
-/// the worker finishes: the game-scoped worker history tables, which persist
-/// across `go`s within one game and are reset by [`Engine::new_game`].
+/// the worker finishes: the game's position, and the game-scoped worker history
+/// tables, which persist across `go`s within one game and are reset by
+/// [`Engine::new_game`].
 ///
 /// The transposition table is not part of this handover — it is a `static`,
 /// which the worker reaches directly and never hands back.
 struct SearchState {
+    /// The position the search ran from, history and all, as it was lent.
+    pos: Position,
     histories: WorkerHistories,
     /// The chosen worker's reported score / average score and the main worker's
     /// final `timeReduction`, carried back so the engine seeds the next `go`'s
@@ -543,8 +441,8 @@ static PONDER_STOP: AtomicBool = AtomicBool::new(false);
 /// ends that search knows to join the coordinator rather than leave it running.
 static PONDERING: AtomicBool = AtomicBool::new(false);
 
-/// The part of a game path — a `position` command's starting position, then
-/// the position after each of its moves — that counts as having occurred once
+/// The part of a game path — the game's starting position, then the position
+/// after each of its moves — that counts as having occurred once
 /// its first `skip_moves` moves are left out: the position after move
 /// `skip_moves` and every one after it. A path of fewer moves than that keeps
 /// its last position alone, and an empty path stays empty.
@@ -810,7 +708,9 @@ pub struct Engine<P: EngineSink> {
     /// Where every setting comes from: the compile-time constants generated
     /// from the TOML config, in every build. See [`crate::settings`].
     settings: Settings,
-    pos: Position,
+    /// The game's position as the engine follows it. `None` only while a
+    /// search holds it, exactly like [`Self::histories`].
+    pos: Option<Position>,
     /// The loaded network holder, present only after a successful
     /// [`Self::ready`]. A `go` before this is set starts nothing.
     eval: Option<LoadedEval>,
@@ -847,7 +747,7 @@ pub struct Engine<P: EngineSink> {
     /// progress plays from: drawn at every [`Self::new_game`], and the first
     /// entry until the first one.
     yorkie_choice: usize,
-    /// How many leading moves of the `position` command [`Self::fill_game_path`]
+    /// How many leading moves of the game [`Self::fill_game_path`]
     /// leaves out of the game path, and the `.ybb` book's repeated-root check
     /// out of the game: the config's `yorkie_book_path_skip_moves`, overridable
     /// through [`Self::set_yorkie_book_path_skip_moves`].
@@ -883,7 +783,7 @@ pub struct Engine<P: EngineSink> {
     ponder_record: Option<PonderRecord>,
     /// The time in ms [`Self::ponder_record`] spent on the reply the current
     /// position plays, `0` when the position is not its root plus one reply.
-    /// Decided by each `position`, and consumed by the `go` after it, which
+    /// Decided as moves are played, and consumed by the `go` after them, which
     /// counts `ponder_credit` percent of it as already elapsed.
     pondered_ms: i64,
     /// The root game ply of the last completed real search
@@ -893,23 +793,14 @@ pub struct Engine<P: EngineSink> {
     /// to move alternated, which flips the sign of the persisted previous scores
     /// before they seed the next search.
     last_game_ply: i32,
-    /// The last position command in parsed form (`last_position_cmd_string`).
-    last_position: RetainedPosition,
-    /// Where the position command being read is assembled. A malformed line
-    /// must leave both the current position and the retained command exactly as
-    /// they were, so nothing is written through until the whole line has been
-    /// verified; the two are then swapped, which hands this the previous
-    /// command's buffers for the next line.
-    pending_position: RetainedPosition,
-    /// The position a command is replayed into, holding whatever the
-    /// previous command left there. Swapped with [`Self::pos`] once the replay
-    /// has succeeded, so neither position is ever rebuilt from an empty buffer.
-    scratch_pos: Position,
-    /// The legal moves of the ply being replayed, against which the command's
-    /// next move is checked, and the pseudo-legal moves they are filtered from.
-    /// Both are built once, to the widest position's move count.
-    legal_buf: Vec<Move>,
-    pseudo_buf: Vec<ExtMove>,
+    /// How many moves of the game [`Self::pos`] has played from the game's
+    /// start: the moves of the game the engine has been handed so far.
+    moves_played: usize,
+    /// Every position of the game so far, packed: the starting position, then
+    /// the one after each move. Recorded only while a yorkie book is read, and
+    /// empty otherwise; its room is reserved when that book is loaded, for the
+    /// longest game the engine follows.
+    game_path: Vec<PackedSfen>,
     /// The worker thread pool: a main-worker slot plus `Threads − 1` persistent
     /// helper threads, each parked until a `go` dispatches it a job. The main
     /// worker is the per-`go` coordinator thread [`Self::go`] spawns.
@@ -1024,7 +915,7 @@ impl<P: EngineSink> Engine<P> {
             yorkie_path_skip,
             book_file_override: None,
             yorkie_prng: Prng::new(book_seed ^ YORKIE_DRAW_SEED_MIX),
-            pos: Position::startpos(),
+            pos: Some(Position::startpos()),
             eval: None,
             tt_placed: false,
             histories,
@@ -1040,11 +931,8 @@ impl<P: EngineSink> Engine<P> {
             ponder_record: None,
             pondered_ms: 0,
             last_game_ply: 0,
-            last_position: RetainedPosition::new(),
-            pending_position: RetainedPosition::new(),
-            scratch_pos: Position::startpos(),
-            legal_buf: Vec::with_capacity(MAX_LEGAL_MOVES),
-            pseudo_buf: Vec::with_capacity(MAX_LEGAL_MOVES),
+            moves_played: 0,
+            game_path: Vec::new(),
             pool,
             numa_layout,
             worker_plan,
@@ -1100,9 +988,20 @@ impl<P: EngineSink> Engine<P> {
         }
     }
 
-    /// The position a search would run from.
-    pub fn position(&self) -> &Position {
-        &self.pos
+    /// The game's position as the engine follows it. The engine holds it
+    /// whenever no search runs, and nothing but a search reads it while one
+    /// does.
+    fn pos(&self) -> &Position {
+        self.pos
+            .as_ref()
+            .expect("the position is the engine's while no search runs")
+    }
+
+    /// [`Self::pos`], to be played on.
+    fn pos_mut(&mut self) -> &mut Position {
+        self.pos
+            .as_mut()
+            .expect("the position is the engine's while no search runs")
     }
 
     /// Override the directory a relative `eval_dir` resolves against.
@@ -1144,7 +1043,7 @@ impl<P: EngineSink> Engine<P> {
         self.book_file_override = Some(path);
     }
 
-    /// Override how many leading moves of the `position` command the yorkie
+    /// Override how many leading moves of the game the yorkie
     /// book's game path and the `.ybb` book's repeated-root check leave out:
     /// the starting position and the positions after the first `moves - 1`
     /// moves do not count as having occurred.
@@ -1185,6 +1084,7 @@ impl<P: EngineSink> Engine<P> {
                 .handle
                 .join()
                 .expect("search worker thread must not panic");
+            self.pos = Some(state.pos);
             self.histories = Some(state.histories);
             self.vote_buffers = Some(state.vote_buffers);
             self.ponder_record = state.ponder;
@@ -1508,42 +1408,36 @@ impl<P: EngineSink> Engine<P> {
         self.yorkie_books.as_ref()?.1.get(self.yorkie_choice)
     }
 
-    /// Give both recorded paths room for the longest game a `position` command
-    /// may name, so that recording a path allocates nothing once the game has
-    /// started.
+    /// Give the recorded path room for the longest game the engine follows, so
+    /// that recording it allocates nothing once the game has started.
     fn reserve_game_path(&mut self) {
-        for path in [
-            &mut self.last_position.path,
-            &mut self.pending_position.path,
-        ] {
-            path.reserve_exact(GAME_PATH_CAPACITY - path.len());
-        }
+        self.game_path
+            .reserve_exact(GAME_PATH_CAPACITY - self.game_path.len());
     }
 
     /// Write into [`yorkie_search::book::GAME_PATH`] every position of the game
-    /// the last `position` command named: its starting position, then the
-    /// position after each of its moves, the current one last — less the
-    /// leading positions [`seen_positions`] trims away. What a path-dependent
-    /// yorkie-book entry is matched against.
+    /// so far: its starting position, then the position after each move, the
+    /// current one last — less the leading positions [`seen_positions`] trims
+    /// away. What a path-dependent yorkie-book entry is matched against.
     ///
-    /// A command read before the book was loaded recorded no path, and the
-    /// current position then stands alone.
+    /// A game whose start was set while no book was loaded recorded no path,
+    /// and the current position then stands alone.
     ///
     /// Called on the command thread while no search runs: the previous
     /// coordinator has been joined, and the next is started after this
     /// returns, which is what hands the path to its probe.
     fn fill_game_path(&self) {
-        if self.last_position.path.is_empty() {
+        if self.game_path.is_empty() {
             // SAFETY: no other thread reads the path while no search runs.
             unsafe {
-                GAME_PATH[0] = sfen_pack(&self.pos);
+                GAME_PATH[0] = sfen_pack(self.pos());
                 GAME_PATH_LEN = 1;
             }
             return;
         }
-        let seen = seen_positions(&self.last_position.path, self.yorkie_path_skip);
-        // A recorded path is at most `GAME_PATH_CAPACITY` long: a command of
-        // more than `MAX_POSITION_MOVES` moves is refused before it is kept.
+        let seen = seen_positions(&self.game_path, self.yorkie_path_skip);
+        // A recorded path is at most `GAME_PATH_CAPACITY` long: no game of
+        // more than `MAX_POSITION_MOVES` moves reaches the engine.
         debug_assert!(seen.len() <= GAME_PATH_CAPACITY);
         // SAFETY: as just stated.
         unsafe { std::hint::assert_unchecked(seen.len() <= GAME_PATH_CAPACITY) };
@@ -1760,72 +1654,86 @@ impl<P: EngineSink> Engine<P> {
         )
     }
 
-    /// Replay one position command into the scratch buffers and, if every move
-    /// of it was legal, install the result as the current position and the
-    /// retained command.
+    /// Follow a game from where it stands: `start`, the position it was
+    /// started from, with `moves` played on it.
     ///
-    /// A refused command leaves both untouched — the input-validation contract:
-    /// the prior position must survive a malformed line — which is why the work
-    /// happens in the scratch pair and the two installs are the last thing done.
-    /// The refusal names what it refused, borrowed from the caller's own text,
-    /// so a protocol layer can report it without copying anything.
+    /// Called once a game, when it starts or is given back after a lost
+    /// connection; [`Self::play_moves`] brings the position up to date after
+    /// that. Both take what the caller has already checked where it entered
+    /// the program: `start` holds one king a side and the whole set on the
+    /// board or in a hand, each move is legal where it is played, and the game
+    /// is at most [`MAX_POSITION_MOVES`] moves. Nothing here checks any of it
+    /// again. Every position a legal move leads to from such a start keeps
+    /// that shape, which is what lets the packed game path be written with no
+    /// check at all.
     ///
-    /// A worker still thinking ahead from the previous move is ended first: the
-    /// game has moved on, and the next `go` must not have to wait for it.
-    pub fn set_position<'a>(
-        &mut self,
-        sfen: PositionSfen<'a>,
-        moves: &'a [u8],
-    ) -> Result<(), PositionRefusal<'a>> {
-        self.stop_pondering();
-        let record_path = self.yorkie_books.is_some() && self.settings.usi_own_book();
-        let Self {
-            pending_position: pending,
-            scratch_pos: scratch,
-            legal_buf,
-            pseudo_buf,
-            ..
-        } = self;
-        pending.set_start(sfen);
-        pending.start_into(scratch).map_err(PositionRefusal::Sfen)?;
-        if record_path {
-            pending.path.push(sfen_pack(scratch));
+    /// A search still running — the worker thinking ahead past the engine's
+    /// last move — is ended and joined first: the game has moved on, and the
+    /// position it was lent is the one the moves are played on.
+    pub fn set_game(&mut self, start: &Position, moves: &[Move]) {
+        self.finish_search_join();
+        // The room for the longest game is made here, once a game, so that no
+        // move played on the position reaches the allocator.
+        self.pos_mut().clone_from(start);
+        self.pos_mut().reserve_moves(MAX_POSITION_MOVES);
+        self.moves_played = 0;
+        self.game_path.clear();
+        if self.yorkie_books.is_some() && self.settings.usi_own_book() {
+            let packed = sfen_pack(self.pos());
+            self.game_path.push(packed);
         }
-        // The position the command's last move is played from, and that move:
-        // what decides whether this command continues the game the search past
-        // the reply was thinking about.
-        let mut before_last = None;
-        for mv in yorkie_state::text::tokens(moves) {
-            if pending.moves.len() == MAX_POSITION_MOVES {
-                return Err(PositionRefusal::TooManyMoves);
-            }
-            let parsed =
-                parse_usi_move(mv, scratch).map_err(|_| PositionRefusal::IllegalMove(mv))?;
-            legal_buf.clear();
-            scratch.generate_legal_all_with(pseudo_buf, legal_buf);
-            if !legal_buf.contains(&parsed) {
-                return Err(PositionRefusal::IllegalMove(mv));
-            }
-            before_last = Some((scratch.key(), parsed));
-            scratch.do_move(parsed);
-            pending.moves.push(parsed);
-            if record_path {
-                pending.path.push(sfen_pack(scratch));
-            }
+        self.pondered_ms = 0;
+        self.play(moves);
+    }
+
+    /// Play `moves`, the moves of the game since the engine was last handed
+    /// any, on the position the engine holds: its own last move and the
+    /// opponent's reply, in the course of a game. On the terms of
+    /// [`Self::set_game`]: each is legal where it is played, and nothing checks
+    /// it again. A search still running is ended and joined first, as there.
+    pub fn play_moves(&mut self, moves: &[Move]) {
+        self.finish_search_join();
+        self.play(moves);
+    }
+
+    /// How many moves of the game the engine has played from its start: the
+    /// moves of the game the next [`Self::play_moves`] leaves out.
+    pub fn moves_played(&self) -> usize {
+        self.moves_played
+    }
+
+    /// Play `moves`, recording each position on the game path when one is
+    /// being recorded, and decide what of the last search past a reply this
+    /// position is credited with. An empty list leaves the credit the
+    /// position already had.
+    fn play(&mut self, moves: &[Move]) {
+        let Some((&last, before)) = moves.split_last() else {
+            return;
+        };
+        for &m in before {
+            self.play_one(m);
         }
-        // Both installs are a swap: what they displace becomes the next
-        // command's scratch, buffers and all, so a game's `position` commands
-        // reach the allocator only for the first of them.
-        std::mem::swap(&mut self.pos, &mut self.scratch_pos);
-        std::mem::swap(&mut self.last_position, &mut self.pending_position);
+        let key = self.pos().key();
+        self.play_one(last);
         // Only a position that is the thought-about root plus the one reply the
-        // opponent played is credited; any other — a new game, a position the
-        // host edited — is budgeted from its own clock alone.
-        self.pondered_ms = match (&self.ponder_record, before_last) {
-            (Some(record), Some((key, reply))) if key == record.key => record.spent_on(reply),
+        // opponent played is credited; any other is budgeted from its own clock
+        // alone.
+        self.pondered_ms = match &self.ponder_record {
+            Some(record) if record.key == key => record.spent_on(last),
             _ => 0,
         };
-        Ok(())
+    }
+
+    /// Play one move of the game.
+    fn play_one(&mut self, m: Move) {
+        debug_assert!(self.moves_played < MAX_POSITION_MOVES);
+        self.pos_mut().do_move(m);
+        self.moves_played += 1;
+        // A path not begun at the game's start is not begun part-way.
+        if !self.game_path.is_empty() {
+            let packed = sfen_pack(self.pos());
+            self.game_path.push(packed);
+        }
     }
 
     /// Start a new game: reclaim any search, empty the table, rebuild the
@@ -1841,7 +1749,7 @@ impl<P: EngineSink> Engine<P> {
         // finishing: wait for it, since nothing here is on a clock.
         #[cfg(low_priority_worker)]
         self.pool.settle();
-        self.pos.reset_startpos();
+        self.pos_mut().reset_startpos();
         // The join above left this thread as the only one touching the table,
         // so the clear races nothing.
         TranspositionTable::shared().clear();
@@ -1870,10 +1778,11 @@ impl<P: EngineSink> Engine<P> {
         // even where a position of this game repeats its root.
         self.ponder_record = None;
         self.pondered_ms = 0;
-        // Reset the side-flip detector and the retained command state (the
-        // `last_position` default is the reference's `"position startpos"`).
+        // Reset the side-flip detector and the game followed, which until the
+        // next game is set is the initial position with no moves.
         self.last_game_ply = 0;
-        self.last_position.reset();
+        self.moves_played = 0;
+        self.game_path.clear();
         // Reset the helper workers' game-scoped histories too.
         // The reference `search_clear` clears every worker; here the helper
         // histories live in the pool threads, so recreating the pool gives them
@@ -1909,8 +1818,8 @@ impl<P: EngineSink> Engine<P> {
 
     /// [`Self::go`] for a request that arrived at `received`: the search's
     /// clock starts there rather than at the call, so whatever the caller did
-    /// between reading the request and making it — replaying the game into a
-    /// position, for one — is spent on this move's budget.
+    /// between reading the request and making it — playing the new moves on
+    /// the engine's position, for one — is spent on this move's budget.
     pub fn go_at(&mut self, params: GoParams, received: Instant) -> GoOutcome {
         // A new `go` supersedes any lingering search; reclaim its state first.
         self.finish_search_join();
@@ -1934,7 +1843,7 @@ impl<P: EngineSink> Engine<P> {
 
         // The ply the search runs at, carried so a completed real search updates
         // `last_game_ply`.
-        let game_ply = self.pos.ply() as i32;
+        let game_ply = self.pos().ply() as i32;
 
         // Build the coordinator job (option-seeded limits, all per-`go`
         // snapshots). `None` means no network is loaded, which is the caller's
@@ -1950,6 +1859,7 @@ impl<P: EngineSink> Engine<P> {
         let handle = std::thread::spawn(move || {
             let outcome = with_eval_network!(node, |net| run_coordinated(net, job));
             SearchState {
+                pos: outcome.pos,
                 histories: outcome.histories,
                 time_state: outcome.time_state,
                 vote_buffers: outcome.vote_buffers,
@@ -1969,7 +1879,7 @@ impl<P: EngineSink> Engine<P> {
     /// ahead — during a real search this must not wait for the reply. A worker
     /// that raises the flag just after this looked stops on the flag anyway and
     /// is reclaimed by the next command that needs its state.
-    pub fn stop_pondering(&mut self) {
+    fn stop_pondering(&mut self) {
         if self.search.is_some() {
             PONDER_STOP.store(true, Ordering::Relaxed);
             if PONDERING.load(Ordering::Relaxed) {
@@ -2031,7 +1941,7 @@ impl<P: EngineSink> Engine<P> {
         // `TimeManagement`. A `TimeControl` is installed on the main worker
         // for a search on the clock, and is `None` for one bounded by depth or
         // nodes, which runs unbounded by time.
-        let us = self.pos.side_to_move();
+        let us = self.pos().side_to_move();
         let now = received;
         // Every `go` a build without `verbose2` can be given is bounded by the
         // clock: the two bounds that limit a search any other way, and the two
@@ -2046,7 +1956,7 @@ impl<P: EngineSink> Engine<P> {
         // (each unless it is the `VALUE_INFINITE` first-move sentinel) before
         // they seed `iterValue` / `fallingEval`. On the normal same-side case
         // the parity is even and the scores pass through unchanged.
-        let flip_previous = (self.last_game_ply - self.pos.ply() as i32) & 1 != 0;
+        let flip_previous = (self.last_game_ply - self.pos().ply() as i32) & 1 != 0;
         let best_prev_score = match self.best_previous_score {
             VALUE_INFINITE => VALUE_INFINITE,
             s if flip_previous => -s,
@@ -2074,7 +1984,7 @@ impl<P: EngineSink> Engine<P> {
                 time_us: time_opt.unwrap_or(0) as i64,
                 inc_us: inc_opt.unwrap_or(0) as i64,
                 byoyomi_us: limits.byoyomi.unwrap_or(0) as i64,
-                ply: self.pos.ply() as i32,
+                ply: self.pos().ply() as i32,
                 start_time: now,
             });
             tm.set_credit(credit_ms);
@@ -2174,7 +2084,13 @@ impl<P: EngineSink> Engine<P> {
             .take()
             .expect("session collection buffers present when idle");
         let sink = self.sink.clone();
-        let pos = self.pos.clone();
+        // The position itself is lent, as the histories are, rather than
+        // copied: a copy is as long as the game's history, and the search only
+        // reads it. The join hands it back.
+        let pos = self
+            .pos
+            .take()
+            .expect("the position is the engine's while idle");
 
         // Book state for this `go`: the loaded book, the `USI_OwnBook` gate and
         // a fresh seed. The selection settings are [`BOOK_CONFIG`] and travel
@@ -3733,6 +3649,9 @@ struct CoordinatorJob<P: EngineSink> {
 /// time-management carry-forward, whose third element is `None` for a
 /// short-circuited `go`.
 struct CoordinatedOutcome {
+    /// The position the job was handed, unchanged, on its way back to the
+    /// engine.
+    pos: Position,
     histories: WorkerHistories,
     /// The collection buffers this search filled, on their way back to the
     /// session that lent them.
@@ -3829,6 +3748,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             ReplyMarks::NONE,
         );
         return CoordinatedOutcome {
+            pos,
             histories,
             vote_buffers,
             time_state: skip_search_carry(-MATE_IN_ONE),
@@ -3859,6 +3779,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             .into(),
         );
         return CoordinatedOutcome {
+            pos,
             histories,
             vote_buffers,
             time_state: skip_search_carry(MATE_IN_ONE),
@@ -3908,6 +3829,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             // may leave the book, and a warm table costs nothing.
             let (histories, ponder) = ponder.run(net, histories, &sink, &pos, hit.best);
             return CoordinatedOutcome {
+                pos,
                 histories,
                 vote_buffers,
                 time_state: skip_search_carry(book_value(hit.value)),
@@ -4119,6 +4041,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     };
 
     CoordinatedOutcome {
+        pos,
         histories,
         vote_buffers: VoteBuffers { results, votes },
         time_state: Some((
@@ -4137,6 +4060,7 @@ mod tests {
     use super::*;
 
     use crate::serial_session;
+    use yorkie_state::{RepetitionState, parse_usi_move};
 
     /// The output of an engine a test drives directly rather than through a
     /// session: these tests read the engine's state, never what it emitted,
@@ -4175,6 +4099,25 @@ mod tests {
     /// [`serial_session`], since the engine's pool and flags are the process's.
     fn idle_engine() -> Engine<QuietSink> {
         Engine::new(QuietSink)
+    }
+
+    /// The moves `line` spells, in USI form, from `start`: each legal where it
+    /// is played, as the CSA client hands the engine a game's moves.
+    fn moves_from(start: &Position, line: &str) -> Vec<Move> {
+        let mut pos = start.clone();
+        line.split_whitespace()
+            .map(|text| {
+                let m = parse_usi_move(text.as_bytes(), &pos).expect("a legal move");
+                pos.do_move(m);
+                m
+            })
+            .collect()
+    }
+
+    /// Follow a game from the initial position whose moves `line` spells.
+    fn set_startpos_game(engine: &mut Engine<QuietSink>, line: &str) {
+        let start = Position::startpos();
+        engine.set_game(&start, &moves_from(&start, line));
     }
 
     /// `n` plies of both kings stepping forward and back from the initial
@@ -4414,13 +4357,13 @@ mod tests {
         (0..len).map(|i| unsafe { GAME_PATH[i] }).collect()
     }
 
-    /// The game path is every position the last `position` command passed
-    /// through, the current one last; a session with no `position` has the
-    /// initial position alone. The commands of a whole game are recorded in
-    /// the room reserved when the book was loaded.
+    /// The game path is every position of the game followed, the current one
+    /// last, whether the moves came with the game's start or after it; a
+    /// session that has followed no game has the initial position alone. A
+    /// whole game is recorded in the room reserved when the book was loaded.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn the_game_path_follows_the_position_command() {
+    fn the_game_path_follows_the_game() {
         let _session = serial_session();
         let mut engine = idle_engine();
         engine.yorkie_books = Some((
@@ -4430,29 +4373,21 @@ mod tests {
         engine.reserve_game_path();
         assert_eq!(game_path(&engine), vec![sfen_pack(&Position::startpos())]);
 
-        engine
-            .set_position(PositionSfen::StartPos, b"7g7f 3c3d")
-            .expect("both moves are legal");
+        set_startpos_game(&mut engine, "7g7f 3c3d");
         let path = game_path(&engine);
         assert_eq!(path.len(), 3);
         assert_eq!(path[0], sfen_pack(&Position::startpos()));
-        assert_eq!(path[2], sfen_pack(&engine.pos));
+        assert_eq!(path[2], sfen_pack(engine.pos()));
 
-        assert_eq!(
-            engine
-                .set_position(PositionSfen::StartPos, b"7g7f 9z9z")
-                .err(),
-            Some(PositionRefusal::IllegalMove(b"9z9z")),
-        );
-        assert_eq!(
-            game_path(&engine),
-            path,
-            "a refused command records nothing"
-        );
+        let next = moves_from(engine.pos(), "2g2f 8c8d");
+        engine.play_moves(&next);
+        let longer = game_path(&engine);
+        assert_eq!(longer.len(), 5);
+        assert_eq!(longer[..3], path[..]);
+        assert_eq!(longer[4], sfen_pack(engine.pos()));
+        assert_eq!(engine.moves_played(), 4);
 
-        for retained in [&engine.last_position, &engine.pending_position] {
-            assert_eq!(retained.path.capacity(), GAME_PATH_CAPACITY);
-        }
+        assert_eq!(engine.game_path.capacity(), GAME_PATH_CAPACITY);
     }
 
     /// A game path of `moves` moves of the four-move preamble's king shuffle
@@ -4520,14 +4455,10 @@ mod tests {
         ));
         engine.reserve_game_path();
         engine.set_yorkie_book_path_skip_moves(4);
-        engine
-            .set_position(PositionSfen::StartPos, b"5i5h 5a5b 5h5i 5b5a 7g7f 3c3d")
-            .expect("every move is legal");
+        set_startpos_game(&mut engine, "5i5h 5a5b 5h5i 5b5a 7g7f 3c3d");
         assert_eq!(game_path(&engine), path_of(6)[4..].to_vec());
-        engine
-            .set_position(PositionSfen::StartPos, b"5i5h 5a5b")
-            .expect("both moves are legal");
-        assert_eq!(game_path(&engine), vec![sfen_pack(&engine.pos)]);
+        set_startpos_game(&mut engine, "5i5h 5a5b");
+        assert_eq!(game_path(&engine), vec![sfen_pack(engine.pos())]);
     }
 
     /// Without a yorkie book nothing is recorded, and no room is taken for it.
@@ -4536,11 +4467,11 @@ mod tests {
     fn no_game_path_is_recorded_without_a_yorkie_book() {
         let _session = serial_session();
         let mut engine = idle_engine();
-        engine
-            .set_position(PositionSfen::StartPos, b"7g7f 3c3d")
-            .expect("both moves are legal");
-        assert!(engine.last_position.path.is_empty());
-        assert_eq!(engine.last_position.path.capacity(), 0);
+        set_startpos_game(&mut engine, "7g7f 3c3d");
+        let next = moves_from(engine.pos(), "2g2f");
+        engine.play_moves(&next);
+        assert!(engine.game_path.is_empty());
+        assert_eq!(engine.game_path.capacity(), 0);
     }
 
     /// A record of a 2000 ms search past `7g7f` whose main worker spent 300 of
@@ -4597,9 +4528,9 @@ mod tests {
         assert_eq!(moved_out.spent_on(reply), SPENT_ON_3C3D);
     }
 
-    /// Only the root plus one reply is credited, a refused command leaves the
-    /// standing position's credit, and a new game discards what the last one
-    /// left.
+    /// Only the root plus one reply is credited, whether the reply came with
+    /// the game's start or after it; no new move leaves the credit the
+    /// position had, and a new game discards what the last one left.
     #[cfg_attr(miri, ignore)]
     #[test]
     fn only_the_root_plus_one_reply_is_credited() {
@@ -4608,78 +4539,64 @@ mod tests {
         engine.ponder_record = Some(record_past_7g7f());
 
         for (moves, pondered) in [
-            (&b"7g7f 3c3d"[..], SPENT_ON_3C3D),
-            (b"7g7f 8c8d", 0),
-            (b"7g7f", 0),
-            (b"7g7f 3c3d 2g2f", 0),
-            (b"2g2f 3c3d", 0),
-            (b"7g7f 3c3d", SPENT_ON_3C3D),
+            ("7g7f 3c3d", SPENT_ON_3C3D),
+            ("7g7f 8c8d", 0),
+            ("7g7f", 0),
+            ("7g7f 3c3d 2g2f", 0),
+            ("2g2f 3c3d", 0),
+            ("7g7f 3c3d", SPENT_ON_3C3D),
         ] {
-            engine
-                .set_position(PositionSfen::StartPos, moves)
-                .expect("legal moves");
-            assert_eq!(
-                engine.pondered_ms,
-                pondered,
-                "position startpos moves {}",
-                String::from_utf8_lossy(moves)
-            );
+            set_startpos_game(&mut engine, moves);
+            assert_eq!(engine.pondered_ms, pondered, "a game of {moves}");
         }
 
-        let _ = engine.set_position(PositionSfen::StartPos, b"7g7f 9z9z");
-        assert_eq!(engine.pondered_ms, SPENT_ON_3C3D);
+        set_startpos_game(&mut engine, "7g7f");
+        assert_eq!(engine.pondered_ms, 0);
+        let reply = moves_from(engine.pos(), "3c3d");
+        engine.play_moves(&reply);
+        assert_eq!(engine.pondered_ms, SPENT_ON_3C3D, "the reply played after");
+        engine.play_moves(&[]);
+        assert_eq!(engine.pondered_ms, SPENT_ON_3C3D, "no new move");
 
         engine.new_game().expect("a new game starts");
         assert!(engine.ponder_record.is_none());
         assert_eq!(engine.pondered_ms, 0);
-        engine
-            .set_position(PositionSfen::StartPos, b"7g7f 3c3d")
-            .expect("legal moves");
+        set_startpos_game(&mut engine, "7g7f 3c3d");
         assert_eq!(
             engine.pondered_ms, 0,
             "the last game's search counts for nothing"
         );
     }
 
-    /// What a refused command must leave behind, read off the engine itself: the
-    /// position of the last accepted one, and that command still retained in the
-    /// buffers the next one is replayed into.
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn a_refused_position_leaves_the_accepted_one_in_place() {
-        let _session = serial_session();
-        let mut engine = idle_engine();
-        engine
-            .set_position(PositionSfen::StartPos, b"7g7f 3c3d")
-            .expect("both moves are legal");
-        let accepted_ply = engine.pos.ply();
-
-        let past_the_bound = king_shuffle(MAX_POSITION_MOVES + 1);
-        for refused in [
-            &b"7g7f 1a1b"[..],         // an illegal move mid-list
-            past_the_bound.as_bytes(), // past the bound
-        ] {
-            let _ = engine.set_position(PositionSfen::StartPos, refused);
-            assert_eq!(engine.pos.ply(), accepted_ply);
-            assert_eq!(engine.last_position.moves.len(), 2);
-        }
-
-        // A malformed SFEN is refused before any move is looked at.
-        let _ = engine.set_position(PositionSfen::Sfen([b"not-a-board", b"b", b"-", b"1"]), b"");
-        assert_eq!(engine.pos.ply(), accepted_ply);
-        assert_eq!(engine.last_position.moves.len(), 2);
+    /// What the engine holds of a game: the position with its history, what
+    /// repetition detection makes of it, how many moves it has played, and
+    /// the packed game path.
+    fn followed(
+        engine: &Engine<QuietSink>,
+    ) -> (
+        String,
+        RepetitionState,
+        RepetitionState,
+        usize,
+        Vec<PackedSfen>,
+    ) {
+        (
+            format!("{:?}", engine.pos()),
+            engine.pos().game_repetition(),
+            engine.pos().is_repetition(),
+            engine.moves_played(),
+            engine.game_path.clone(),
+        )
     }
 
-    /// A position without one king a side, or with more or fewer of a kind
-    /// than one set holds, is refused where it enters, before anything is
-    /// packed: with a
-    /// yorkie book loaded the command's every position would be, and the
-    /// accepted position, its game path and its retained command stay as they
-    /// were.
+    /// A game followed move by move — its start, then each move as the
+    /// engine owes a reply — leaves the engine holding what the same game
+    /// handed whole does: the same position and history, the same repetition
+    /// verdicts and the same game path. A start other than the initial
+    /// position is followed the same way.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_position_the_engine_cannot_play_is_refused_where_it_enters() {
-        use yorkie_state::{Color, PieceKind};
+    fn a_game_followed_move_by_move_is_the_game_given_whole() {
         let _session = serial_session();
         let mut engine = idle_engine();
         engine.yorkie_books = Some((
@@ -4687,111 +4604,55 @@ mod tests {
             Vec::leak(vec![empty_yorkie_book()]),
         ));
         engine.reserve_game_path();
-        engine
-            .set_position(PositionSfen::StartPos, b"7g7f 3c3d")
-            .expect("both moves are legal");
-        let accepted = game_path(&engine);
-
-        for (board, hands, refusal) in [
-            (
-                &b"9/9/9/9/9/9/9/9/4K4"[..],
-                &b"-"[..],
-                SfenError::MissingKing(Color::White),
-            ),
-            (
-                b"4k4/9/9/9/9/9/9/9/9",
-                b"-",
-                SfenError::MissingKing(Color::Black),
-            ),
-            (
-                b"9/9/9/9/9/9/9/9/9",
-                b"-",
-                SfenError::MissingKing(Color::Black),
-            ),
-            (
-                b"4k4/9/9/9/9/9/9/9/3KK4",
-                b"-",
-                SfenError::ExtraKing(Color::Black),
-            ),
-            (
-                b"4k4/9/ppppppppp/9/9/9/PPPPPPPPP/9/4K4",
-                b"P",
-                SfenError::TooManyPieces(PieceKind::Pawn),
-            ),
-            (
-                b"4k4/9/9/9/9/9/9/9/4K4",
-                b"2Rr2B4G4S4N4L18P",
-                SfenError::TooManyPieces(PieceKind::Rook),
-            ),
-            (
-                b"4k4/9/9/9/9/9/9/9/4K4",
-                b"RBr",
-                SfenError::MissingPieces(PieceKind::Pawn),
-            ),
-            (
-                b"lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL",
-                b"-",
-                SfenError::MissingPieces(PieceKind::Rook),
-            ),
-        ] {
-            assert_eq!(
-                engine
-                    .set_position(PositionSfen::Sfen([board, b"b", hands, b"1"]), b"")
-                    .err(),
-                Some(PositionRefusal::Sfen(refusal)),
-                "{}",
-                String::from_utf8_lossy(board)
-            );
-            assert_eq!(engine.pos.ply(), 3);
-            assert_eq!(engine.last_position.moves.len(), 2);
-            assert_eq!(game_path(&engine), accepted);
+        // The initial position with a pawn each moved, so that the start is
+        // not the initial one, and a king shuffle on it that repeats.
+        let mut other = Position::startpos();
+        for m in moves_from(&other, "7g7f 3c3d") {
+            other.do_move(m);
         }
+        let other = yorkie_state::parse_sfen(&{
+            let mut buf = yorkie_state::SfenBuf::new();
+            yorkie_state::format_sfen(&other, &mut buf).to_vec()
+        })
+        .expect("a valid sfen");
+        for start in [Position::startpos(), other] {
+            let line = format!("2g2f 8c8d {}", king_shuffle(13));
+            let moves = moves_from(&start, &line);
+            engine.set_game(&start, &moves);
+            let whole = followed(&engine);
+            assert_eq!(whole.3, moves.len());
+            assert_eq!(whole.4.len(), moves.len() + 1);
 
-        // One king a side and the rest of the set in the hands is a position
-        // like any other.
-        engine
-            .set_position(
-                PositionSfen::Sfen([
-                    b"4k4/9/9/9/9/9/9/9/4K4",
-                    b"b",
-                    b"RB2G2S2N2L9Prb2g2s2n2l9p",
-                    b"1",
-                ]),
-                b"5i5h",
-            )
-            .expect("one king a side and the whole set");
-        assert_eq!(game_path(&engine).len(), 2);
+            // The first move with the start, then two at a time, the way the
+            // client hands over its own move and the reply.
+            engine.set_game(&start, &moves[..1]);
+            let mut at = 1;
+            while at < moves.len() {
+                let to = (at + 2).min(moves.len());
+                engine.play_moves(&moves[at..to]);
+                at = to;
+            }
+            assert_eq!(followed(&engine), whole);
+        }
     }
 
-    /// A game's position commands are written into the buffers the engine was
-    /// built with: whatever the game's length, none of them is regrown, which is
-    /// what keeps the command path away from the allocator.
+    /// One king a side and the rest of the set in the hands is a game's start
+    /// like any other.
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn a_games_position_commands_reuse_the_buffers() {
+    fn a_start_with_the_set_in_the_hands_is_followed_like_any_other() {
         let _session = serial_session();
         let mut engine = idle_engine();
-        let sfen: [&[u8]; 4] = [
-            b"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL",
-            b"b",
-            b"-",
-            b"1",
-        ];
-        for plies in 0..64 {
-            let moves = king_shuffle(plies);
-            engine
-                .set_position(PositionSfen::StartPos, moves.as_bytes())
-                .expect("a king shuffle is legal");
-            engine
-                .set_position(PositionSfen::Sfen(sfen), moves.as_bytes())
-                .expect("a king shuffle is legal");
-        }
-        assert_eq!(engine.last_position.moves.len(), 63);
-        for retained in [&engine.last_position, &engine.pending_position] {
-            assert_eq!(retained.moves.capacity(), MAX_POSITION_MOVES);
-            assert_eq!(retained.sfen.capacity(), SFEN_CAPACITY);
-        }
-        assert_eq!(engine.legal_buf.capacity(), MAX_LEGAL_MOVES);
+        engine.yorkie_books = Some((
+            vec![PathBuf::from("book.ykb")],
+            Vec::leak(vec![empty_yorkie_book()]),
+        ));
+        engine.reserve_game_path();
+        let start =
+            yorkie_state::parse_game_sfen(b"4k4/9/9/9/9/9/9/9/4K4 b RB2G2S2N2L9Prb2g2s2n2l9p 1")
+                .expect("one king a side and the whole set");
+        engine.set_game(&start, &moves_from(&start, "5i5h"));
+        assert_eq!(game_path(&engine).len(), 2);
     }
 
     // -- the compiled layout, and the machine it is held against ---------
@@ -5371,7 +5232,9 @@ mod tests {
         // A synthetic short-circuited search that "ran" at ply 20 and hands back
         // the book / declaration / resign carry, and the coordinator's bundle.
         let histories = engine.histories.take().expect("the engine is idle");
+        let pos = engine.pos.take().expect("the engine is idle");
         let handle = std::thread::spawn(move || SearchState {
+            pos,
             histories,
             time_state: skip_search_carry(MATE_IN_ONE),
             vote_buffers: VoteBuffers::for_pool(1),
@@ -5420,7 +5283,9 @@ mod tests {
         engine.previous_time_reduction = 0.42;
 
         let histories = engine.histories.take().expect("the engine is idle");
+        let pos = engine.pos.take().expect("the engine is idle");
         let handle = std::thread::spawn(move || SearchState {
+            pos,
             histories,
             time_state: Some((10, 20, Some(1.25))),
             vote_buffers: VoteBuffers::for_pool(1),

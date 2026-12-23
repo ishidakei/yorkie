@@ -76,3 +76,20 @@ fn run(message: &mut TextWriter<'_>) -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tournament build holds a binary to being the CSA client by this
+    /// text in the usage it prints for an argument, so the text is the
+    /// usage's, word for word.
+    #[test]
+    fn the_usage_line_names_the_client() {
+        let line = std::str::from_utf8(USAGE_LINE).expect("ASCII");
+        assert!(
+            line.contains("# connect to the CSA server and play"),
+            "{line}"
+        );
+    }
+}

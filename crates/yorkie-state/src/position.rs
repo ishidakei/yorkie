@@ -17,6 +17,51 @@ const HAND_KINDS: [PieceKind; 7] = [
     PieceKind::Rook,
 ];
 
+/// The square of `file` and `rank`, both counted from zero (file 0 is the
+/// one-file, rank 0 the top rank, White's back rank).
+const fn square(file: u8, rank: u8) -> Square {
+    match Square::new(file, rank) {
+        Some(sq) => sq,
+        None => panic!("a square of the board"),
+    }
+}
+
+/// The back rank of either side, from file 0 to file 8.
+const BACK_RANK: [PieceKind; 9] = [
+    PieceKind::Lance,
+    PieceKind::Knight,
+    PieceKind::Silver,
+    PieceKind::Gold,
+    PieceKind::King,
+    PieceKind::Gold,
+    PieceKind::Silver,
+    PieceKind::Knight,
+    PieceKind::Lance,
+];
+
+/// Every piece of the initial position and its square, worked out when the
+/// binary is built: both back ranks, both pawn ranks, and each side's rook
+/// and bishop.
+const STARTPOS_PIECES: [(Square, Piece); 40] = {
+    let mut pieces = [(square(0, 0), Piece::new(PieceKind::Pawn, Color::Black)); 40];
+    let mut i = 0;
+    let mut file = 0;
+    while file < 9 {
+        let back = BACK_RANK[file as usize];
+        pieces[i] = (square(file, 0), Piece::new(back, Color::White));
+        pieces[i + 1] = (square(file, 2), Piece::new(PieceKind::Pawn, Color::White));
+        pieces[i + 2] = (square(file, 6), Piece::new(PieceKind::Pawn, Color::Black));
+        pieces[i + 3] = (square(file, 8), Piece::new(back, Color::Black));
+        i += 4;
+        file += 1;
+    }
+    pieces[36] = (square(7, 1), Piece::new(PieceKind::Rook, Color::White));
+    pieces[37] = (square(1, 1), Piece::new(PieceKind::Bishop, Color::White));
+    pieces[38] = (square(7, 7), Piece::new(PieceKind::Bishop, Color::Black));
+    pieces[39] = (square(1, 7), Piece::new(PieceKind::Rook, Color::Black));
+    pieces
+};
+
 /// Maximum look-back, in plies, of the search's repetition walk
 /// (`MAX_REPETITION_PLY`, the reference's tournament-build window). Searching
 /// further back is rarely productive and measurably slows the engine, so the
@@ -61,6 +106,12 @@ impl<T> PlyStack<T> {
         self.0.pop()
     }
 
+    /// Room for `additional` more pushes on top of the headroom a search below
+    /// the last of them needs.
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional + SEARCH_PLY_HEADROOM);
+    }
+
     /// Empty the stack, keeping every slot it has reserved.
     fn clear(&mut self) {
         self.0.clear();
@@ -82,11 +133,26 @@ impl<T> Default for PlyStack<T> {
     }
 }
 
-impl<T: Clone> Clone for PlyStack<T> {
-    fn clone(&self) -> Self {
-        let mut items = Vec::with_capacity(self.0.len() + SEARCH_PLY_HEADROOM);
+impl<T: Clone> PlyStack<T> {
+    /// A copy with room for `additional` more pushes on top of the headroom,
+    /// allocated once.
+    fn clone_reserving(&self, additional: usize) -> Self {
+        let mut items = Vec::with_capacity(self.0.len() + additional + SEARCH_PLY_HEADROOM);
         items.extend(self.0.iter().cloned());
         Self(items)
+    }
+}
+
+impl<T: Clone> Clone for PlyStack<T> {
+    fn clone(&self) -> Self {
+        self.clone_reserving(0)
+    }
+
+    /// Copy `source` into the slots this stack already holds, growing it only
+    /// where `source` leaves less than the headroom spare.
+    fn clone_from(&mut self, source: &Self) {
+        self.0.clone_from(&source.0);
+        self.0.reserve(SEARCH_PLY_HEADROOM);
     }
 }
 
@@ -204,7 +270,7 @@ pub(crate) struct StateInfo {
 const _: () = assert!(size_of::<StateInfo>() == 32);
 const _: () = assert!(size_of::<StateInfo>().is_multiple_of(16));
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Position {
     board: Board,
     hands: [Hand; Color::COUNT],
@@ -252,6 +318,32 @@ pub struct Position {
 // fifteen bytes past those are the alignment the board imposes.
 const _: () = assert!(size_of::<Position>() == 1040);
 const _: () = assert!(align_of::<Position>() == align_of::<Board>());
+
+/// `clone_from` copies into the stacks the position already holds, so a
+/// position reserved for a whole game keeps that room when another game's
+/// start is copied into it; a derived `clone_from` would drop both stacks and
+/// allocate them afresh.
+impl Clone for Position {
+    fn clone(&self) -> Self {
+        self.clone_reserving(0)
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.board = source.board;
+        self.hands = source.hands;
+        self.side_to_move = source.side_to_move;
+        self.ply = source.ply;
+        self.history.clone_from(&source.history);
+        self.root.clone_from(&source.root);
+        self.board_key = source.board_key;
+        self.hand_key = source.hand_key;
+        self.pawn_key = source.pawn_key;
+        self.minor_piece_key = source.minor_piece_key;
+        self.non_pawn_key = source.non_pawn_key;
+        self.check_info = source.check_info;
+        self.check_info_stack.clone_from(&source.check_info_stack);
+    }
+}
 
 /// Structural equality over the primary state alone. The keys are a derived
 /// cache, so a position built by the direct setters — which leave it stale until
@@ -318,16 +410,53 @@ impl Position {
         );
     }
 
+    /// The initial game position, built square by square: no text is read to
+    /// build it.
     pub fn startpos() -> Self {
-        crate::sfen::parse_sfen(crate::sfen::STARTPOS_SFEN)
-            .expect("STARTPOS_SFEN is a hard-coded valid sfen")
+        let mut pos = Self::empty();
+        pos.reset_startpos();
+        pos
     }
 
     /// Become the initial game position again, keeping the per-move stacks'
     /// room the way `reset_empty` does.
     pub fn reset_startpos(&mut self) {
-        crate::sfen::parse_sfen_into(self, crate::sfen::STARTPOS_SFEN)
-            .expect("STARTPOS_SFEN is a hard-coded valid sfen");
+        self.reset_empty();
+        {
+            let mut board = self.board_mut();
+            for (sq, piece) in STARTPOS_PIECES {
+                board.set(sq, Some(piece));
+            }
+        }
+        self.refresh_keys();
+    }
+
+    /// A copy of this position with room for `moves` more moves of the game
+    /// and a search below the last of them, each stack allocated once.
+    pub fn clone_reserving(&self, moves: usize) -> Self {
+        Self {
+            board: self.board,
+            hands: self.hands,
+            side_to_move: self.side_to_move,
+            ply: self.ply,
+            history: self.history.clone_reserving(moves),
+            root: self.root.clone(),
+            board_key: self.board_key,
+            hand_key: self.hand_key,
+            pawn_key: self.pawn_key,
+            minor_piece_key: self.minor_piece_key,
+            non_pawn_key: self.non_pawn_key,
+            check_info: self.check_info,
+            check_info_stack: self.check_info_stack.clone_reserving(moves),
+        }
+    }
+
+    /// Make room for `moves` more moves of the game, and a search below the
+    /// last of them, so that a game played move by move to that length grows
+    /// neither per-move stack.
+    pub fn reserve_moves(&mut self, moves: usize) {
+        self.history.reserve(moves);
+        self.check_info_stack.reserve(moves);
     }
 
     pub const fn board(&self) -> &Board {
@@ -1651,6 +1780,41 @@ mod tests {
         assert_eq!(work.history.len(), SEARCH_PLY_HEADROOM);
         assert!(work.history.spare() >= SEARCH_PLY_HEADROOM);
         assert!(work.check_info_stack.spare() >= SEARCH_PLY_HEADROOM);
+    }
+
+    /// The initial position built square by square is the one its SFEN spells,
+    /// down to the keys and the check info.
+    #[test]
+    fn the_initial_position_is_the_one_its_sfen_spells() {
+        let parsed = crate::sfen::parse_sfen(crate::sfen::STARTPOS_SFEN).expect("a valid sfen");
+        let built = Position::startpos();
+        assert_eq!(format!("{built:?}"), format!("{parsed:?}"));
+        assert_eq!(built.key(), parsed.key());
+    }
+
+    /// A position reserved for a long game and then given another game's
+    /// start keeps the room it was reserved, and becomes that start down to
+    /// the derived caches.
+    #[test]
+    fn a_start_copied_in_keeps_the_room_reserved() {
+        let mut held = Position::startpos();
+        held.reserve_moves(1000);
+        let room = held.history.spare();
+        let checks = held.check_info_stack.spare();
+        let mut start = Position::startpos();
+        for usi in [b"7g7f", b"3c3d"] {
+            let m = crate::move_::parse_usi_move(usi, &start).expect("a legal move");
+            start.do_move(m);
+        }
+        held.clone_from(&start);
+        assert_eq!(format!("{held:?}"), format!("{start:?}"));
+        assert_eq!(held.history.spare(), room - 2);
+        assert_eq!(held.check_info_stack.spare(), checks - 2);
+
+        let copy = start.clone_reserving(1000);
+        assert_eq!(format!("{copy:?}"), format!("{start:?}"));
+        assert_eq!(copy.history.spare(), 1000 + SEARCH_PLY_HEADROOM);
+        assert_eq!(copy.check_info_stack.spare(), 1000 + SEARCH_PLY_HEADROOM);
     }
 
     /// Every field, not only the ones [`PartialEq`] compares: a reset position

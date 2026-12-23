@@ -14,7 +14,7 @@ use std::path::PathBuf;
 mod text_str;
 
 use serde::Deserialize;
-use yorkie::perft::perft;
+use yorkie_state::perft::perft;
 
 use text_str::{parse_sfen, parse_usi_move};
 

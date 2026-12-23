@@ -255,3 +255,27 @@ fn the_client_refuses_to_start_without_its_settings() {
     assert!(stderr.contains("usage:"), "stderr:\n{stderr}");
     assert!(stderr.contains("YORKIE_CSA_PORT"), "stderr:\n{stderr}");
 }
+
+/// The binary takes no arguments: one is refused, named, with the client's
+/// usage line, and status 2, before any setting is read.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn an_argument_is_refused_with_the_usage() {
+    for arg in ["perft", "--help"] {
+        let out = bare_client()
+            .arg(arg)
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run the binary");
+        let stderr = String::from_utf8(out.stderr).expect("utf-8 stderr");
+        assert_eq!(out.status.code(), Some(2), "{arg}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unknown subcommand `{arg}`")),
+            "{arg}: {stderr}"
+        );
+        assert!(
+            stderr.contains("connect to the CSA server and play"),
+            "{arg}: {stderr}"
+        );
+    }
+}

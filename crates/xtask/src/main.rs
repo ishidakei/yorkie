@@ -10,6 +10,7 @@ use yorkie_state::{Position, parse_game_sfen, parse_usi_move};
 
 #[cfg(feature = "eval-file")]
 mod eval_file;
+mod perft;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,6 +33,10 @@ enum Command {
     BuildReference(BuildReferenceArgs),
     /// Capture perft node counts from the reference binary into a JSON fixture.
     CapturePerft(CapturePerftArgs),
+    /// Count the leaves of the legal move tree from a position to a depth:
+    /// `perft startpos <depth>`, `perft sfen <SFEN> <depth>`, or
+    /// `perft sfen <SFEN> moves <m1> ... <depth>`.
+    Perft(perft::PerftArgs),
     /// Capture the static NNUE evaluation for a position into a JSON fixture.
     CaptureEval(CaptureEvalArgs),
     /// Capture a fixed-depth search result from the reference binary into a JSON fixture.
@@ -215,6 +220,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Perft(args) => perft::run(&args),
         Command::CaptureEval(args) => match capture_eval(&args) {
             Ok(path) => {
                 println!("eval fixture: {}", path.display());
