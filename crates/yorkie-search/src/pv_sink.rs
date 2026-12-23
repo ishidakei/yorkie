@@ -4,13 +4,11 @@
 //! The engine is a client of the CSA server protocol, so it has one place for
 //! those lines, and [`PvSink`] is that one concrete type; the search calls it
 //! directly, with no trait object and no type parameter. It writes each line as
-//! a note to the client's log (the `csa_log` module); in a game whose summary
-//! asks for the search to be reported, it also sends the line to the server at
-//! once (the `csa_wire` module). It keeps the last first line (`multipv 1`) it
-//! was handed, which is what the client composes the comment on its move from.
+//! a note to the client's log (the `csa_log` module), and keeps the last first
+//! line (`multipv 1`) it was handed, which is what the client composes the
+//! comment on its move from.
 //!
-//! The line is a USI `info` line, rendered by [`write_pv_info`]: the form a
-//! USI host reads, which is what a server that asks for the report relays.
+//! The line is a USI `info` line, rendered by [`write_pv_info`].
 //!
 //! Only the main worker is handed a sink, through
 //! [`QSearch::run_worker_with_pv`](crate::qsearch::QSearch::run_worker_with_pv),
@@ -24,7 +22,6 @@ use yorkie_state::{MAX_USI_MOVE_LEN, Move, TextWriter, write_usi_move};
 use yorkie_storage::Value;
 
 use crate::csa_log::LOG;
-use crate::csa_wire::WIRE;
 use crate::qsearch::{PAWN_VALUE, PvBound, PvInfo, VALUE_MATE, VALUE_MATE_FLAT};
 
 /// Room a PV or book `info` body is composed in: the fixed fields, then a
@@ -45,8 +42,7 @@ pub struct PvSink {
 }
 
 impl PvSink {
-    /// Log one PV line, send it to the server when the game asks for its
-    /// search to be reported, and keep it when it is the first line.
+    /// Log one PV line, and keep it when it is the first line.
     pub(crate) fn emit(&mut self, info: &PvInfo) {
         if info.multipv == 1 {
             let (score, pv) = self.first_line.get_or_insert_with(|| (0, Vec::new()));
@@ -58,8 +54,6 @@ impl PvSink {
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
-        // The server waits on it; the log can wait for the server.
-        WIRE.report(&bytes[..len]);
         LOG.notes(&bytes[..len]);
     }
 

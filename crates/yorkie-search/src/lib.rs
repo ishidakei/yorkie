@@ -20,8 +20,7 @@ pub mod channels;
 mod config;
 // The CSA client's log, which the main worker's PV lines are written to.
 pub mod csa_log;
-// The CSA client's connection, which the main worker's PV lines are sent over
-// in a game that asks for its search to be reported.
+// The CSA client's connection, beside its log.
 pub mod csa_wire;
 // Parallel workers putting off a move another worker is searching: only a
 // build that asks for it, through the config or the feature.

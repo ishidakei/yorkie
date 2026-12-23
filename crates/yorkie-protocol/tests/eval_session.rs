@@ -13,8 +13,8 @@
 //! with more is deliberately not reproducible move-for-move.
 //!
 //! Gated on `verbose2`: these games carry a depth limit, which a build without
-//! that feature refuses, and the search-report assertions read the
-//! `info depth …` lines, which only a `verbose2` build reports.
+//! that feature refuses, and the assertions on the search read the
+//! `info depth …` lines, which only a `verbose2` build writes to its log.
 //!
 //! A process runs one client — the client's log takes one file for the rest
 //! of the process — so each test runs in a process of its own

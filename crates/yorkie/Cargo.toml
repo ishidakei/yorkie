@@ -28,14 +28,12 @@ yorkie-eval = { path = "../yorkie-eval" }
 # Re-exports of the Protocol- and Storage-layer features, so a build of this
 # binary can reach them. All are off by default: the tournament binary sends its
 # move and nothing else, and the only notes its log carries beyond the protocol
-# lines are the initialisation-phase ones, which no feature gates. The bridge
-# needs at least `verbose1` for the search report, and `verbose2` for the search
-# limits `go nodes`, `go depth` and `bench` are played under; a measurement
-# build that reads `nodes` / `nps` back wants `verbose3`. `dupstats` adds the
-# counts of how parallel search workers repeat each other's work to the
-# statistics line, and with `verbose3` reports each search's breakdown to a
-# server that asks for the search; it slows the search, so a build measuring time
-# to depth leaves it off.
+# lines are the initialisation-phase ones, which no feature gates. The USI bridge
+# drives every build; `verbose2` adds the comment on each move it turns into an
+# `info` line, and the search limits `go nodes`, `go depth` and `bench` are
+# played under. `dupstats` adds the counts of how parallel search workers repeat
+# each other's work to the statistics line; it slows the search, so a build
+# measuring time to depth leaves it off.
 [features]
 dupstats = ["yorkie-protocol/dupstats"]
 verbose1 = ["yorkie-protocol/verbose1"]

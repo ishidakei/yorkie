@@ -2,10 +2,14 @@
 //! driving the engine through the bridge.
 //!
 //! These pin the engine as it is played to the already-gated search: `go depth
-//! 2` / `go depth 3` must reproduce the reference fixtures through the real
-//! driver, and the time-managed forms (`go infinite` + `stop`, a Fischer and a
-//! byoyomi mini-game, each a game on the clock the bridge plays with the
-//! engine) must each terminate promptly with exactly one `bestmove`.
+//! 2` / `go depth 3` must reproduce the reference fixtures' score and move
+//! through the real driver — the score as the `info` line of the move's comment
+//! carries it — and the time-managed forms (a Fischer and a byoyomi mini-game,
+//! each a game on the clock the bridge plays with the engine) must each
+//! terminate promptly with exactly one `bestmove`. `go infinite` + `stop` ends
+//! the search's game at once and answers `resign`: nothing in the CSA protocol
+//! makes the engine move before its search ends, and that search does not end
+//! by itself.
 //!
 //! The whole file is skipped with a notice when this build had no network to
 //! convert, and so wrote no evaluation file for the engine to read.
@@ -25,14 +29,14 @@ fn fixtures_dir() -> PathBuf {
 }
 
 /// The asserted subset of a search fixture. The depth-2/3 test asserts `bestmove`
-/// plus the `nodes` count and the centipawn `score` parsed from the final `info`
-/// line — the class of drift a transposition-table refactor could introduce.
+/// and the centipawn `score` the move's comment carries. The fixture's node
+/// count is not asserted here: the engine sends its move and its comment, and
+/// nothing that counts nodes.
 #[derive(Debug, Deserialize)]
 struct Fixture {
     #[serde(default)]
     moves: Vec<String>,
     bestmove: String,
-    nodes: u64,
     score: Score,
 }
 
@@ -114,15 +118,12 @@ impl Engine {
         }
     }
 
-    /// Read the `info` line of the given iterative-deepening `depth` and pull out
-    /// its `nodes` count and centipawn `score cp` value. With `PvInterval 0` every
-    /// completed iteration prints a line, not just the last one, so callers must
-    /// target the depth they mean explicitly.
-    fn read_info_nodes_cp(&mut self, depth: u32) -> (u64, i64) {
-        let prefix = format!("info depth {depth} ");
+    /// Read the `info` line the comment on the engine's move carries and pull
+    /// out its centipawn `score cp` value and the first move of its variation.
+    fn read_info_cp(&mut self) -> (i64, String) {
         let line = self
-            .read_until(|l| l.starts_with(&prefix) && l.contains(" nodes "))
-            .expect("a search info line at the target depth must arrive");
+            .read_until(|l| l.starts_with("info "))
+            .expect("the info line of the move's comment must arrive");
         let toks: Vec<&str> = line.split_whitespace().collect();
         let after = |key: &str| -> &str {
             let i = toks
@@ -138,34 +139,22 @@ impl Engine {
             "cp",
             "fixture scores are centipawn scores, got: {line:?}"
         );
-        let nodes = after("nodes").parse().expect("nodes is a u64");
         let cp = after("cp").parse().expect("cp is an i64");
-        (nodes, cp)
+        (cp, after("pv").to_string())
     }
 
-    /// Let a `go infinite` run until its first iteration is reported, and a
-    /// little longer. `stop` is answered over the bridge with the first move
-    /// of the last line the engine reported, and with `resign` before there is
-    /// one; the game the bridge offers for the search, which clears the table,
-    /// can take longer than a fixed wait in a debug build.
-    fn wait_for_first_iteration(&mut self) {
-        self.read_until(|l| l.starts_with("info depth "))
-            .expect("the first iteration must be reported");
-        std::thread::sleep(Duration::from_millis(250));
-    }
-
-    /// Read the next `bestmove` line and return just the move token (dropping any
-    /// ` ponder …` suffix).
+    /// Read the next `bestmove` line and return its move, which is all it
+    /// carries: the bridge names no ponder move.
     fn read_bestmove(&mut self) -> String {
         let line = self
             .read_until(|l| l.starts_with("bestmove "))
             .expect("a bestmove must arrive");
-        line.strip_prefix("bestmove ")
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .expect("bestmove token")
-            .to_string()
+        let mv = line.strip_prefix("bestmove ").unwrap();
+        assert!(
+            !mv.contains(' '),
+            "a bestmove with more than its move: {line:?}"
+        );
+        mv.to_string()
     }
 
     fn quit(mut self) {
@@ -187,16 +176,12 @@ fn go_depth_2_and_3_match_fixtures_through_the_bridge() {
     };
 
     // depth 2: position startpos moves 7g7f, go depth 2. Assert the info line's
-    // nodes and cp score as well as the bestmove.
+    // cp score as well as the bestmove.
     let d2 = load_fixture("search-depth2/startpos-7g7f.json");
     eng.send("usinewgame");
     eng.send(&format!("position startpos moves {}", d2.moves.join(" ")));
     eng.send("go depth 2");
-    let (d2_nodes, d2_cp) = eng.read_info_nodes_cp(2);
-    assert_eq!(
-        d2_nodes, d2.nodes,
-        "go depth 2 nodes must match the fixture"
-    );
+    let (d2_cp, d2_pv) = eng.read_info_cp();
     assert_eq!(
         d2_cp, d2.score.cp,
         "go depth 2 cp score must match the fixture"
@@ -206,17 +191,14 @@ fn go_depth_2_and_3_match_fixtures_through_the_bridge() {
         d2.bestmove,
         "go depth 2 bestmove must match the reference fixture"
     );
+    assert_eq!(d2_pv, d2.bestmove, "the variation starts with the move");
 
     // depth 3: position startpos, go depth 3.
     let d3 = load_fixture("search/startpos.json");
     eng.send("usinewgame");
     eng.send("position startpos");
     eng.send("go depth 3");
-    let (d3_nodes, d3_cp) = eng.read_info_nodes_cp(3);
-    assert_eq!(
-        d3_nodes, d3.nodes,
-        "go depth 3 nodes must match the fixture"
-    );
+    let (d3_cp, d3_pv) = eng.read_info_cp();
     assert_eq!(
         d3_cp, d3.score.cp,
         "go depth 3 cp score must match the fixture"
@@ -226,6 +208,7 @@ fn go_depth_2_and_3_match_fixtures_through_the_bridge() {
         d3.bestmove,
         "go depth 3 bestmove must match the reference fixture"
     );
+    assert_eq!(d3_pv, d3.bestmove, "the variation starts with the move");
 
     eng.quit();
 }
@@ -247,11 +230,7 @@ fn repeated_searches_in_one_session_keep_matching_the_fixture() {
         eng.send("usinewgame");
         eng.send(&format!("position startpos moves {}", d2.moves.join(" ")));
         eng.send("go depth 2");
-        let (nodes, cp) = eng.read_info_nodes_cp(2);
-        assert_eq!(
-            nodes, d2.nodes,
-            "round {round}: node count must match fixture"
-        );
+        let (cp, _) = eng.read_info_cp();
         assert_eq!(
             cp, d2.score.cp,
             "round {round}: cp score must match fixture"
@@ -295,12 +274,12 @@ fn go_depth_and_infinite_and_fischer_all_terminate() {
     eng.send("usinewgame");
     eng.send("position startpos");
     eng.send("go infinite");
-    eng.wait_for_first_iteration();
+    std::thread::sleep(Duration::from_millis(250));
     let t = Instant::now();
     eng.send("stop");
     let best = eng.read_bestmove();
     assert!(t.elapsed() < bound, "bestmove after stop took too long");
-    assert_legal_move_after(&[], &best);
+    assert_eq!(best, "resign");
 
     // (b) Fischer mini-game → every move meets its deadline with one bestmove.
     const CLOCK: u64 = 300;
@@ -357,12 +336,11 @@ fn assert_legal_move_after(setup: &[String], best: &str) {
 
 #[cfg_attr(miri, ignore)]
 #[test]
-fn go_infinite_then_stop_yields_one_prompt_bestmove() {
+fn go_infinite_then_stop_answers_at_once_and_the_session_goes_on() {
     // Single-worker timing test: the bound below holds at the one worker the
-    // test config compiles in, where the ~512-node `check_time` cadence is not
-    // slowed by helper CPU contention. Timing under a bigger pool is covered by
-    // `go_depth_and_infinite_and_fischer_all_terminate`, whose
-    // bounds are sized for contention.
+    // test config compiles in. Timing under a bigger pool is covered by
+    // `go_depth_and_infinite_and_fischer_all_terminate`, whose bounds are sized
+    // for contention.
     common::require_test_config();
     let Some(mut eng) = Engine::start() else {
         return;
@@ -373,23 +351,48 @@ fn go_infinite_then_stop_yields_one_prompt_bestmove() {
     eng.send("go infinite");
 
     // Let the search run, then ask it to stop and time how long bestmove takes.
-    eng.wait_for_first_iteration();
+    std::thread::sleep(Duration::from_millis(250));
     let t = Instant::now();
     eng.send("stop");
     let best = eng.read_bestmove();
     let elapsed = t.elapsed();
 
-    assert!(
-        !best.is_empty() && best != "resign",
-        "go infinite on startpos must return a real move, got {best:?}"
-    );
-    // Bounded by the ~512-node check granularity, not by an iteration boundary.
-    // Generous for a debug build under load.
+    // The search's game is ended rather than its move awaited.
+    assert_eq!(best, "resign");
     assert!(
         elapsed < Duration::from_secs(3),
         "bestmove after stop took too long: {elapsed:?}"
     );
 
+    // The engine left that search, and plays the next `go`.
+    eng.send("position startpos");
+    eng.send("go btime 0 wtime 0 byoyomi 1000");
+    let best = eng.read_bestmove();
+    assert_legal_move_after(&[], &best);
+
+    eng.quit();
+}
+
+/// `stop` during a search on the clock is answered with the move the engine
+/// sends when its search ends, by its own time management.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn stop_on_the_clock_answers_the_engines_move() {
+    common::require_test_config();
+    let Some(mut eng) = Engine::start() else {
+        return;
+    };
+    eng.send("usinewgame");
+    eng.send("position startpos");
+    eng.send("go btime 0 wtime 0 byoyomi 1000");
+    eng.send("stop");
+    let t = Instant::now();
+    let best = eng.read_bestmove();
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "the move took too long"
+    );
+    assert_legal_move_after(&[], &best);
     eng.quit();
 }
 

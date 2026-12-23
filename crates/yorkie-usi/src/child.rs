@@ -2,11 +2,12 @@
 //! by.
 //!
 //! The client is told where to connect through its own connection variables,
-//! and nothing else of the operator's client settings reaches it: no log file
-//! (the bridge reads the log from the client's standard error), and no command
-//! run at start-up or after a game, since every search the bridge runs is a
-//! game. It dies with the bridge: the kernel sends it `SIGKILL` when the bridge
-//! goes, however the bridge goes.
+//! and where its log goes: to the bridge's log file when the bridge has one,
+//! and otherwise to the standard error it shares with the bridge. Nothing else
+//! of the operator's client settings reaches it: no command run at start-up or
+//! after a game, since every search the bridge runs is a game. It dies with
+//! the bridge: the kernel sends it `SIGKILL` when the bridge goes, however the
+//! bridge goes.
 
 use std::ffi::OsStr;
 use std::io;
@@ -24,8 +25,9 @@ const HOST_VAR: &str = "YORKIE_CSA_HOST";
 const PORT_VAR: &str = "YORKIE_CSA_PORT";
 const ID_VAR: &str = "YORKIE_CSA_ID";
 const PASSWORD_VAR: &str = "YORKIE_CSA_PASSWORD";
-/// The client settings that are the operator's, not the bridge's.
+/// The client's log file.
 const LOG_VAR: &str = "YORKIE_CSA_LOG";
+/// The client settings that are the operator's, not the bridge's.
 const STARTUP_COMMAND_VAR: &str = "YORKIE_CSA_STARTUP_COMMAND";
 const AFTER_GAME_COMMAND_VAR: &str = "YORKIE_CSA_AFTER_GAME_COMMAND";
 
@@ -38,9 +40,9 @@ pub fn listen() -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
 }
 
-/// Start the client at `path`, pointed at `port`, its standard error a pipe to
-/// the bridge.
-pub fn spawn(path: &Path, port: u16) -> io::Result<Child> {
+/// Start the client at `path`, pointed at `port`, logging to `log` or, with
+/// none, to the bridge's standard error.
+pub fn spawn(path: &Path, port: u16, log: Option<&Path>) -> io::Result<Child> {
     let mut digits = [0u8; 8];
     let mut port_text = TextWriter::new(&mut digits);
     port_text.u64(u64::from(port));
@@ -49,12 +51,15 @@ pub fn spawn(path: &Path, port: u16) -> io::Result<Child> {
         .env(PORT_VAR, OsStr::from_bytes(port_text.as_bytes()))
         .env(ID_VAR, LOGIN_ID)
         .env(PASSWORD_VAR, "bridge")
-        .env_remove(LOG_VAR)
         .env_remove(STARTUP_COMMAND_VAR)
         .env_remove(AFTER_GAME_COMMAND_VAR)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
+    match log {
+        Some(file) => cmd.env(LOG_VAR, file),
+        None => cmd.env_remove(LOG_VAR),
+    };
     // SAFETY: getpid is async-signal-safe.
     let parent = unsafe { libc::getpid() };
     // SAFETY: the closure runs in the forked child before `exec` and calls only
@@ -77,6 +82,18 @@ pub fn spawn(path: &Path, port: u16) -> io::Result<Child> {
         });
     }
     cmd.spawn()
+}
+
+/// A descriptor of `child` that `poll` finds readable once it has exited.
+pub fn exit_fd(child: &Child) -> io::Result<OwnedFd> {
+    // SAFETY: a plain system call on the child's own id, which has not been
+    // reaped while `child` is held.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned a new descriptor, which nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
 /// Ask the client to end: between games it logs out and exits.

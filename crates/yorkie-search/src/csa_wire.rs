@@ -2,21 +2,17 @@
 //! from.
 //!
 //! [`Wire`] is used by the session's thread and by the search thread alike: the
-//! session sends its own lines, the search thread its move and, in a game that
-//! asks for it, the lines that report the search as it runs. Every line goes
+//! session sends its own lines, the search thread its move. Every line goes
 //! out whole in one write by the one thread that holds the connection at the
 //! time, so a keep-alive can never land inside a move; the `Wire` type says
 //! how. A move is sent only while one is owed ([`Wire::arm`]): a search stopped
 //! because its game ended still replies, and that reply must not reach a server
 //! that has moved on.
 //!
-//! It lives in this crate rather than beside the client because the search
-//! writes to it too: in a game that asks for its search to be reported, the
-//! main worker sends each PV line over the connection the moment it has it
-//! (the `pv_sink` module). The client's log is here for the same reason.
+//! It lives in this crate beside the client's log (the `csa_log` module),
+//! which the search writes to as well.
 //!
-//! What is sent is logged ([`LOG`]): every line, the password masked, except
-//! the report lines, whose text the log already holds as notes.
+//! What is sent is logged ([`LOG`]): every line, the password masked.
 
 use std::cell::UnsafeCell;
 use std::io::{self, Write};
@@ -30,8 +26,8 @@ use crate::csa_log::{LOG, LOG_LINE_BYTES};
 
 /// The client's connection. A process runs one client, and the client sends to
 /// this wire for as long as the process lives, through every connection it
-/// makes, so the wire is static and each use names it: the client's session,
-/// its engine's reply and the search's PV sink. Its connection is attached and
+/// makes, so the wire is static and each use names it: the client's session
+/// and its engine's reply. Its connection is attached and
 /// detached as the client connects and loses it.
 pub static WIRE: Wire<TcpStream> = Wire::new();
 
@@ -70,37 +66,18 @@ pub const REPLY_TEXT_BYTES: usize = SEND_LINE_BYTES - 1;
 // A sent line, comment included, is logged whole.
 const _: () = assert!(SEND_LINE_BYTES + 64 <= LOG_LINE_BYTES);
 
-/// What starts every report line: a byte no CSA move or command starts with.
-#[cfg(feature = "verbose1")]
-pub const REPORT_PREFIX: u8 = b'\'';
-
-/// Room one report line is composed in: the prefix, the widest line the
-/// search renders, and the line feed.
-#[cfg(feature = "verbose1")]
-const REPORT_LINE_BYTES: usize = LOG_LINE_BYTES;
-
-// A PV line, the widest the search renders, fits a report line whole.
-#[cfg(feature = "verbose2")]
-const _: () = assert!(crate::pv_sink::INFO_BYTES + 64 <= REPORT_LINE_BYTES);
-
 /// [`Wire::state`]: a move is owed, and the next reply the engine gives is sent.
 const OWED: u32 = 1;
 /// [`Wire::state`]: the session's thread holds the connection, to send a
 /// keep-alive.
 const KEEP_ALIVE: u32 = 2;
-/// [`Wire::state`]: the sender of the owed reply, or of a report line, holds
-/// the connection.
+/// [`Wire::state`]: the sender of the owed reply holds the connection.
 const REPLY: u32 = 4;
 /// [`Wire::state`]: the owed reply is in [`Wire::mail`], left there for the
 /// keep-alive's sender to send.
 const MAILED: u32 = 8;
 /// [`Wire::state`]: a write to the connection failed, and it is taken as lost.
 const BROKEN: u32 = 16;
-/// [`Wire::state`]: the game in progress asked for its searches to be
-/// reported.
-#[cfg(feature = "verbose1")]
-const REPORT: u32 = 32;
-
 /// What the thread holding the connection owns.
 struct Conn<W> {
     /// The connection, once there is one.
@@ -177,8 +154,7 @@ enum Sent {
 ///   logs in and out, agrees to or refuses a game and resigns on its own: each
 ///   of those comes after the last search thread was joined, or before the
 ///   next is started — and, while a search thread may exist, only under
-///   `KEEP_ALIVE`. The sender of the owed reply, or of a report line, holds
-///   them under `REPLY`. Either bit is taken by a compare-and-swap that
+///   `KEEP_ALIVE`. The sender of the owed reply holds them under `REPLY`. Either bit is taken by a compare-and-swap that
 ///   succeeds only while neither is set, so at most one thread holds the
 ///   connection.
 /// - The session's thread never waits for the search thread to let go of it. A
@@ -188,10 +164,6 @@ enum Sent {
 ///   thread sends whatever it finds mailed before it clears `KEEP_ALIVE`, and
 ///   the clear is a compare-and-swap that fails while `MAILED` is set, so a
 ///   mailed reply is never left behind.
-/// - A report line that finds `KEEP_ALIVE` set waits for it to clear: every
-///   line the search reports has to arrive, in order, and the keep-alive holds
-///   the connection for one short write. The keep-alive's sender waits for
-///   nothing while it holds it, so the wait ends.
 /// - `mail` is the reply's sender's until it sets `MAILED`, and the session's
 ///   until it clears it; the next reply's sender writes it only after the next
 ///   [`Self::arm`], which the session's thread makes after that clear.
@@ -199,8 +171,7 @@ enum Sent {
 /// Each bit that hands something over is set with a release and read with an
 /// acquire, so what was written before is seen whole.
 pub struct Wire<W> {
-    /// `OWED`, `KEEP_ALIVE`, `REPLY`, `MAILED`, `BROKEN` and, in a build that
-    /// reports, `REPORT`.
+    /// `OWED`, `KEEP_ALIVE`, `REPLY`, `MAILED` and `BROKEN`.
     state: AtomicU32,
     conn: UnsafeCell<Conn<W>>,
     /// A reply left for the keep-alive's sender.
@@ -394,96 +365,6 @@ impl<W: Write> Wire<W> {
             // The keep-alive's sender sends it, and logs it.
             Sent::Mailed => {}
         }
-    }
-
-    /// Whether the game in progress asks for its searches to be reported.
-    #[cfg(feature = "verbose1")]
-    pub fn reporting(&self) -> bool {
-        self.state.load(Ordering::Relaxed) & REPORT != 0
-    }
-
-    /// Report the searches of the game agreed to from now on, or not. The
-    /// session's thread sets it when a game is offered, while no search runs.
-    #[cfg(feature = "verbose1")]
-    pub fn set_reporting(&self, on: bool) {
-        if on {
-            self.state.fetch_or(REPORT, Ordering::Relaxed);
-        } else {
-            self.state.fetch_and(!REPORT, Ordering::Relaxed);
-        }
-    }
-
-    /// Send each line of `text` as a report line, [`REPORT_PREFIX`] first, at
-    /// once — if the game asks for reporting and a move is owed: a line
-    /// produced after the reply, or once the game is over, is not sent. A line
-    /// too long to compose is left out, with a note in the log.
-    #[cfg(feature = "verbose1")]
-    pub fn report(&self, text: &[u8]) {
-        if self.state.load(Ordering::Relaxed) & (OWED | REPORT) != OWED | REPORT {
-            return;
-        }
-        for line in text.split(|&b| b == b'\n') {
-            if !line.is_empty() {
-                self.report_line(line);
-            }
-        }
-    }
-
-    /// One report line, the parts of its text joined.
-    #[cfg(feature = "verbose1")]
-    pub fn report_parts(&self, parts: &[&[u8]]) {
-        if self.state.load(Ordering::Relaxed) & (OWED | REPORT) != OWED | REPORT {
-            return;
-        }
-        let mut bytes = [0u8; REPORT_LINE_BYTES];
-        let mut out = TextWriter::new(&mut bytes);
-        for part in parts {
-            out.bytes(part);
-        }
-        if out.overflowed() {
-            LOG.note(&[b"a report line too long to send was left out"]);
-            return;
-        }
-        let len = out.len();
-        self.report_line(&bytes[..len]);
-    }
-
-    #[cfg(feature = "verbose1")]
-    fn report_line(&self, text: &[u8]) {
-        let mut bytes = [0u8; REPORT_LINE_BYTES];
-        let mut out = TextWriter::new(&mut bytes);
-        out.byte(REPORT_PREFIX).bytes(text).byte(b'\n');
-        if out.overflowed() {
-            LOG.note(&[b"a report line too long to send was left out"]);
-            return;
-        }
-        let len = out.len();
-        let mut seen = self.state.load(Ordering::Acquire);
-        loop {
-            if seen & (OWED | REPORT) != OWED | REPORT {
-                return;
-            }
-            if seen & (KEEP_ALIVE | REPLY) != 0 {
-                std::hint::spin_loop();
-                seen = self.state.load(Ordering::Acquire);
-                continue;
-            }
-            match self.state.compare_exchange(
-                seen,
-                seen | REPLY,
-                Ordering::Acquire,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(now) => seen = now,
-            }
-        }
-        // SAFETY: `REPLY` is held, so the connection is ours.
-        let result = unsafe { (*self.conn.get()).send(&bytes[..len]) };
-        if result.is_err() {
-            self.state.fetch_or(BROKEN, Ordering::Relaxed);
-        }
-        self.state.fetch_and(!REPLY, Ordering::Release);
     }
 
     /// Send a bare line feed if nothing has been sent for `idle`. The session's
@@ -784,96 +665,5 @@ mod tests {
         // A reply the stopped search gives now reaches neither connection.
         w.send_reply(b"%TORYO");
         assert_eq!(sent(&w), b"");
-    }
-
-    /// A report line goes out only in a game that asks for reporting, and only
-    /// while a move is owed; each line of the text is its own line, the prefix
-    /// first, and the reply follows them.
-    #[cfg(feature = "verbose1")]
-    #[test]
-    fn report_lines_go_out_only_while_a_reported_move_is_owed() {
-        let (_turn, w) = wire();
-        #[cfg(not(miri))]
-        let tail = Tail::here();
-        // Not asked for.
-        w.arm();
-        w.report(b"info depth 1 multipv 1 score cp 0 nodes 1 nps 1 hashfull 0 time 1 pv 7g7f\n");
-        w.send_reply(b"+7776FU");
-        assert_eq!(sent(&w), b"+7776FU\n");
-        // Asked for, but no move owed.
-        w.set_reporting(true);
-        assert!(w.reporting());
-        w.report(b"info string stats nodes=1");
-        assert_eq!(sent(&w), b"+7776FU\n");
-        // Asked for, and a move owed.
-        w.arm();
-        w.report(b"info depth 1 multipv 1 score cp 0\ninfo depth 1 multipv 2 score cp -5\n");
-        w.report_parts(&[b"info string ", b"stats nodes=1"]);
-        w.send_reply(b"-3334FU");
-        // After the reply, nothing more.
-        w.report(b"info string ponder start");
-        assert_eq!(
-            sent(&w),
-            &b"+7776FU\n\
-               'info depth 1 multipv 1 score cp 0\n\
-               'info depth 1 multipv 2 score cp -5\n\
-               'info string stats nodes=1\n\
-               -3334FU\n"[..]
-        );
-        // The report lines are not logged as sent; the log holds their text
-        // as the notes it writes for them.
-        #[cfg(not(miri))]
-        assert_eq!(sent_lines(&tail), ["> +7776FU", "> -3334FU"]);
-        w.set_reporting(false);
-        assert!(!w.reporting());
-        w.arm();
-        w.report(b"info string stats nodes=1");
-        w.send_reply(b"+2726FU");
-        assert!(sent(&w).ends_with(b"-3334FU\n+2726FU\n"));
-    }
-
-    /// A report line waits for a keep-alive to let go of the connection
-    /// rather than being dropped or landing inside it, and every line arrives
-    /// whole and in order.
-    #[cfg(feature = "verbose1")]
-    #[test]
-    fn report_lines_and_keep_alives_racing_never_interleave() {
-        let (_turn, w) = wire();
-        w.set_reporting(true);
-        let rounds = if cfg!(miri) { 4 } else { 200 };
-        for _ in 0..rounds {
-            w.arm();
-            std::thread::scope(|s| {
-                let search = s.spawn(|| {
-                    w.report(b"info depth 1\ninfo depth 2");
-                    w.report(b"info string stats nodes=1");
-                    w.send_reply(b"+7776FU");
-                });
-                while !search.is_finished() {
-                    w.keep_alive(Duration::ZERO).unwrap();
-                }
-            });
-            w.keep_alive(Duration::ZERO).unwrap();
-            assert_eq!(
-                w.state.load(Ordering::Relaxed) & !REPORT,
-                0,
-                "nothing held or owed"
-            );
-        }
-        let out = sent(&w);
-        let lines: Vec<&[u8]> = out
-            .split(|&b| b == b'\n')
-            .filter(|l| !l.is_empty())
-            .collect();
-        let round: [&[u8]; 4] = [
-            b"'info depth 1",
-            b"'info depth 2",
-            b"'info string stats nodes=1",
-            b"+7776FU",
-        ];
-        assert_eq!(lines.len(), 4 * rounds);
-        for chunk in lines.chunks(4) {
-            assert_eq!(chunk, round);
-        }
     }
 }

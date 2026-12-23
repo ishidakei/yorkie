@@ -1,20 +1,18 @@
-//! The CSA client against a server on the same machine that drives searches: the
-//! game summary asks for a search limit (`Yorkie_Search_Limit`) and for the
-//! search to be reported over the connection as it runs
-//! (`Yorkie_Search_Report`). The test is the server; the client runs in this
-//! process, searching with the synthetic all-zero network.
+//! The CSA client against a server on the same machine that drives searches:
+//! the game summary bounds every search by a depth (`Yorkie_Search_Limit`). The
+//! test is the server; the client runs in this process, searching with the
+//! synthetic all-zero network.
 //!
 //! One process plays three games on one connection:
 //!
-//! 1. A search bounded by a node count it cannot reach. The server must see a
-//!    report line while that search runs — before any move, which it could
-//!    only send once the search is over — and then ends the game.
-//! 2. A depth-limited search from a position given with its move history:
-//!    report lines, the statistics line last, then the move.
-//! 3. A game whose summary asks for neither: the move alone, as the client
-//!    sends it to any server.
+//! 1. A depth-limited search from a position given with its move history: the
+//!    move, with the comment that carries the score and the variation, and no
+//!    other line.
+//! 2. The same, from a summary that also carries `Yorkie_Search_Report:YES`, a
+//!    key this client does not know: the game is played as the first.
+//! 3. A game with no limit: the move, as the client sends it to any server.
 //!
-//! Gated on `verbose2`, the build that has the limits.
+//! Gated on `verbose2`, the build that has the limits and the comment.
 
 #![cfg(feature = "verbose2")]
 
@@ -23,7 +21,7 @@ mod network;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use yorkie_eval::network_file;
 use yorkie_protocol::csa::{CsaEngine, CsaSettings};
@@ -51,11 +49,16 @@ impl Server {
         line.trim_end_matches(['\r', '\n']).to_owned()
     }
 
-    /// The next line that is not a keep-alive or a report line.
+    /// The next line that is not a keep-alive. The client sends nothing but
+    /// the lines of the protocol.
     fn protocol_line(&mut self) -> String {
         loop {
             let line = self.line();
-            if !line.is_empty() && !line.starts_with('\'') {
+            assert!(
+                !line.starts_with('\''),
+                "a line outside the protocol: {line}"
+            );
+            if !line.is_empty() {
                 return line;
             }
         }
@@ -116,13 +119,42 @@ fn stage_network() {
     }
 }
 
+/// The move of a depth-limited search: a Black move with the comment
+/// `,'* <score>`, the variation after it, each move a CSA move, and then
+/// `nodes=<n> depth=<d>`, both counts above zero.
+fn assert_commented_move(reply: &str) {
+    let (mv, comment) = reply.split_once(",'* ").expect("a move with its comment");
+    assert!(mv.starts_with('+') && mv.len() == 7, "the move: {reply}");
+    let mut fields: Vec<&str> = comment.split(' ').collect();
+    let depth = fields.pop().and_then(|f| f.strip_prefix("depth="));
+    let nodes = fields.pop().and_then(|f| f.strip_prefix("nodes="));
+    assert!(
+        depth
+            .and_then(|d| d.parse::<u32>().ok())
+            .is_some_and(|d| d > 0)
+            && nodes
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 0),
+        "the node count and depth: {reply}"
+    );
+    let mut fields = fields.into_iter();
+    let score = fields.next().expect("a score");
+    assert!(score.parse::<i64>().is_ok(), "the score: {reply}");
+    for m in fields {
+        assert!(
+            (m.starts_with('+') || m.starts_with('-')) && m.len() == 7,
+            "a move of the variation: {reply}"
+        );
+    }
+}
+
 #[cfg_attr(miri, ignore)]
 #[test]
-fn a_local_server_drives_limited_searches_and_sees_them_reported_as_they_run() {
+fn a_local_server_drives_limited_searches_and_reads_each_move_with_its_comment() {
     stage_network();
     let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
     let port = listener.local_addr().expect("address").port();
-    let log = std::env::temp_dir().join(format!("csa-report-session-{}.log", std::process::id()));
+    let log = std::env::temp_dir().join(format!("csa-limit-session-{}.log", std::process::id()));
     // SAFETY: this test is the only one in its binary, and no other thread
     // reads or writes the environment while it does.
     let settings = unsafe {
@@ -144,89 +176,36 @@ fn a_local_server_drives_limited_searches_and_sees_them_reported_as_they_run() {
     assert_eq!(server.protocol_line(), "LOGIN tester pw");
     server.send("LOGIN:tester OK");
 
-    // 1. A line arrives while the search runs: the search is bounded by a node
-    //    count it does not reach, so nothing but the end of the game ends it,
-    //    and the server ends the game only once it has the line.
-    server.play(
-        "unbounded",
-        &summary(
-            "unbounded",
-            "Yorkie_Search_Limit:nodes 1000000000000\nYorkie_Search_Report:YES\n",
-            "",
-        ),
-    );
-    let started = Instant::now();
-    let first = loop {
-        let line = server.line();
-        assert!(
-            !line.starts_with('+') && !line.starts_with('-') && !line.starts_with('%'),
-            "a move before any report line: {line}"
-        );
-        if line.starts_with("'info depth ") {
-            break line;
-        }
-    };
-    assert!(
-        first.contains(" multipv 1 ") && first.contains(" pv "),
-        "{first}"
-    );
-    assert!(started.elapsed() < LINE_WAIT);
-    server.send("#CHUDAN");
-
-    // 2. A depth-limited search from a position with its history: the lines
-    //    the USI engine prints for `go depth 3`, each as it is produced, the
-    //    statistics line last, and then the move.
+    // 1. A depth-limited search from a position with its history: the move
+    //    with its comment, and nothing before it.
+    let history = "+5958OU\n-5152OU\n+5859OU\n-5251OU\n";
     server.play(
         "limited",
-        &summary(
-            "limited",
-            "Yorkie_Search_Limit:depth 3\nYorkie_Search_Report:YES\n",
-            "+5958OU\n-5152OU\n+5859OU\n-5251OU\n",
-        ),
+        &summary("limited", "Yorkie_Search_Limit:depth 3\n", history),
     );
-    let mut reported = Vec::new();
-    let reply = loop {
-        let line = server.line();
-        if line.is_empty() {
-            continue;
-        }
-        match line.strip_prefix('\'') {
-            Some(text) => reported.push(text.to_owned()),
-            None => break line,
-        }
-    };
-    assert!(reply.starts_with('+'), "the move: {reply}");
-    let depths: Vec<&str> = reported
-        .iter()
-        .filter(|l| l.starts_with("info depth "))
-        .map(|l| l.split(' ').nth(2).expect("a depth"))
-        .collect();
-    // A build with a configured node ceiling keeps it under a depth limit, and
-    // may stop before the third iteration completes.
-    let ceiling = yorkie_protocol::config::NODES_LIMIT != 0;
-    assert!(
-        depths.contains(&"1") && (ceiling || depths.contains(&"3")),
-        "{reported:#?}"
-    );
-    assert!(!depths.contains(&"4"), "{reported:#?}");
-    assert!(
-        reported
-            .last()
-            .is_some_and(|l| l.starts_with("info string stats ")),
-        "the statistics line comes last: {reported:#?}"
-    );
+    let reply = server.protocol_line();
+    assert_commented_move(&reply);
     server.send(&format!("{},T0", reply.split(',').next().expect("a move")));
     server.send("#CHUDAN");
 
-    // 3. A game that asks for nothing: the move alone.
+    // 2. The same game from a summary that carries a key this client does not
+    //    know: played as the first.
+    server.play(
+        "unknown-key",
+        &summary(
+            "unknown-key",
+            "Yorkie_Search_Limit:depth 3\nYorkie_Search_Report:YES\n",
+            history,
+        ),
+    );
+    let reply = server.protocol_line();
+    assert_commented_move(&reply);
+    server.send(&format!("{},T0", reply.split(',').next().expect("a move")));
+    server.send("#CHUDAN");
+
+    // 3. A game with no limit: the move.
     server.play("plain", &summary("plain", "", ""));
-    let reply = loop {
-        let line = server.line();
-        assert!(!line.starts_with('\''), "a report line: {line}");
-        if !line.is_empty() {
-            break line;
-        }
-    };
+    let reply = server.protocol_line();
     assert!(reply.starts_with('+'), "the move: {reply}");
     server.send("%TORYO");
     server.send("#RESIGN");

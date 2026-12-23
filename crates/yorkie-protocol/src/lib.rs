@@ -1,10 +1,6 @@
 //! The protocol layer: the engine a session drives, and the client of the CSA
 //! server protocol (the `csa` module) it speaks to the outside world through.
 
-/// The `info` lines a book hit is reported with: only a build that prints
-/// them.
-#[cfg(feature = "verbose2")]
-pub(crate) mod book_info;
 pub mod config;
 pub mod csa;
 pub mod engine;

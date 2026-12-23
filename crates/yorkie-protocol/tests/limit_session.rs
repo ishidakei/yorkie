@@ -14,7 +14,7 @@
 //!
 //! Gated on `verbose2`: a search limit is what a build without that feature
 //! refuses, and every assertion here reads the per-iteration `info depth …`
-//! lines of the search report.
+//! lines the search writes to the client's log.
 
 #![cfg(feature = "verbose2")]
 

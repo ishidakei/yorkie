@@ -1,39 +1,51 @@
 //! The bridge itself: one thread that waits, with `poll`, on the USI host's
-//! commands, the client's connection, the client's log and a `SIGTERM`, and
+//! commands, the client's connection, the client's exit and a `SIGTERM`, and
 //! handles whichever is ready.
 //!
 //! # How a USI session is played over CSA
 //!
-//! - `isready` starts the client and answers `readyok` once it has logged in
-//!   and has shown it can report its search (and whether it takes a search
-//!   limit). While it starts, a bare line goes out every 5 seconds, so that a
-//!   host waiting on a slow start does not take the engine for hung.
+//! The client sends what it was built to send, to this server as to any
+//! other: the lines of the protocol, and each move with the comment a client
+//! built with `verbose2` appends to it (`+7776FU,'* 30 -3334FU nodes=5120
+//! depth=9`: the score in centipawns from Black's point of view, the variation
+//! after the move, the search's node count and depth; `+7776FU,'book=yorkie`
+//! for a move played from a book).
+//! The bridge does not find out what the client was built with, and reads
+//! nothing of it but its connection.
+//!
+//! - `isready` starts the client and answers `readyok` once it has logged in.
+//!   While it starts, a bare line goes out every 5 seconds, so that a host
+//!   waiting on a slow start does not take the engine for hung.
 //! - A `go` with clocks plays one move of a CSA game. The first such `go`
 //!   after `usinewgame` offers the game: the summary states the position with
 //!   its moves, both clocks as `Time_Unit:1msec` totals, the increments and the
-//!   byoyomi. The client's move is answered at once as `bestmove`, and is
-//!   relayed back to it only with the next `go`, together with the opponent's
-//!   reply: the time charged to each is what brings the client's clocks to the
-//!   `btime` / `wtime` of that `go`, to the millisecond. A `position` that does
-//!   not add the client's move and one reply, or clocks that cannot be reached
-//!   that way, end the game, and a new one is offered from the position as
-//!   given; the bridge logs that it did.
+//!   byoyomi, and the move limit the bridge was built with. The client's move
+//!   is answered at once as `bestmove`, and is relayed back to it only with the
+//!   next `go`, together with the opponent's reply: the time charged to each is
+//!   what brings the client's clocks to the `btime` / `wtime` of that `go`, to
+//!   the millisecond. A `position` that does not add the client's move and one
+//!   reply, or clocks that cannot be reached that way, end the game, and a new
+//!   one is offered from the position as given; the bridge logs that it did.
+//! - A move that carries the comment is answered with one `info` line — the
+//!   depth, the node count, the score, from the side to move as USI has it, and
+//!   the variation from the move on — and then `bestmove`; a book move with
+//!   `info string book: <name>` and then `bestmove`; a move without a comment,
+//!   with `bestmove` alone.
+//!   `bestmove` names no ponder move: the client thinks on the opponent's time
+//!   by itself. `%TORYO` is answered `bestmove resign`, `%KACHI` `bestmove
+//!   win`.
 //! - `go nodes`, `go depth`, `go infinite` and a `go` with no clause each play
 //!   a game of one move under the summary's search limit, which the bridge
 //!   ends once the move is in. After `go infinite` the move is held until
-//!   `stop`, as USI requires of `go infinite`.
-//! - `stop` answers `bestmove` with the first move of the last principal
-//!   variation the client reported (`resign` when there was none) and ends the
-//!   game.
-//! - `go ponder` starts nothing: the client thinks on the opponent's time by
-//!   itself. `ponderhit` then plays the `go` as if it had come at that moment,
-//!   its clocks those the `go ponder` line gave — the time spent pondering is
-//!   charged to no one — and `stop` after `go ponder` answers `bestmove
-//!   resign`, which a host that stopped a ponder throws away.
-//! - The lines the client reports, each prefixed with `'` on the connection,
-//!   are printed without it the moment they are read. The client's log is read
-//!   too: an `info string` the engine prints outside a search (start-up and
-//!   new-game notices, the diagnostics after a move) is printed from there.
+//!   `stop`, as USI requires of `go infinite`. A client that takes no search
+//!   limit refuses such a game, and the `go` is answered with an error line.
+//! - `stop` during a search waits for the move the client sends and answers
+//!   it as above: the CSA protocol has no line that makes a player move at
+//!   once, and a search on the clock or under a node or depth limit ends by
+//!   itself. A search after `go infinite` does not end by itself, so `stop`
+//!   ends its game and answers `bestmove resign`.
+//! - The client's log goes to the file the bridge's own notes go to, or to
+//!   standard error; the bridge does not read it.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -43,12 +55,15 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
-use yorkie_state::{Color, Move, SfenBuf, TextWriter, format_sfen, parse_csa_move, write_usi_move};
+use yorkie_state::text::{atoi_i64, tokens};
+use yorkie_state::{
+    Color, Move, Position, SfenBuf, TextWriter, format_sfen, parse_csa_move, write_usi_move,
+};
 
-use crate::bench::{self, BREAKDOWN_LEAD, Breakdown, Totals};
+use crate::bench;
 use crate::child;
 use crate::clock::{Clocks, GoClock};
 use crate::game::{Game, PositionReader, Refusal, Terms, write_move, write_summary};
@@ -65,14 +80,21 @@ pub const ENGINE_AUTHOR: &str = "Kei Ishida <ishida.kei@gmail.com>";
 const START_KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// How long the bridge stays silent on the connection before it sends a bare
 /// line. The client takes the connection as lost after 60 seconds without a
-/// line from its server, and a search that reports keeps it from sending a
-/// keep-alive of its own for the bridge to answer.
+/// line from its server.
 const CONNECTION_KEEP_ALIVE: Duration = Duration::from_secs(30);
 /// How long the client is given to log out and exit once asked to.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
-/// Room for a line the client sends or logs: its report lines are the USI
-/// engine's, of which the longest is a long principal variation.
+/// Room for a line the client sends: the longest is a move with the comment
+/// on it.
 const CLIENT_LINE_BYTES: usize = 64 * 1024;
+
+/// The score the comment on a move carries for a mate, signed by the winner:
+/// the comment has no notation for a mate's distance.
+const COMMENT_MATE: i64 = 100_000;
+
+/// Room the `info` line of a move's comment is composed in: the comment's
+/// variation in USI moves, which are no longer than its CSA moves.
+const INFO_LINE_BYTES: usize = 8 * 1024;
 
 /// What the bridge is told when it starts.
 pub struct Settings {
@@ -91,8 +113,8 @@ pub enum Fault {
     Terminated,
     /// The client exited, or closed its connection, on its own.
     EngineGone,
-    /// The binary is not a client the bridge can drive; why.
-    Refused(&'static str),
+    /// The client could not be started, or exited before it connected; how.
+    NotStarted(&'static str),
 }
 
 impl From<io::Error> for Fault {
@@ -107,8 +129,6 @@ type Result<T> = std::result::Result<T, Fault>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owed {
     Nothing,
-    /// `go ponder` came; nothing is searched until `ponderhit`.
-    Pondering(Go),
     /// The client is searching for a move.
     Search(Kind),
     /// A `go infinite`'s move is in, and is printed on `stop`.
@@ -136,12 +156,12 @@ enum Answer {
     Rejected,
 }
 
-/// The client process and its log.
+/// The client process.
 struct Client {
     child: Child,
-    stderr: ChildStderr,
-    log_buf: LineBuf,
-    /// Its standard error is closed: it has exited.
+    /// Readable once the process has exited.
+    exited: OwnedFd,
+    /// It has exited.
     gone: bool,
 }
 
@@ -169,30 +189,16 @@ pub struct Bridge {
     logged_in: bool,
     logged_out: bool,
     answer: Answer,
-    /// The engine takes a search limit (`verbose2` and up).
-    limits: bool,
-    /// The move limit to state: the one the engine is built with.
-    max_moves: Option<u64>,
     positions: PositionReader,
     bench_positions: PositionReader,
     game: Option<Game>,
     games: u64,
     owed: Owed,
-    /// The client's report lines are printed.
-    reporting: bool,
-    /// `info string` lines of the client's log are printed (not while it is
-    /// tried out at start-up).
-    notices: bool,
-    /// The first move of the last principal variation reported.
-    last_pv: [u8; MOVE_TEXT],
-    last_pv_len: usize,
     /// The held `bestmove` of a finished `go infinite`.
     held: [u8; MOVE_TEXT],
     held_len: usize,
-    /// The statistics lines of a `bench` run, while one runs.
-    totals: Option<Totals>,
-    /// The breakdown lines of a `bench` run, while one runs.
-    breakdown: Option<Breakdown>,
+    /// The node count the comment on the client's last move carried.
+    last_nodes: Option<u64>,
     shutting_down: bool,
     send_buf: Vec<u8>,
 }
@@ -224,21 +230,14 @@ impl Bridge {
             logged_in: false,
             logged_out: false,
             answer: Answer::Pending,
-            limits: false,
-            max_moves: None,
             positions: PositionReader::new(),
             bench_positions: PositionReader::new(),
             game: None,
             games: 0,
             owed: Owed::Nothing,
-            reporting: false,
-            notices: true,
-            last_pv: [0; MOVE_TEXT],
-            last_pv_len: 0,
             held: [0; MOVE_TEXT],
             held_len: 0,
-            totals: None,
-            breakdown: None,
+            last_nodes: None,
             shutting_down: false,
             send_buf: Vec::with_capacity(64 * 1024),
         })
@@ -337,7 +336,7 @@ impl Bridge {
         }; 5];
         const SIG: usize = 0;
         const CONN: usize = 1;
-        const LOG: usize = 2;
+        const EXIT: usize = 2;
         const LISTEN: usize = 3;
         const INPUT: usize = 4;
         fds[SIG].fd = self.sigterm.as_raw_fd();
@@ -349,7 +348,7 @@ impl Bridge {
         if let Some(client) = &self.client
             && !client.gone
         {
-            fds[LOG].fd = client.stderr.as_raw_fd();
+            fds[EXIT].fd = client.exited.as_raw_fd();
         }
         if let Some(l) = &self.listener
             && self.conn.is_none()
@@ -384,11 +383,10 @@ impl Bridge {
         if ready(CONN) {
             self.read_conn()?;
         }
-        // The client's move, handled above, drains the log first, so what the
-        // poll saw there may be gone: a plain read would block until the client
-        // logs again, and the client is waiting for the bridge.
-        if ready(LOG) {
-            self.drain_log()?;
+        if ready(EXIT)
+            && let Some(client) = &mut self.client
+        {
+            client.gone = true;
         }
         if ready(LISTEN) {
             self.accept()?;
@@ -427,29 +425,6 @@ impl Bridge {
             }
         }
         Ok(())
-    }
-
-    /// Read what the client's log holds right now, so that what it logged
-    /// before a line it then sent is handled before that line.
-    fn drain_log(&mut self) -> Result<()> {
-        loop {
-            let Some(client) = &self.client else {
-                return Ok(());
-            };
-            if client.gone {
-                return Ok(());
-            }
-            let mut fd = libc::pollfd {
-                fd: client.stderr.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one live entry.
-            if unsafe { libc::poll(&mut fd, 1, 0) } <= 0 {
-                return Ok(());
-            }
-            self.read_log()?;
-        }
     }
 
     // --- Reading.
@@ -519,35 +494,6 @@ impl Bridge {
         }
     }
 
-    fn read_log(&mut self) -> Result<()> {
-        let Some(client) = &mut self.client else {
-            return Ok(());
-        };
-        let mut buf = std::mem::take(&mut client.log_buf);
-        let read = buf.fill(&mut client.stderr);
-        let result = match read {
-            Ok(0) | Err(_) => {
-                client.gone = true;
-                Ok(())
-            }
-            Ok(_) => self.log_lines(&mut buf),
-        };
-        if let Some(client) = &mut self.client {
-            client.log_buf = buf;
-        }
-        result
-    }
-
-    fn log_lines(&mut self, buf: &mut LineBuf) -> Result<()> {
-        loop {
-            match buf.next_line() {
-                Next::Line(a, b) => self.log_line(buf.slice(a, b))?,
-                Next::TooLong => {}
-                Next::Partial => return Ok(()),
-            }
-        }
-    }
-
     fn accept(&mut self) -> Result<()> {
         let Some(listener) = &self.listener else {
             return Ok(());
@@ -568,12 +514,6 @@ impl Bridge {
     fn client_line(&mut self, line: &[u8]) -> Result<()> {
         match line {
             [] => self.send(b"\n"),
-            [b'\'', report @ ..] => {
-                if self.reporting {
-                    self.report(report)?;
-                }
-                Ok(())
-            }
             [b'+' | b'-' | b'%', ..] => self.client_move(line),
             b"LOGOUT" => {
                 self.logged_out = true;
@@ -604,51 +544,36 @@ impl Bridge {
         }
     }
 
-    /// A line the client reported: printed as it is, and kept from where a
-    /// later answer needs it. A breakdown line is kept for the `bench` run it
-    /// belongs to and printed at its end, and dropped outside one.
-    fn report(&mut self, text: &[u8]) -> Result<()> {
-        if let Some(line) = text.strip_prefix(BREAKDOWN_LEAD) {
-            if let Some(breakdown) = &mut self.breakdown {
-                breakdown.line(line);
-            }
-            return Ok(());
-        }
-        self.print(&[text])?;
-        if text.starts_with(b"info string stats") {
-            if let Some(totals) = &mut self.totals {
-                totals.add(text);
-            }
-        } else if text.starts_with(b"info ")
-            && let Some(mv) = first_pv_move(text)
-            && mv.len() <= MOVE_TEXT
-        {
-            self.last_pv[..mv.len()].copy_from_slice(mv);
-            self.last_pv_len = mv.len();
-        }
-        Ok(())
-    }
-
-    /// The client's move: answered as `bestmove`, and its game carried on or
-    /// ended as the `go` it answers calls for.
+    /// The client's move: its comment printed as an `info` line, the move
+    /// answered as `bestmove`, and its game carried on or ended as the `go` it
+    /// answers calls for.
     fn client_move(&mut self, line: &[u8]) -> Result<()> {
         let Owed::Search(kind) = self.owed else {
             // A move sent before the client read that its game was over.
             return Ok(());
         };
-        self.drain_log()?;
-        self.reporting = false;
         let mut bytes = [0u8; MOVE_TEXT];
         let (text, played): (&[u8], Option<Move>) = match line {
             b"%TORYO" => (b"resign", None),
             b"%KACHI" => (b"win", None),
             _ => {
-                let csa = line.split(|&b| b == b',').next().unwrap_or(line);
+                let (csa, comment) = match line.iter().position(|&b| b == b',') {
+                    Some(i) => (&line[..i], &line[i + 1..]),
+                    None => (line, &b""[..]),
+                };
                 let Some(game) = &self.game else {
                     return Ok(());
                 };
                 match parse_csa_move(csa, &game.pos) {
                     Ok(m) => {
+                        let mut info = [0u8; INFO_LINE_BYTES];
+                        let mut out = TextWriter::new(&mut info);
+                        let read = write_comment_info(&mut out, comment, m, &game.pos);
+                        self.last_nodes = read.nodes;
+                        if read.line {
+                            let len = out.len();
+                            self.print(&[&info[..len]])?;
+                        }
                         let mut out = TextWriter::new(&mut bytes);
                         write_usi_move(m, &mut out);
                         let len = out.len();
@@ -692,36 +617,6 @@ impl Bridge {
         Ok(())
     }
 
-    /// A line of the client's log: copied to the bridge's log, and an `info
-    /// string` the engine prints outside a search printed to the host.
-    fn log_line(&mut self, line: &[u8]) -> Result<()> {
-        if let Some(file) = &mut self.log {
-            let _ = file.write_all(line);
-            let _ = file.write_all(b"\n");
-        }
-        // `<time> # <note>`
-        let (_, rest) = yorkie_state::text::split_token(line);
-        let (tag, note) = yorkie_state::text::split_token(rest);
-        if tag != b"#" {
-            return Ok(());
-        }
-        if let Some(rest) = note.strip_prefix(b"move limit: the server's ")
-            && let Some(at) = find(rest, b"this build's ")
-        {
-            let value = yorkie_state::text::split_token(&rest[at + 13..]).0;
-            let value = value.trim_suffix(b";");
-            self.max_moves = yorkie_state::text::atoi_u64(value);
-        }
-        if self.notices
-            && !self.reporting
-            && note.starts_with(b"info string ")
-            && !note.starts_with(b"info string stats")
-        {
-            self.print(&[note])?;
-        }
-        Ok(())
-    }
-
     // --- Games.
 
     /// Offer the game `terms` describe from the current position, or from
@@ -752,6 +647,8 @@ impl Bridge {
         self.games += 1;
         if self.propose(kind, limit, clocks)? {
             self.begin(kind, clocks)?;
+        } else {
+            self.info_string(&[b"go error: the engine refused the game; no search started"])?;
         }
         Ok(())
     }
@@ -775,12 +672,9 @@ impl Bridge {
             client,
             clocks: clocks.as_ref(),
             limit,
-            max_moves: self.max_moves,
-            report: true,
         };
         if self.offer(&terms, bench)? == Answer::Rejected {
             self.note(&[b"the engine refused the game; its log says why"]);
-            self.info_string(&[b"the engine refused the game; no search started"])?;
             return Ok(false);
         }
         Ok(true)
@@ -795,9 +689,7 @@ impl Bridge {
             self.positions.current()
         };
         self.game = Some(Game::new(id, spec, clocks));
-        self.last_pv_len = 0;
         self.owed = Owed::Search(kind);
-        self.reporting = true;
         self.send_buf.clear();
         let _ = writeln!(self.send_buf, "START:usi-{id}");
         self.send_composed()
@@ -812,7 +704,6 @@ impl Bridge {
     /// agreed.
     fn resume_bench_game(&mut self, limit: Limit) -> Result<bool> {
         self.game = None;
-        self.reporting = false;
         if let Some(conn) = self.conn.take() {
             let _ = conn.stream.shutdown(std::net::Shutdown::Both);
         }
@@ -824,7 +715,6 @@ impl Bridge {
     /// End the game in progress, if there is one.
     fn end_game(&mut self) -> Result<()> {
         if self.game.take().is_some() {
-            self.reporting = false;
             self.send(b"#CHUDAN\n")?;
         }
         Ok(())
@@ -858,9 +748,7 @@ impl Bridge {
         let _ = writeln!(self.send_buf, ",T{}", charges[0]);
         write_move(&mut self.send_buf, reply);
         let _ = writeln!(self.send_buf, ",T{}", charges[1]);
-        self.last_pv_len = 0;
         self.owed = Owed::Search(Kind::Clocked);
-        self.reporting = true;
         self.send_composed()?;
         Ok(true)
     }
@@ -881,23 +769,11 @@ impl Bridge {
                 self.end_game()
             }
             Command::Position { start, moves } => self.position(start, moves),
-            Command::Go(go) if go.ponder => {
-                self.stop()?;
-                self.owed = Owed::Pondering(go);
-                Ok(())
-            }
             Command::Go(go) => {
                 self.stop()?;
                 self.go(go)
             }
             Command::Stop => self.stop(),
-            Command::PonderHit => match self.owed {
-                Owed::Pondering(go) => {
-                    self.owed = Owed::Nothing;
-                    self.go(go)
-                }
-                _ => Ok(()),
-            },
             Command::GameOver => {
                 self.stop()?;
                 self.end_game()
@@ -906,8 +782,7 @@ impl Bridge {
                 self.quit = true;
                 Ok(())
             }
-            Command::Bench(args) if self.limits => self.bench(args),
-            Command::Bench(_) => self.info_string(&[b"unknown command: ", line.trim_ascii()]),
+            Command::Bench(args) => self.bench(args),
             Command::Unknown(text) => self.info_string(&[b"unknown command: ", text]),
             Command::TooLong => self.info_string(&[b"command too long"]),
         }
@@ -917,71 +792,37 @@ impl Bridge {
         if self.client.is_none() {
             self.start_client()?;
         }
-        self.drain_log()?;
         self.print(&[b"readyok"])
     }
 
-    /// Start the client, wait for its login, and try it out.
+    /// Start the client and wait for its login.
     fn start_client(&mut self) -> Result<()> {
         let listener = child::listen()?;
         let port = listener.local_addr()?.port();
-        let child = child::spawn(&self.settings.engine, port)
-            .map_err(|_| Fault::Refused("it could not be started"))?;
-        let mut child = child;
-        let stderr = child.stderr.take().expect("a piped standard error");
+        let child = child::spawn(&self.settings.engine, port, self.settings.log.as_deref())
+            .map_err(|_| Fault::NotStarted("could not be started"))?;
+        let exited = match child::exit_fd(&child) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        };
         self.client = Some(Client {
             child,
-            stderr,
-            log_buf: LineBuf::new(CLIENT_LINE_BYTES),
+            exited,
             gone: false,
         });
         self.listener = Some(listener);
         let started = self.wait_until(true, |b| b.logged_in);
         if !self.logged_in {
             return match started {
-                Err(Fault::EngineGone) => Err(Fault::Refused("it exited without connecting")),
+                Err(Fault::EngineGone) => Err(Fault::NotStarted("exited without connecting")),
                 other => other,
             };
         }
-        self.try_out()
-    }
-
-    /// Offer the client two games it is not to move in, and refuse each once
-    /// it has answered: whether it reports its search, which the bridge needs,
-    /// and whether it takes a search limit. The first states a move limit of
-    /// one, which every client plays under, and its log names the engine's
-    /// own, which every later game states.
-    fn try_out(&mut self) -> Result<()> {
-        self.notices = false;
-        let probe = |b: &mut Self, limit: Option<Limit>| -> Result<bool> {
-            b.games += 1;
-            let terms = Terms {
-                id: b.games,
-                client: Color::White,
-                clocks: None,
-                limit,
-                max_moves: Some(1),
-                report: true,
-            };
-            let saved = std::mem::take(&mut b.positions);
-            let answer = b.offer(&terms, false);
-            b.positions = saved;
-            let agreed = answer? == Answer::Agreed;
-            if agreed {
-                let mut bytes = [0u8; 64];
-                let mut out = TextWriter::new(&mut bytes);
-                out.bytes(b"REJECT:usi-").u64(b.games).bytes(b" by host\n");
-                let len = out.len();
-                b.send(&bytes[..len])?;
-            }
-            b.drain_log()?;
-            Ok(agreed)
-        };
-        if !probe(self, None)? {
-            return Err(Fault::Refused("it does not report its search"));
-        }
-        self.limits = probe(self, Some(Limit::Depth(1)))?;
-        self.notices = true;
         Ok(())
     }
 
@@ -1009,15 +850,6 @@ impl Bridge {
     }
 
     fn go(&mut self, go: Go) -> Result<()> {
-        if !self.limits
-            && let Some(clause) = go.first_limit_clause
-        {
-            return self.info_string(&[
-                b"go error: `",
-                clause,
-                b"` requires a verbose2 build; no search started",
-            ]);
-        }
         if let Some(clause) = go.unsupported {
             return self.info_string(&[
                 b"go error: `",
@@ -1039,11 +871,6 @@ impl Bridge {
             return self.open_game(kind, Some(limit), None);
         }
         if go.infinite || !go.clocked() {
-            if !self.limits {
-                return self.info_string(&[
-                    b"go error: a `go` with no clock requires a verbose2 build; no search started",
-                ]);
-            }
             let kind = if go.infinite {
                 Kind::Infinite
             } else {
@@ -1062,27 +889,19 @@ impl Bridge {
     fn stop(&mut self) -> Result<()> {
         match self.owed {
             Owed::Nothing => Ok(()),
-            Owed::Pondering(_) => {
-                self.owed = Owed::Nothing;
-                self.print(&[b"bestmove resign"])
-            }
             Owed::Held => {
                 self.owed = Owed::Nothing;
                 let held = self.held;
                 self.print(&[b"bestmove ", &held[..self.held_len]])
             }
-            Owed::Search(_) => {
+            // Nothing ends this search but its game.
+            Owed::Search(Kind::Infinite) => {
                 self.owed = Owed::Nothing;
-                self.reporting = false;
-                let last = self.last_pv;
-                let mv: &[u8] = if self.last_pv_len == 0 {
-                    b"resign"
-                } else {
-                    &last[..self.last_pv_len]
-                };
-                self.print(&[b"bestmove ", mv])?;
+                self.print(&[b"bestmove resign"])?;
                 self.end_game()
             }
+            // The search ends by itself, and its move is answered as it comes.
+            Owed::Search(_) => self.wait_until(false, |b| b.owed == Owed::Nothing),
         }
     }
 
@@ -1096,7 +915,7 @@ impl Bridge {
     }
 
     /// `bench`: each position searched as a game of its own, then the summary
-    /// line and the statistics totals the engine prints.
+    /// line.
     fn bench(&mut self, args: &[u8]) -> Result<()> {
         let config = match bench::parse(args) {
             Ok(c) => c,
@@ -1109,15 +928,12 @@ impl Bridge {
             }
         };
         let mut sfens: Vec<Vec<u8>> = Vec::new();
-        // The index the breakdown gives the first position.
-        let mut first_index = 0u64;
         match config.source {
             bench::Source::Default => {
                 sfens.extend(bench::DEFAULT_POSITIONS.iter().map(|s| s.to_vec()));
             }
             bench::Source::DefaultOne(i) => {
                 sfens.push(bench::DEFAULT_POSITIONS[i].to_vec());
-                first_index = i as u64;
             }
             bench::Source::Current => {
                 let mut buf = SfenBuf::new();
@@ -1165,11 +981,11 @@ impl Bridge {
         // first position's offer, which the client clears for before it
         // agrees.
         let mut start: Option<Instant> = None;
-        self.totals = Some(Totals::default());
-        self.breakdown = Some(Breakdown::default());
         let mut positions = 0u64;
-        for (index, sfen) in sfens.iter().enumerate() {
-            let fields: Vec<&[u8]> = yorkie_state::text::tokens(sfen).collect();
+        // Known while every position's move has carried its count.
+        let mut nodes = Some(0u64);
+        for sfen in &sfens {
+            let fields: Vec<&[u8]> = tokens(sfen).collect();
             let start_pos = match fields[..] {
                 [board, side, hands, ply] => Start::Sfen([board, side, hands, ply]),
                 [board, side, hands] => Start::Sfen([board, side, hands, b"1"]),
@@ -1188,7 +1004,6 @@ impl Bridge {
                 ])?;
                 continue;
             }
-            positions += 1;
             let agreed = if self.game.is_some() {
                 self.resume_bench_game(config.limit)?
             } else {
@@ -1196,45 +1011,34 @@ impl Bridge {
                 self.propose(Kind::Bench, Some(config.limit), None)?
             };
             if !agreed {
-                continue;
+                // The engine takes no search limit, or not this one: no
+                // position of the run can be searched.
+                self.end_game()?;
+                return self.info_string(&[
+                    b"bench error: the engine refused the game; no search started",
+                ]);
             }
+            positions += 1;
             start.get_or_insert_with(Instant::now);
-            let searched = Instant::now();
-            let nodes_before = self.totals.as_ref().map_or(0, |t| t.get(b"nodes"));
-            if let Some(breakdown) = &mut self.breakdown {
-                breakdown.start(first_index + index as u64);
-            }
+            self.last_nodes = None;
             self.begin(Kind::Bench, None)?;
             self.wait_until(false, |b| b.owed == Owed::Nothing)?;
-            let nodes = self.totals.as_ref().map_or(0, |t| t.get(b"nodes")) - nodes_before;
-            if let Some(breakdown) = &mut self.breakdown {
-                breakdown.finish(searched.elapsed().as_millis() as u64, nodes);
-            }
+            nodes = nodes.zip(self.last_nodes).map(|(sum, n)| sum + n);
         }
         self.end_game()?;
-        let totals = self.totals.take().unwrap_or_default();
-        let breakdown = self.breakdown.take().unwrap_or_default();
-        let nodes = totals.get(b"nodes");
         let time_ms = start.map_or(0, |t| t.elapsed().as_millis() as u64) + 1;
         let mut bytes = [0u8; 256];
         let mut out = TextWriter::new(&mut bytes);
-        out.bytes(b"bench: positions=")
-            .u64(positions)
-            .bytes(b" nodes=")
-            .u64(nodes)
-            .bytes(b" time_ms=")
-            .u64(time_ms)
-            .bytes(b" nps=")
-            .u64(1000 * nodes / time_ms);
-        let len = out.len();
-        self.info_string(&[&bytes[..len]])?;
-        let mut bytes = [0u8; 4096];
-        let mut out = TextWriter::new(&mut bytes);
-        if totals.write_line(&mut out) {
-            let len = out.len();
-            self.print(&[&bytes[..len]])?;
+        out.bytes(b"bench: positions=").u64(positions);
+        if let Some(nodes) = nodes {
+            out.bytes(b" nodes=").u64(nodes);
         }
-        breakdown.write_lines(|line| self.info_string(&[line]))
+        out.bytes(b" time_ms=").u64(time_ms);
+        if let Some(nodes) = nodes {
+            out.bytes(b" nps=").u64(1000 * nodes / time_ms);
+        }
+        let len = out.len();
+        self.info_string(&[&bytes[..len]])
     }
 
     // --- The end.
@@ -1243,8 +1047,6 @@ impl Bridge {
     /// if it has not within [`EXIT_WAIT`].
     fn shutdown(&mut self) {
         self.shutting_down = true;
-        self.reporting = false;
-        self.notices = false;
         let _ = self.end_game();
         let Some(client) = &self.client else {
             return;
@@ -1266,45 +1068,197 @@ impl Bridge {
     }
 }
 
-/// The first move of the principal variation an `info` line carries, if it
-/// is the first line of a multi-PV block or there is no block.
-fn first_pv_move(line: &[u8]) -> Option<&[u8]> {
-    let mut tokens = yorkie_state::text::tokens(line);
-    let mut multipv_one = true;
-    while let Some(t) = tokens.next() {
-        match t {
-            b"multipv" => multipv_one = tokens.next() == Some(b"1"),
-            b"pv" => return if multipv_one { tokens.next() } else { None },
-            b"string" => return None,
-            _ => {}
-        }
-    }
-    None
+/// What the comment on a move gave.
+struct CommentRead {
+    /// An `info` line was written.
+    line: bool,
+    /// The comment's node count, if it had one.
+    nodes: Option<u64>,
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// Write the line the comment on the client's move `played` carries, `pos`
+/// the position the move was played in.
+///
+/// A searched move's comment, `'* <score> <variation> nodes=<n> depth=<d>`,
+/// gives `info depth <d> nodes <n> score cp <n> pv <played> <variation>`, with
+/// `score mate +` / `score mate -` for a mate, and without `depth` or `nodes`
+/// when the comment has no such field. A book move's comment, `'book=<name>`,
+/// gives `info string book: <name>`. Any other comment gives no line.
+///
+/// The comment's score is from Black's point of view; USI's is from the side
+/// to move. Its variation follows the move in CSA moves, and is read up to the
+/// first move that is not one in the position it is played in. A field is a
+/// word with an `=` in it, which no CSA move has.
+fn write_comment_info(
+    out: &mut TextWriter<'_>,
+    comment: &[u8],
+    played: Move,
+    pos: &Position,
+) -> CommentRead {
+    const NONE: CommentRead = CommentRead {
+        line: false,
+        nodes: None,
+    };
+    if let Some(name) = comment.strip_prefix(b"'book=") {
+        if name.is_empty() || name.contains(&b' ') {
+            return NONE;
+        }
+        out.bytes(b"info string book: ").bytes(name);
+        return CommentRead {
+            line: !out.overflowed(),
+            nodes: None,
+        };
+    }
+    let Some(body) = comment.strip_prefix(b"'* ") else {
+        return NONE;
+    };
+    let mut fields = tokens(body);
+    let Some(black) = fields.next().and_then(atoi_i64) else {
+        return NONE;
+    };
+    let mut nodes = None;
+    let mut depth = None;
+    for field in tokens(body).skip(1) {
+        if let Some(n) = field.strip_prefix(b"nodes=") {
+            nodes = atoi_i64(n).and_then(|n| u64::try_from(n).ok());
+        } else if let Some(d) = field.strip_prefix(b"depth=") {
+            depth = atoi_i64(d);
+        }
+    }
+    let score = match pos.side_to_move() {
+        Color::Black => black,
+        Color::White => -black,
+    };
+    out.bytes(b"info ");
+    if let Some(depth) = depth {
+        out.bytes(b"depth ").i64(depth).byte(b' ');
+    }
+    if let Some(nodes) = nodes {
+        out.bytes(b"nodes ").u64(nodes).byte(b' ');
+    }
+    out.bytes(b"score ");
+    if score >= COMMENT_MATE {
+        out.bytes(b"mate +");
+    } else if score <= -COMMENT_MATE {
+        out.bytes(b"mate -");
+    } else {
+        out.bytes(b"cp ").i64(score);
+    }
+    out.bytes(b" pv ");
+    write_usi_move(played, out);
+    let mut pos = pos.clone();
+    let _ = pos.do_move(played);
+    for text in fields {
+        let Ok(m) = parse_csa_move(text, &pos) else {
+            break;
+        };
+        out.byte(b' ');
+        write_usi_move(m, out);
+        let _ = pos.do_move(m);
+    }
+    CommentRead {
+        line: !out.overflowed(),
+        nodes,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The `info` line of `comment` on `played` (a CSA move) in `pos`.
+    fn info(pos: &Position, played: &[u8], comment: &[u8]) -> Option<String> {
+        let m = parse_csa_move(played, pos).unwrap();
+        let mut bytes = [0u8; INFO_LINE_BYTES];
+        let mut out = TextWriter::new(&mut bytes);
+        write_comment_info(&mut out, comment, m, pos)
+            .line
+            .then(|| String::from_utf8(out.as_bytes().to_vec()).unwrap())
+    }
+
+    /// The node count `comment` on `played` in `pos` gives.
+    fn nodes(pos: &Position, played: &[u8], comment: &[u8]) -> Option<u64> {
+        let m = parse_csa_move(played, pos).unwrap();
+        let mut bytes = [0u8; INFO_LINE_BYTES];
+        let mut out = TextWriter::new(&mut bytes);
+        write_comment_info(&mut out, comment, m, pos).nodes
+    }
+
     #[test]
-    fn the_pv_move_is_read_from_the_first_line_of_a_block() {
+    fn the_depth_and_nodes_after_the_variation_go_on_the_info_line() {
+        let pos = Position::startpos();
+        let comment = b"'* 31 -3334FU +2726FU nodes=622041 depth=14";
         assert_eq!(
-            first_pv_move(b"info depth 3 seldepth 4 score cp 31 nodes 812 pv 7g7f 3c3d"),
-            Some(&b"7g7f"[..])
+            info(&pos, b"+7776FU", comment).as_deref(),
+            Some("info depth 14 nodes 622041 score cp 31 pv 7g7f 3c3d 2g2f")
+        );
+        assert_eq!(nodes(&pos, b"+7776FU", comment), Some(622_041));
+        // The evaluation alone, then the counts.
+        assert_eq!(
+            info(&pos, b"+2726FU", b"'* -5 nodes=7 depth=1").as_deref(),
+            Some("info depth 1 nodes 7 score cp -5 pv 2g2f")
+        );
+        assert_eq!(nodes(&pos, b"+7776FU", b"'* 31 -3334FU"), None);
+    }
+
+    #[test]
+    fn a_book_move_s_comment_names_its_book() {
+        let pos = Position::startpos();
+        assert_eq!(
+            info(&pos, b"+7776FU", b"'book=yorkie").as_deref(),
+            Some("info string book: yorkie")
         );
         assert_eq!(
-            first_pv_move(b"info depth 3 multipv 2 score cp 1 pv 2g2f"),
-            None
+            info(&pos, b"+7776FU", b"'book=ybb").as_deref(),
+            Some("info string book: ybb")
+        );
+        assert_eq!(nodes(&pos, b"+7776FU", b"'book=ybb"), None);
+        assert_eq!(info(&pos, b"+7776FU", b"'book="), None);
+    }
+
+    #[test]
+    fn the_comment_on_a_move_is_its_score_and_variation_in_usi() {
+        let pos = Position::startpos();
+        assert_eq!(
+            info(&pos, b"+7776FU", b"'* 31 -3334FU +2726FU").as_deref(),
+            Some("info score cp 31 pv 7g7f 3c3d 2g2f")
+        );
+        // The evaluation alone.
+        assert_eq!(
+            info(&pos, b"+2726FU", b"'* -5").as_deref(),
+            Some("info score cp -5 pv 2g2f")
+        );
+        // No comment, or another one.
+        assert_eq!(info(&pos, b"+7776FU", b""), None);
+        assert_eq!(info(&pos, b"+7776FU", b"'note"), None);
+    }
+
+    #[test]
+    fn the_score_is_turned_to_the_side_to_move() {
+        let mut pos = Position::startpos();
+        let first = parse_csa_move(b"+7776FU", &pos).unwrap();
+        let _ = pos.do_move(first);
+        assert_eq!(
+            info(&pos, b"-3334FU", b"'* 120 +2726FU").as_deref(),
+            Some("info score cp -120 pv 3c3d 2g2f")
         );
         assert_eq!(
-            first_pv_move(b"info depth 3 multipv 1 score cp 1 pv 2g2f"),
-            Some(&b"2g2f"[..])
+            info(&pos, b"-3334FU", b"'* -100000").as_deref(),
+            Some("info score mate + pv 3c3d")
         );
-        assert_eq!(first_pv_move(b"info string pv 7g7f"), None);
+        assert_eq!(
+            info(&pos, b"-3334FU", b"'* 100000").as_deref(),
+            Some("info score mate - pv 3c3d")
+        );
+    }
+
+    #[test]
+    fn the_variation_stops_at_a_move_the_position_does_not_allow() {
+        let pos = Position::startpos();
+        assert_eq!(
+            info(&pos, b"+7776FU", b"'* 0 -3334FU -2234KA +2726FU").as_deref(),
+            Some("info score cp 0 pv 7g7f 3c3d")
+        );
     }
 
     #[test]

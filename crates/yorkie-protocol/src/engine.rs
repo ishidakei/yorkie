@@ -773,19 +773,8 @@ pub trait EngineSink: Clone + Send + 'static {
     /// of a root entry that may since have been replaced.
     fn reply(&self, reply: Reply, #[cfg(feature = "verbose3")] marks: ReplyMarks);
 
-    /// A book hit's surviving candidates, reported as the probe answers and
-    /// before any hold.
-    #[cfg(feature = "verbose2")]
-    fn book_candidates(&self, hit: &BookHit, hashfull: u32, time_ms: u64);
-
-    /// A book hit's terminal output: the summary of the chosen line, then the
-    /// reply itself.
-    fn book_reply(
-        &self,
-        hit: &BookHit,
-        #[cfg(feature = "verbose2")] hashfull: u32,
-        #[cfg(feature = "verbose2")] time_ms: u64,
-    );
+    /// The reply to a search the book answered.
+    fn book_reply(&self, hit: &BookHit);
 
     /// The final PV block a completed search emits before its reply.
     #[cfg(feature = "verbose2")]
@@ -803,12 +792,12 @@ pub trait EngineSink: Clone + Send + 'static {
     #[cfg(feature = "verbose2")]
     fn searched(&self, sink: PvSink);
 
-    /// The breakdown of the search the next reply ends, for a measurement that
-    /// reads how parallel workers repeated each other's work: `results` holds
-    /// what each of its workers left, and is empty for a reply that searched
-    /// nothing. Called right before the reply, or before a book hit's lines.
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    fn breakdown(&self, results: &[WorkerResult]);
+    /// The search is over: every worker searched `nodes` nodes, and the worker
+    /// whose move is played completed `depth`. The CSA client puts both on the
+    /// comment on its move; it is called after [`Self::pv_block`] and before
+    /// [`Self::reply`].
+    #[cfg(feature = "verbose2")]
+    fn search_counts(&self, nodes: u64, depth: i32);
 }
 
 /// The engine: the position, the pool, the search and everything they need,
@@ -2450,32 +2439,6 @@ fn resolve_book_filename_with_ybb_fallback(requested: &Path) -> PathBuf {
     requested.to_path_buf()
 }
 
-/// Answer a book hit the way the reference does on `search_skipped`: the
-/// surviving candidates first, then the terminal reply.
-///
-/// `time_ms` is stamped once, when the book answered.
-///
-/// The candidate report is `verbose2`; the reply is not, so a default build
-/// answers a book hit with the move and nothing else.
-fn emit_book_hit<P: EngineSink>(
-    sink: &P,
-    hit: &BookHit,
-    #[cfg(feature = "verbose2")] hashfull: u32,
-    #[cfg(feature = "verbose2")] time_ms: u64,
-) {
-    // Reported immediately, like the reference's in-probe isRoot block.
-    #[cfg(feature = "verbose2")]
-    sink.book_candidates(hit, hashfull, time_ms);
-
-    sink.book_reply(
-        hit,
-        #[cfg(feature = "verbose2")]
-        hashfull,
-        #[cfg(feature = "verbose2")]
-        time_ms,
-    );
-}
-
 /// Everything one helper needs to run its own iterative deepening for a single
 /// `go`. The heavy state is shared: the stop flag and the per-worker counters
 /// are the session's `static`s, of which the job carries the references, and
@@ -3858,8 +3821,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
     // dispatched, exactly as `start_searching` exits before `threads.start_searching()`.
     let root_moves = generate_root_moves(&pos);
     if root_moves.is_empty() {
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-        sink.breakdown(&[]);
         sink.reply(
             Reply::Resign,
             // Nothing was searched and no rule was consulted: the position
@@ -3886,8 +3847,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         } else {
             Reply::BestMove { mv }
         };
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-        sink.breakdown(&[]);
         sink.reply(
             declared,
             // The reply *is* the declaration rule's outcome, so it carries that
@@ -3944,23 +3903,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
                 out.bytes(b"book: ").bytes(hit.source.name());
                 sink.diagnostic(out.as_bytes());
             }
-            // `tm.elapsed_time()` at the moment the book answered, floored at 1
-            // — the `time` the reply's `info` lines carry.
-            #[cfg(feature = "verbose2")]
-            let book_time_ms = (Instant::now()
-                .saturating_duration_since(pv_config.start_time)
-                .as_millis() as u64)
-                .max(1);
-            #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-            sink.breakdown(&[]);
-            emit_book_hit(
-                &sink,
-                &hit,
-                #[cfg(feature = "verbose2")]
-                TranspositionTable::shared().hashfull(0),
-                #[cfg(feature = "verbose2")]
-                book_time_ms,
-            );
+            sink.book_reply(&hit);
             // A book move is thought past like any other: the opponent's reply
             // may leave the book, and a warm table costs nothing.
             let (histories, ponder) = ponder.run(net, histories, &sink, &pos, hit.best);
@@ -4143,6 +4086,7 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
             let infos = qs.build_pv_infos(&pos, &pv_lines, n, completed_depth, n, total_nodes);
             sink.pv_block(&infos);
         }
+        sink.search_counts(total_nodes, completed_depth);
     }
 
     // Resigning replaces the whole reply (the reference makes the search look
@@ -4153,8 +4097,6 @@ fn run_coordinated<P: EngineSink, N: NetworkParams>(
         Reply::BestMove { mv: best.mv }
     };
 
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    sink.breakdown(&results);
     sink.reply(
         reply,
         // The chosen worker's root move, whose score the reply plays on — a
@@ -4212,16 +4154,7 @@ mod tests {
 
         fn reply(&self, _reply: Reply, #[cfg(feature = "verbose3")] _marks: ReplyMarks) {}
 
-        #[cfg(feature = "verbose2")]
-        fn book_candidates(&self, _hit: &BookHit, _hashfull: u32, _time_ms: u64) {}
-
-        fn book_reply(
-            &self,
-            _hit: &BookHit,
-            #[cfg(feature = "verbose2")] _hashfull: u32,
-            #[cfg(feature = "verbose2")] _time_ms: u64,
-        ) {
-        }
+        fn book_reply(&self, _hit: &BookHit) {}
 
         #[cfg(feature = "verbose2")]
         fn pv_block(&self, _infos: &[PvInfo]) {}
@@ -4234,8 +4167,8 @@ mod tests {
         #[cfg(feature = "verbose2")]
         fn searched(&self, _sink: PvSink) {}
 
-        #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-        fn breakdown(&self, _results: &[WorkerResult]) {}
+        #[cfg(feature = "verbose2")]
+        fn search_counts(&self, _nodes: u64, _depth: i32) {}
     }
 
     /// An engine for the state a test drives directly. The caller holds

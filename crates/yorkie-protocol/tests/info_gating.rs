@@ -3,12 +3,10 @@
 //! while the initialisation-phase notices are logged in every build.
 //!
 //! The engine is the CSA client, driven by the test server in this process
-//! (`common::server`), which reads what the client reports about a search the
-//! way a USI host reads it: a game whose summary asks for its search to be
-//! reported gets the report lines before the move. The server asks for that in
-//! every build that has a report to send, which is every build from `verbose1`
-//! up. The initialisation-phase notices go to the client's log, which the
-//! server reads back.
+//! (`common::server`), which reads what the client wrote about a search back
+//! from the client's log: the `info` notes logged before the move, and the
+//! statistics line logged after it. The initialisation-phase notices go to the
+//! same log.
 //!
 //! The three build shapes this file distinguishes:
 //!

@@ -34,17 +34,11 @@ const ROUNDS: u64 = 200;
 /// and end it after `after`: the client is mid-search, or about to be.
 fn search_briefly(server: &mut TestServer, id: u64, after: std::time::Duration) {
     let clock = clocks(600_000, 600_000, [0, 0], 0);
-    let max_moves = match yorkie_protocol::config::MAX_MOVES_TO_DRAW {
-        0 => None,
-        n => Some(n as u64),
-    };
     let terms = Terms {
         id,
         client: Color::Black,
         clocks: Some(&clock),
         limit: None,
-        max_moves,
-        report: false,
     };
     let mut summary = Vec::new();
     write_summary(&mut summary, &terms, &Position::startpos(), &[]);

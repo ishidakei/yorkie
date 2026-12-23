@@ -10,11 +10,11 @@
 //! played after its side-to-move line. A key the reader does not know is
 //! skipped, and so is a section it does not know, nested or not.
 //!
-//! Two keys at the top are this client's own, for a server on the same
-//! machine that drives searches rather than plays a game: [`SEARCH_LIMIT_KEY`]
-//! and [`SEARCH_REPORT_KEY`]. No standard key starts with the engine's name,
-//! and a server that does not send them sees the client as it is without them.
-//! A build that cannot do what one of them asks refuses the game.
+//! One key at the top is this client's own, for a server on the same machine
+//! that drives searches rather than plays a game: [`SEARCH_LIMIT_KEY`]. No
+//! standard key starts with the engine's name, and a server that does not send
+//! it sees the client as it is without it. A build that cannot do what it asks
+//! refuses the game.
 
 #[cfg(feature = "verbose2")]
 use yorkie_state::text::atoi_u32;
@@ -29,11 +29,6 @@ use crate::engine::GoParams;
 /// `Yorkie_Search_Limit:depth <N>`. Such a search is the one a USI `go nodes
 /// <N>` or `go depth <N>` runs. Only a `verbose2` build has the limits.
 pub(crate) const SEARCH_LIMIT_KEY: &[u8] = b"Yorkie_Search_Limit";
-
-/// The key that asks for every search of the game to be reported over the
-/// connection as it runs: `Yorkie_Search_Report:YES`. `NO` asks for nothing.
-/// Only a `verbose1` build renders lines to report.
-pub(crate) const SEARCH_REPORT_KEY: &[u8] = b"Yorkie_Search_Report";
 
 /// What bounds every search of a game whose summary carries
 /// [`SEARCH_LIMIT_KEY`].
@@ -168,9 +163,6 @@ pub(crate) struct GameSummary {
     /// the clock, if anything.
     #[cfg(feature = "verbose2")]
     pub(crate) limit: Option<SearchLimit>,
-    /// [`SEARCH_REPORT_KEY`]: every search of the game is reported as it runs.
-    #[cfg(feature = "verbose1")]
-    pub(crate) report: bool,
 }
 
 /// What made a summary unreadable.
@@ -310,8 +302,6 @@ pub(crate) fn parse_game_summary(block: &[u8]) -> Result<GameSummary, SummaryErr
     let mut declaration = Vec::new();
     #[cfg(feature = "verbose2")]
     let mut limit = None;
-    #[cfg(feature = "verbose1")]
-    let mut report = false;
     let mut shared = TimeKeys::default();
     let mut per_side = [TimeKeys::default(); 2];
     let mut remaining = [None; 2];
@@ -401,18 +391,6 @@ pub(crate) fn parse_game_summary(block: &[u8]) -> Result<GameSummary, SummaryErr
                 SEARCH_LIMIT_KEY => {
                     return Err(SummaryError::Unsupported(SEARCH_LIMIT_KEY, b"verbose2"));
                 }
-                #[cfg(feature = "verbose1")]
-                SEARCH_REPORT_KEY => {
-                    report = match value {
-                        b"YES" => true,
-                        b"NO" => false,
-                        _ => return Err(SummaryError::BadValue(SEARCH_REPORT_KEY)),
-                    };
-                }
-                #[cfg(not(feature = "verbose1"))]
-                SEARCH_REPORT_KEY => {
-                    return Err(SummaryError::Unsupported(SEARCH_REPORT_KEY, b"verbose1"));
-                }
                 _ => {}
             },
             Section::Time(side) => {
@@ -455,8 +433,6 @@ pub(crate) fn parse_game_summary(block: &[u8]) -> Result<GameSummary, SummaryErr
         moves,
         #[cfg(feature = "verbose2")]
         limit,
-        #[cfg(feature = "verbose1")]
-        report,
     })
 }
 
@@ -794,26 +770,17 @@ END Position
         );
     }
 
-    #[cfg(feature = "verbose1")]
+    /// `Yorkie_Search_Report` asks for nothing of this client: it is skipped as
+    /// any key the reader does not know, whatever its value, in every build.
     #[test]
-    fn reporting_is_asked_for_with_yes() {
-        let report = |value: &str| parse(&with_top(&format!("Yorkie_Search_Report:{value}\n")));
-        assert!(report("YES").unwrap().report);
-        assert!(!report("NO").unwrap().report);
-        assert!(!parse(&with_top("")).unwrap().report);
-        assert_eq!(
-            report("yes").unwrap_err(),
-            SummaryError::BadValue(SEARCH_REPORT_KEY)
-        );
-    }
-
-    #[cfg(not(feature = "verbose1"))]
-    #[test]
-    fn a_build_without_verbosity_refuses_a_summary_asking_for_reporting() {
-        assert_eq!(
-            parse(&with_top("Yorkie_Search_Report:YES\n")).unwrap_err(),
-            SummaryError::Unsupported(SEARCH_REPORT_KEY, b"verbose1")
-        );
+    fn a_search_report_key_is_skipped_as_an_unknown_key() {
+        let plain = parse(&with_top("")).unwrap();
+        for value in ["YES", "NO", "yes"] {
+            let s = parse(&with_top(&format!("Yorkie_Search_Report:{value}\n"))).unwrap();
+            assert_eq!(s.game_id, plain.game_id);
+            assert_eq!(s.your_turn, plain.your_turn);
+            assert_eq!(s.moves.len(), plain.moves.len());
+        }
     }
 
     #[test]

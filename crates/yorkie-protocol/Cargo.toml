@@ -41,8 +41,8 @@ serde_json = "~1.0"
 # its position reader and game summary writer.
 yorkie-usi = { path = "../yorkie-usi" }
 
-# One axis decides how much a build reports beside the protocol lines, in its
-# log and, in a game whose summary asks for it, to the server as report lines.
+# One axis decides how much a build writes beside the protocol lines: to its
+# log, and from `verbose2` the comment on each move it sends.
 # Each feature contains the one before it, and a build with no verbosity feature
 # is the tournament build, so there is no `verbose0`:
 #
@@ -50,9 +50,7 @@ yorkie-usi = { path = "../yorkie-usi" }
 #     initialisation-phase notices in the log. Those notices are how a failed
 #     startup is diagnosed at all, so every build writes them.
 #   - `verbose1` — adds the diagnostic `info string` lines emitted outside the
-#     initialisation phase, and the per-reply statistics line: what a search
-#     report carries at the least, so a game asking for one is refused below
-#     this feature.
+#     initialisation phase, and the per-reply statistics line.
 #   - `verbose2` — adds the search `info` lines, the comment on each move, and
 #     the search limit a game summary may set (`nodes` or `depth`) in place of
 #     the clock; a game asking for a limit is refused below this feature.

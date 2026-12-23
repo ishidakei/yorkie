@@ -32,10 +32,6 @@ pub struct Go {
     pub nodes: Option<u64>,
     pub depth: Option<u32>,
     pub infinite: bool,
-    pub ponder: bool,
-    /// The first clause that is not a clock and not `ponder`, as written —
-    /// the one a build without search limits names when it refuses the line.
-    pub first_limit_clause: Option<&'static [u8]>,
     /// The first clause with no counterpart over the client's connection:
     /// `movetime`, `mate` or `rtime`.
     pub unsupported: Option<&'static [u8]>,
@@ -76,7 +72,6 @@ pub enum Command<'a> {
     },
     Go(Go),
     Stop,
-    PonderHit,
     GameOver,
     Quit,
     /// `bench` and what follows it.
@@ -104,7 +99,6 @@ pub fn parse_line(input: &[u8]) -> Command<'_> {
         b"go" => parse_go(trimmed, rest),
         b"stop" => Command::Stop,
         b"gameover" => Command::GameOver,
-        b"ponderhit" => Command::PonderHit,
         b"bench" => Command::Bench(rest),
         _ => Command::Unknown(trimmed),
     }
@@ -157,23 +151,7 @@ fn parse_go<'a>(line: &'a [u8], args: &'a [u8]) -> Command<'a> {
     while !rest.is_empty() {
         let (key, after_key) = split_token(rest);
         let (value, after_value) = split_token(after_key);
-        let clause: Option<&'static [u8]> = match key {
-            b"infinite" => Some(b"infinite"),
-            b"mate" => Some(b"mate"),
-            b"depth" => Some(b"depth"),
-            b"nodes" => Some(b"nodes"),
-            b"movetime" => Some(b"movetime"),
-            b"rtime" => Some(b"rtime"),
-            _ => None,
-        };
-        if go.first_limit_clause.is_none() {
-            go.first_limit_clause = clause;
-        }
         match key {
-            b"ponder" => {
-                go.ponder = true;
-                rest = after_key;
-            }
             b"infinite" => {
                 go.infinite = true;
                 rest = after_key;
@@ -261,24 +239,21 @@ mod tests {
     }
 
     #[test]
-    fn go_reads_clocks_limits_and_ponder() {
-        let Command::Go(go) =
-            parse_line(b"go ponder btime 1000 wtime 2000 binc 10 winc 20 byoyomi 0")
+    fn go_reads_clocks_and_limits() {
+        let Command::Go(go) = parse_line(b"go btime 1000 wtime 2000 binc 10 winc 20 byoyomi 0")
         else {
             panic!("not a go");
         };
-        assert!(go.ponder && go.clocked());
+        assert!(go.clocked());
         assert_eq!(
             (go.btime, go.wtime, go.binc, go.winc, go.byoyomi),
             (Some(1000), Some(2000), Some(10), Some(20), Some(0))
         );
-        assert_eq!(go.first_limit_clause, None);
 
         let Command::Go(go) = parse_line(b"go btime 0 depth 6") else {
             panic!("not a go");
         };
         assert_eq!(go.limit(), Some(Limit::Depth(6)));
-        assert_eq!(go.first_limit_clause, Some(&b"depth"[..]));
 
         let Command::Go(go) = parse_line(b"go nodes 5 depth 3") else {
             panic!("not a go");
@@ -289,6 +264,17 @@ mod tests {
             panic!("not a go");
         };
         assert_eq!(go.unsupported, Some(&b"movetime"[..]));
+    }
+
+    /// The bridge gives no ponder move, so a host has nothing to ponder on:
+    /// `go ponder` and `ponderhit` are commands it does not know.
+    #[test]
+    fn go_ponder_and_ponderhit_are_unknown() {
+        assert_eq!(
+            parse_line(b"go ponder btime 1000 wtime 2000 byoyomi 0"),
+            Command::Unknown(b"go ponder btime 1000 wtime 2000 byoyomi 0")
+        );
+        assert_eq!(parse_line(b" ponderhit "), Command::Unknown(b"ponderhit"));
     }
 
     #[test]

@@ -16,13 +16,6 @@
 //! `defer_entries`. A `verbose3` build adds three more: the
 //! value marks of the score the reply rests on.
 //!
-//! A `dupstats` build with `verbose3` also reports, in a game that asks for its
-//! search to be reported, the breakdown of each search before its statistics
-//! line (see [`breakdown`]): the same counts for that search alone, their full
-//! histograms, when each worker finished each iteration and where each worker's
-//! nodes were. A measurement that searches a list of positions, one search
-//! each, reads its per-position lines from them.
-//!
 //! What the line reports is the interval it ends, so composing it must not
 //! disturb what it measures. It is rendered into a stack buffer sized for the
 //! longest line it can produce and handed to the writer as those bytes, so
@@ -40,12 +33,8 @@ use yorkie_search::defer::DeferCounts;
 use yorkie_search::dupstats::{
     DupCounts, EVENT_KEYS, Event, PRESENCE_KEYS, PresenceKind, STORE_KEYS, StoreKind,
 };
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-use yorkie_search::dupstats::{NODE_TYPE_NAMES, NodeHist};
 #[cfg(lazy_smp_spread)]
 use yorkie_search::spread::SpreadCounts;
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-use yorkie_search::timeline::Iteration;
 use yorkie_state::TextWriter;
 #[cfg(all(test, feature = "verbose3"))]
 use yorkie_storage::ValueMarks;
@@ -486,74 +475,6 @@ pub(crate) fn add_spread(results: &[WorkerResult]) {
     INTERVAL.add_spread(&spread);
 }
 
-/// The widest `iter` line: the lead, every key and a 20-digit value for each, a
-/// move and a root-entry word, and the root-move split's moves and values.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-const ITER_LINE: usize = 1024;
-
-/// Hand `emit` the `iter` line of iteration `it` of worker `worker`:
-///
-/// `iter worker=<w> depth=<d> done=<0|1> us=<µs> nodes=<n> fl=<n> fh=<n>
-/// move=<usi> value=<v> changed=<0|1> first=<n> rest=<n>
-/// root=<none|self|other|prev|unknown> split=<usi>:<n>,… other=<n>`
-///
-/// `split` is the iteration's [`yorkie_search::timeline::RootSplit`]: each of
-/// the first root moves it searched with the nodes under it, in the order it
-/// first searched them (`none` when it searched none), and `other` the nodes
-/// under every root move past those.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-fn iteration_line(worker: u8, it: &Iteration, emit: &mut impl FnMut(&[u8])) {
-    let mut bytes = [0u8; ITER_LINE];
-    let mut out = TextWriter::new(&mut bytes);
-    out.bytes(b"iter worker=")
-        .u64(u64::from(worker))
-        .bytes(b" depth=")
-        .i64(i64::from(it.depth))
-        .bytes(b" done=")
-        .u64(u64::from(it.completed))
-        .bytes(b" us=")
-        .u64(it.micros)
-        .bytes(b" nodes=")
-        .u64(it.nodes)
-        .bytes(b" fl=")
-        .u64(u64::from(it.fail_lows))
-        .bytes(b" fh=")
-        .u64(u64::from(it.fail_highs))
-        .bytes(b" move=");
-    match it.best {
-        Some(mv) => yorkie_state::write_usi_move(mv, &mut out),
-        None => {
-            out.bytes(b"none");
-        }
-    }
-    out.bytes(b" value=")
-        .i64(i64::from(it.value))
-        .bytes(b" changed=")
-        .u64(u64::from(it.best_changed))
-        .bytes(b" first=")
-        .u64(it.first_move_nodes)
-        .bytes(b" rest=")
-        .u64(it.other_move_nodes)
-        .bytes(b" root=")
-        .bytes(it.root_entry.key().as_bytes())
-        .bytes(b" split=");
-    let mut named = 0;
-    for (mv, nodes) in it.split.named() {
-        if named != 0 {
-            out.byte(b',');
-        }
-        yorkie_state::write_usi_move(mv, &mut out);
-        out.byte(b':').u64(nodes);
-        named += 1;
-    }
-    if named == 0 {
-        out.bytes(b"none");
-    }
-    out.bytes(b" other=").u64(it.split.rest);
-    debug_assert!(!out.overflowed(), "the widest line fits ITER_LINE");
-    emit(out.as_bytes());
-}
-
 /// Read the interval's tally and reset it to zero, so what is returned covers
 /// exactly the interval since the previous take or clear.
 pub(crate) fn take_search_counts() -> SearchCounts {
@@ -563,62 +484,6 @@ pub(crate) fn take_search_counts() -> SearchCounts {
 /// Drop the interval's tally, so what came before is attributed to no reply.
 pub(crate) fn clear_search_counts() {
     INTERVAL.clear();
-}
-
-/// The items of a line [`render`] composed: what follows its prefix, starting
-/// with the space before the first item.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-fn line_items(line: &[u8]) -> &[u8] {
-    line.trim_prefix(PREFIX)
-}
-
-/// The widest `nodehist` line: the lead, two keys and their 20-digit values,
-/// then every bucket of the three rows as a 20-digit value and a comma.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-const NODE_HIST_LINE: usize = 64
-    + 4 * U64_DIGITS
-    + (yorkie_search::dupstats::NODE_PLY_BUCKETS
-        + yorkie_search::dupstats::NODE_DEPTH_BUCKETS
-        + NODE_TYPE_NAMES.len())
-        * (U64_DIGITS + 1);
-
-/// Hand `emit` the `nodehist` line of worker `worker`:
-///
-/// `nodehist worker=<w> nodes=<n> ply=<n>,… depth=<n>,…
-/// type=<pv>,<cut>,<all>,<qs>`
-///
-/// `ply` has one value per ply from 0, `depth` one per remaining depth from 0
-/// (0 is the quiescence search); each list stops at its last non-zero bucket,
-/// and the last bucket of [`NodeHist`] holds every deeper one.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-fn node_hist_line(worker: u8, hist: &NodeHist, emit: &mut impl FnMut(&[u8])) {
-    fn row(out: &mut TextWriter<'_>, name: &[u8], values: &[u64]) {
-        let len = values.iter().rposition(|&n| n != 0).map_or(1, |i| i + 1);
-        out.byte(b' ').bytes(name).byte(b'=');
-        for (i, n) in values[..len].iter().enumerate() {
-            if i != 0 {
-                out.byte(b',');
-            }
-            out.u64(*n);
-        }
-    }
-    let mut bytes = [0u8; NODE_HIST_LINE];
-    let mut out = TextWriter::new(&mut bytes);
-    out.bytes(b"nodehist worker=")
-        .u64(u64::from(worker))
-        .bytes(b" nodes=")
-        .u64(hist.total());
-    row(&mut out, b"ply", &hist.ply);
-    row(&mut out, b"depth", &hist.depth);
-    out.bytes(b" type=");
-    for (i, n) in hist.node_type.iter().enumerate() {
-        if i != 0 {
-            out.byte(b',');
-        }
-        out.u64(*n);
-    }
-    debug_assert!(!out.overflowed(), "the widest line fits NODE_HIST_LINE");
-    emit(out.as_bytes());
 }
 
 /// The stack buffer a line is composed in.
@@ -648,7 +513,7 @@ impl StatsBuf {
 ///
 /// Write the line for the interval a reply ends to `w`, and start the next
 /// interval: the allocations and search counts it reports are taken, not read.
-/// The CSA client writes it to its log, and reports it in a game that asks.
+/// The CSA client writes it to its log.
 pub(crate) fn emit_stats<W: Write + ?Sized>(
     w: &mut W,
     #[cfg(feature = "verbose3")] marks: ReplyMarks,
@@ -772,145 +637,6 @@ fn dup_items(search: &SearchCounts) -> impl Iterator<Item = (&'static str, u64)>
         .chain(EVENT_KEYS.into_iter().zip(events))
         .chain(DUP_TAIL_KEYS.into_iter().zip(tail))
 }
-
-/// The widest histogram line: the `duphist ` lead and a key, then each
-/// dimension's name and its buckets as 20-digit values.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-const HIST_LINE: usize = 1024;
-
-/// Hand `emit` the body of each histogram line of `search`: first the bucket
-/// labels of every dimension (`duphist buckets depth=1-2,3-5,… ply=… lost=…`),
-/// then one line per store outcome, presence outcome and event, with that count
-/// broken down over each dimension (`duphist <key> depth=<n>,<n>,… ply=…`) —
-/// the three overwrites of a deeper entry also over the depth they lost
-/// (`lost=<1>,<2>,<3>,<4+>`) — and last the workers' spread
-/// (`duphist spread behind=<0>,<1>,<2>,<3+>`).
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-fn histogram_lines(search: &SearchCounts, emit: &mut impl FnMut(&[u8])) {
-    use yorkie_search::dupstats::{BUCKET_NAMES, DIM_NAMES, LOST_BUCKET_NAMES, LOST_NAME};
-
-    let mut bytes = [0u8; HIST_LINE];
-    let mut out = TextWriter::new(&mut bytes);
-    out.bytes(b"duphist buckets");
-    let lost: &[&str] = &LOST_BUCKET_NAMES;
-    for (name, labels) in DIM_NAMES
-        .iter()
-        .zip(BUCKET_NAMES)
-        .chain([(&LOST_NAME, lost)])
-    {
-        out.byte(b' ').bytes(name.as_bytes()).byte(b'=');
-        for (i, label) in labels.iter().enumerate() {
-            if i != 0 {
-                out.byte(b',');
-            }
-            out.bytes(label.as_bytes());
-        }
-    }
-    debug_assert!(!out.overflowed(), "the widest line fits HIST_LINE");
-    emit(out.as_bytes());
-
-    let lost_rows = Event::ALL.map(|event| event.lost_row().map(|row| &search.dup.ow_lost[row]));
-    let hists = STORE_KEYS
-        .iter()
-        .zip(&search.dup.stores)
-        .map(|kh| (kh, None))
-        .chain(
-            PRESENCE_KEYS
-                .iter()
-                .zip(&search.dup.presence)
-                .map(|kh| (kh, None)),
-        )
-        .chain(EVENT_KEYS.iter().zip(&search.dup.events).zip(lost_rows));
-    for ((key, hist), lost) in hists {
-        out.clear();
-        out.bytes(b"duphist ").bytes(key.as_bytes());
-        for ((name, labels), row) in DIM_NAMES.iter().zip(BUCKET_NAMES).zip(hist) {
-            out.byte(b' ').bytes(name.as_bytes()).byte(b'=');
-            for (i, n) in row[..labels.len()].iter().enumerate() {
-                if i != 0 {
-                    out.byte(b',');
-                }
-                out.u64(*n);
-            }
-        }
-        if let Some(lost) = lost {
-            out.byte(b' ').bytes(LOST_NAME.as_bytes()).byte(b'=');
-            for (i, n) in lost.iter().enumerate() {
-                if i != 0 {
-                    out.byte(b',');
-                }
-                out.u64(*n);
-            }
-        }
-        debug_assert!(!out.overflowed(), "the widest line fits HIST_LINE");
-        emit(out.as_bytes());
-    }
-
-    out.clear();
-    out.bytes(b"duphist spread behind=");
-    for (i, n) in search.spread.behind_hist.iter().enumerate() {
-        if i != 0 {
-            out.byte(b',');
-        }
-        out.u64(*n);
-    }
-    emit(out.as_bytes());
-}
-
-/// What the workers of one search, `results`, counted: the counts the
-/// statistics line carries, for that search alone.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-fn search_counts(results: &[WorkerResult]) -> SearchCounts {
-    let tally = Tally::new();
-    for r in results {
-        tally.add(r);
-    }
-    tally.add_spread(&Spread::of(results));
-    tally.take()
-}
-
-/// Hand `emit`, one line at a time, the breakdown of the search whose workers
-/// left `results` (none for a reply that searched nothing), each line after
-/// the [`BREAKDOWN_LEAD`] that tells it from the search's other lines:
-///
-/// - `posstats<items>`: the statistics line's search counts for this search
-///   alone, without the allocations;
-/// - the `duphist` lines of [`histogram_lines`] over those counts;
-/// - each worker's `iter` lines ([`iteration_line`]), worker by worker;
-/// - each worker's `nodehist` line ([`node_hist_line`]).
-///
-/// A measurement that runs one search per position names the position on each
-/// line itself, and sums the `duphist` lines over its positions for the run.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-pub(crate) fn breakdown(results: &[WorkerResult], mut emit: impl FnMut(&[u8])) {
-    let mut bytes = [0u8; MAX_LINE + BREAKDOWN_LEAD.len() + 16];
-    let mut line = |body: &[u8]| {
-        let mut out = TextWriter::new(&mut bytes);
-        out.bytes(BREAKDOWN_LEAD).bytes(body);
-        debug_assert!(!out.overflowed(), "the widest breakdown line fits");
-        emit(out.as_bytes());
-    };
-    let counts = search_counts(results);
-    let mut buf = StatsBuf::new();
-    let items = render(&mut buf, 0, counts, ReplyMarks::NONE).map_or(&b""[..], line_items);
-    let mut posstats = [0u8; MAX_LINE + 16];
-    let mut out = TextWriter::new(&mut posstats);
-    out.bytes(b"posstats").bytes(items);
-    line(out.as_bytes());
-    histogram_lines(&counts, &mut line);
-    for r in results {
-        for it in r.timeline.iterations() {
-            iteration_line(r.timeline.worker, it, &mut line);
-        }
-    }
-    for r in results {
-        node_hist_line(r.timeline.worker, &r.node_hist, &mut line);
-    }
-}
-
-/// What every line of a [`breakdown`] starts with.
-#[cfg(all(feature = "dupstats", feature = "verbose3"))]
-pub(crate) const BREAKDOWN_LEAD: &[u8] = b"dupstats ";
 
 #[cfg(test)]
 mod tests {
@@ -1522,68 +1248,6 @@ mod tests {
                 }
             );
             assert_eq!(Spread::of(&[]), Spread::default());
-        }
-
-        #[test]
-        fn the_histogram_lines_carry_every_outcome_and_the_spread() {
-            #[cfg(feature = "verbose3")]
-            {
-                use yorkie_search::dupstats::Overwrite;
-                let mut dup = DupCounts::ZERO;
-                dup.count_store(StoreKind::New, Where::new(4, 2, false, true, 1));
-                dup.count_overwrite(
-                    Overwrite::Shallower {
-                        by: Event::OwShallowOther,
-                        lost: 2,
-                    },
-                    Where::new(7, 9, true, false, 0),
-                );
-                dup.count(Event::TtCut, Where::new(3, 1, false, false, 5));
-                let search = SearchCounts {
-                    dup,
-                    ..SearchCounts::default()
-                };
-                let mut lines: Vec<String> = Vec::new();
-                histogram_lines(&search, &mut |l: &[u8]| {
-                    lines.push(String::from_utf8(l.to_vec()).expect("text"));
-                });
-                assert_eq!(
-                    lines.len(),
-                    1 + STORE_KEYS.len() + PRESENCE_KEYS.len() + EVENT_KEYS.len() + 1
-                );
-                assert_eq!(
-                    lines[0],
-                    "duphist buckets depth=1-2,3-5,6-9,10+ ply=0-3,4-7,8-11,12-19,20+ \
-                     type=pv,cut,all move=none,1,2-4,5+ lost=1,2,3,4+"
-                );
-                assert_eq!(
-                    lines[1],
-                    "duphist st_new depth=0,1,0,0 ply=1,0,0,0,0 type=0,1,0 move=0,1,0,0"
-                );
-                let line = |key: &str| {
-                    let lead = format!("duphist {key} ");
-                    lines
-                        .iter()
-                        .find(|l| l.starts_with(&lead))
-                        .cloned()
-                        .unwrap_or_default()
-                };
-                assert_eq!(
-                    line("ow_shallow_other"),
-                    "duphist ow_shallow_other depth=0,0,1,0 ply=0,0,1,0,0 type=1,0,0 \
-                     move=1,0,0,0 lost=0,1,0,0"
-                );
-                assert_eq!(
-                    line("ow_shallow_self"),
-                    "duphist ow_shallow_self depth=0,0,0,0 ply=0,0,0,0,0 type=0,0,0 \
-                     move=0,0,0,0 lost=0,0,0,0"
-                );
-                assert_eq!(
-                    line("tt_cut"),
-                    "duphist tt_cut depth=0,1,0,0 ply=1,0,0,0,0 type=0,0,1 move=0,0,0,1"
-                );
-                assert_eq!(lines[lines.len() - 1], "duphist spread behind=0,0,0,0");
-            }
         }
     }
 }

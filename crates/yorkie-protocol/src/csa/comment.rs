@@ -1,15 +1,20 @@
 //! The comment a `verbose2` build appends to each move it sends: the search's
-//! evaluation and principal variation, in the form floodgate's bridge between
-//! a USI engine and a CSA server writes them.
+//! evaluation and principal variation, in the form of the extension CSA
+//! servers widely use for them, then the search's node count and depth; or,
+//! for a book move, the book it came from.
 //!
 //! The comment follows the move on the same line, after a comma:
-//! `+7776FU,'* 30 -3334FU +2726FU`. After `'* ` comes the evaluation in
-//! centipawns from Black's point of view, then the principal variation in CSA
-//! notation from the move after the one sent, each move preceded by a single
-//! space. A server that knows the extension writes what follows the comma into
-//! its game record as a comment and judges the move alone; the extension is
-//! not part of the protocol, and a server that follows the standard strictly
-//! may take the line for an illegal move.
+//! `+7776FU,'* 30 -3334FU +2726FU nodes=622041 depth=14`. After `'* ` comes the
+//! evaluation in centipawns from Black's point of view, then the principal
+//! variation in CSA notation from the move after the one sent, each move
+//! preceded by a single space, then ` nodes=<n> depth=<d>`: the nodes every
+//! worker of the search that chose the move searched, and the depth that
+//! search completed. A field is `<name>=<value>`, and no CSA move has an `=` in
+//! it, so a reader tells the fields from the variation's moves. A server that
+//! knows the extension writes what follows the comma into its game record as a
+//! comment and judges the move alone; the extension is not part of the
+//! protocol, and a server that follows the standard strictly may take the line
+//! for an illegal move.
 //!
 //! What gets a comment, and what is sent in the cases with no plain
 //! centipawn figure:
@@ -27,13 +32,17 @@
 //!   `'* 30`. The evaluation is still the search's verdict on the move.
 //! - A move in the variation that is not legal where it stands ends the
 //!   variation before it, so the server is never sent a move it could not
-//!   read. A variation too long for the line is cut at a move boundary.
-//! - A book move: no comment. Nothing was searched, and the book's stored
-//!   value is not this engine's evaluation of the position.
+//!   read. A variation too long for the line is cut at a move boundary; the
+//!   node count and depth after it are always sent whole.
+//! - A book move: `'book=yorkie` or `'book=ybb`, the book that answered, as a
+//!   plain comment with no `*`. Nothing was searched, so there is no
+//!   evaluation, node count or depth, and the book's stored value is not this
+//!   engine's evaluation of the position.
 //! - `%TORYO` and `%KACHI`: no comment. They end the game rather than move in
 //!   it, and the extension is defined for moves.
 
 use yorkie_search::VALUE_DECISIVE;
+use yorkie_search::book::BookSource;
 use yorkie_state::{CSA_MOVE_LEN, Color, CsaMoveBuf, Move, Position, TextWriter, parse_csa_move};
 use yorkie_storage::Value;
 
@@ -53,7 +62,15 @@ pub(crate) struct Commentary {
     score: Value,
     /// Its moves, the root move first.
     pv: Vec<Move>,
+    /// The nodes every worker searched and the depth the chosen one
+    /// completed, once the search that owes the move has ended.
+    counts: Option<(u64, i32)>,
+    /// The book the owed move was played from, when a book answered.
+    book: Option<BookSource>,
 }
+
+/// Room the ` nodes=<n> depth=<d>` fields are composed in.
+const COUNTS_BYTES: usize = 64;
 
 impl Commentary {
     /// Nothing reported, and no move owed.
@@ -63,6 +80,8 @@ impl Commentary {
             reported: false,
             score: 0,
             pv: Vec::new(),
+            counts: None,
+            book: None,
         }
     }
 
@@ -74,6 +93,8 @@ impl Commentary {
             None => self.root = Some(root.clone()),
         }
         self.reported = false;
+        self.counts = None;
+        self.book = None;
     }
 
     /// The search reported its first line.
@@ -84,20 +105,35 @@ impl Commentary {
         self.pv.extend_from_slice(pv);
     }
 
-    /// Nothing reported so far is to be sent: the reply did not come from the
-    /// search.
-    pub(crate) fn forget(&mut self) {
-        self.reported = false;
+    /// The search ended: every worker searched `nodes` nodes, and the worker
+    /// whose move is played completed `depth`.
+    pub(crate) fn counts(&mut self, nodes: u64, depth: i32) {
+        self.counts = Some((nodes, depth));
     }
 
-    /// Append the comment for `mv` to `out`, a comma first; nothing when no
-    /// reported line starts with `mv`, or when the comment would not fit in
-    /// `room` bytes of `out`.
+    /// The reply comes from `source`, not from the search: nothing reported so
+    /// far is to be sent.
+    pub(crate) fn book(&mut self, source: BookSource) {
+        self.reported = false;
+        self.counts = None;
+        self.book = Some(source);
+    }
+
+    /// Append the comment for `mv` to `out`, a comma first; nothing when the
+    /// move came from no book and no reported line starts with `mv`, or when
+    /// the comment would not fit in `room` bytes of `out`.
     #[expect(
         clippy::needless_range_loop,
         reason = "each move is read from the variation by its index, not held by an iterator over it"
     )]
     pub(crate) fn write(&self, mv: Move, out: &mut TextWriter<'_>, room: usize) {
+        if let Some(source) = self.book {
+            let name = source.name();
+            if out.len() + b",'book=".len() + name.len() <= room {
+                out.bytes(b",'book=").bytes(name);
+            }
+            return;
+        }
         let Some(root) = &self.root else {
             return;
         };
@@ -108,9 +144,18 @@ impl Commentary {
         let mut head = TextWriter::new(&mut bytes);
         head.bytes(b",'* ")
             .i64(black_cp(self.score, root.side_to_move()));
-        if out.len() + head.len() > room {
+        let mut count_bytes = [0u8; COUNTS_BYTES];
+        let mut tail = TextWriter::new(&mut count_bytes);
+        if let Some((nodes, depth)) = self.counts {
+            tail.bytes(b" nodes=")
+                .u64(nodes)
+                .bytes(b" depth=")
+                .i64(i64::from(depth));
+        }
+        if out.len() + head.len() + tail.len() > room {
             return;
         }
+        let room = room - tail.len();
         out.bytes(head.as_bytes());
         let mut pos = root.clone();
         let _ = pos.do_move(mv);
@@ -123,6 +168,7 @@ impl Commentary {
             out.byte(b' ').bytes(buf.format(m));
             let _ = pos.do_move(m);
         }
+        out.bytes(tail.as_bytes());
     }
 }
 
@@ -243,11 +289,7 @@ mod tests {
         let mut out = TextWriter::new(&mut bytes);
         c.write(moves(&root, &["2g2f"])[0], &mut out, 64);
         assert!(out.is_empty());
-        // Nor does a move once the line is forgotten, or once another move is
-        // owed.
-        c.forget();
-        c.write(pv[0], &mut out, 64);
-        assert!(out.is_empty());
+        // Nor does a move once another move is owed.
         c.report(0, &pv);
         c.begin(&root);
         c.write(pv[0], &mut out, 64);
@@ -268,5 +310,77 @@ mod tests {
         assert!(rest.as_bytes().chunks(8).all(|m| m[0] == b' '));
         // Room for less than the evaluation: no comment at all.
         assert_eq!(comment(&root, 0, &pv, 3), "");
+    }
+
+    #[test]
+    fn the_node_count_and_depth_follow_the_variation() {
+        let root = Position::startpos();
+        let pv = moves(&root, &["7g7f", "3c3d", "2g2f"]);
+        let mut c = Commentary::new();
+        c.begin(&root);
+        c.report(0, &pv);
+        c.counts(622_041, 14);
+        let mut bytes = [0u8; COMMENT_BYTES];
+        let mut out = TextWriter::new(&mut bytes);
+        c.write(pv[0], &mut out, COMMENT_BYTES);
+        assert_eq!(
+            out.as_bytes(),
+            b",'* 0 -3334FU +2726FU nodes=622041 depth=14"
+        );
+        // A move owed anew has no counts until its search ends.
+        c.begin(&root);
+        c.report(0, &pv);
+        let mut out = TextWriter::new(&mut bytes);
+        c.write(pv[0], &mut out, COMMENT_BYTES);
+        assert_eq!(out.as_bytes(), b",'* 0 -3334FU +2726FU");
+    }
+
+    #[test]
+    fn a_cut_variation_still_ends_with_the_whole_counts() {
+        let root = Position::startpos();
+        let shuffle = ["2h3h", "8b7b", "3h2h", "7b8b"];
+        let usi: Vec<&str> = shuffle.iter().copied().cycle().take(600).collect();
+        let pv = moves(&root, &usi);
+        let mut c = Commentary::new();
+        c.begin(&root);
+        c.report(0, &pv);
+        c.counts(u64::MAX, i32::MAX);
+        let mut bytes = [0u8; 4 * COMMENT_BYTES];
+        let mut out = TextWriter::new(&mut bytes);
+        c.write(pv[0], &mut out, COMMENT_BYTES);
+        let text = String::from_utf8(out.as_bytes().to_vec()).unwrap();
+        assert!(text.len() <= COMMENT_BYTES);
+        let tail = format!(" nodes={} depth={}", u64::MAX, i32::MAX);
+        assert!(tail.len() <= COUNTS_BYTES);
+        let variation = text.strip_suffix(&tail).unwrap();
+        let rest = variation.strip_prefix(",'* 0").unwrap();
+        assert_eq!(rest.len() % 8, 0);
+        assert!(variation.len() + tail.len() + 8 > COMMENT_BYTES);
+    }
+
+    #[test]
+    fn a_book_move_names_its_book_and_nothing_else() {
+        let root = Position::startpos();
+        let pv = moves(&root, &["7g7f", "3c3d"]);
+        for (source, want) in [
+            (BookSource::Yorkie, &b",'book=yorkie"[..]),
+            (BookSource::Ybb, b",'book=ybb"),
+        ] {
+            let mut c = Commentary::new();
+            c.begin(&root);
+            // A line a stale search reported, starting with the book's move.
+            c.report(0, &pv);
+            c.counts(100, 3);
+            c.book(source);
+            let mut bytes = [0u8; 64];
+            let mut out = TextWriter::new(&mut bytes);
+            c.write(pv[0], &mut out, 64);
+            assert_eq!(out.as_bytes(), want);
+            // The next move owed comes from no book until one answers.
+            c.begin(&root);
+            let mut out = TextWriter::new(&mut bytes);
+            c.write(pv[0], &mut out, 64);
+            assert!(out.is_empty());
+        }
     }
 }

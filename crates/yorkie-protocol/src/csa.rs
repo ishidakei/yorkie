@@ -23,32 +23,25 @@
 //! its own rule; where the summary names that rule (`Declaration`) and it is
 //! not the build's, the client says so in the log when the game is offered.
 //!
-//! A build with `verbose2`, the one whose search reports its score and
+//! A build with `verbose2`, the one whose search renders its score and
 //! principal variation, appends them to each move the search chose, as the
 //! comment floodgate defines (`+7776FU,'* 30 -3334FU`); the comment module
 //! says what is sent in each case. Every other build sends the bare move.
 //!
+//! What the client sends is decided when it is built, and is the same whoever
+//! its server is: the lines of the protocol, each move with the comment a
+//! `verbose2` build appends to it. Everything else the engine renders — its
+//! notices, the PV lines, the statistics line — goes to its log alone.
+//!
 //! A server on the same machine can drive searches through the client rather
-//! than play games against it, with two keys of the client's own in the game
-//! summary (the summary module names them):
+//! than play games against it, with a key of the client's own in the game
+//! summary (the summary module names it): `Yorkie_Search_Limit:nodes <N>` or
+//! `Yorkie_Search_Limit:depth <N>` bounds every search of the game in place of
+//! the clock, a search to that many nodes or to that depth, as a USI host asks
+//! for with `go nodes <N>` or `go depth <N>`. A build without `verbose2` has no
+//! limits, and refuses such a game.
 //!
-//! - `Yorkie_Search_Limit:nodes <N>` or `Yorkie_Search_Limit:depth <N>`
-//!   bounds every search of the game in place of the clock: a search to that
-//!   many nodes or to that depth, as a USI host asks for with `go nodes <N>`
-//!   or `go depth <N>`. A build without `verbose2` has no limits, and refuses
-//!   such a game.
-//! - `Yorkie_Search_Report:YES` sends, during each search of the game, every
-//!   line the search renders, in USI form — the PV lines, a book hit's lines,
-//!   the diagnostic `info string` lines and the statistics line — each the
-//!   moment it is rendered, as one line prefixed with `'`,
-//!   which no CSA move or command starts with. They are sent while the move
-//!   is owed and before it: nothing after the move, nothing once the game is
-//!   over. The move itself goes out as in any game, and maps onto USI's
-//!   `bestmove` (`%TORYO` its `resign`, `%KACHI` its `win`); the reply the
-//!   engine expects after it is the second move of the last PV line. A build
-//!   without `verbose1` renders nothing to report, and refuses such a game.
-//!
-//! Neither key changes anything else. A game's position comes with its moves,
+//! The key changes nothing else. A game's position comes with its moves,
 //! so repetitions are judged over the history as after a USI `position …
 //! moves …`; every new game empties the transposition table and the histories
 //! through the same reset as a USI `usinewgame`; a game given back after a
@@ -133,8 +126,6 @@ use yorkie_state::{Color, TextWriter};
 use yorkie_storage::clear_alloc_count;
 
 use crate::ENGINE_NAME;
-#[cfg(feature = "verbose2")]
-use crate::book_info;
 use crate::engine::{
     Engine, EngineSink, GoOutcome, NOTICE_BYTES, PositionSfen, ReadyOutcome, Reply,
 };
@@ -376,15 +367,7 @@ fn install_sigterm_handler() -> io::Result<()> {
 
 /// Where the engine's output goes in this client: its move to the server
 /// through the client's connection (`WIRE`), and everything else to its log
-/// (`LOG`) — and, in a game whose summary asks for its search to be reported,
-/// to the server as well, as report lines. Zero-sized, so a clone is nothing at
-/// all.
-///
-/// In such a game the server is sent, during each search, every line the
-/// search renders, in USI form: the PV lines as the main worker produces them,
-/// the final PV block, a book hit's lines, the diagnostic `info string` lines
-/// and the statistics line. Each goes out the moment it is rendered, and all
-/// of them before the move.
+/// (`LOG`). Zero-sized, so a clone is nothing at all.
 #[derive(Clone, Copy)]
 pub struct CsaSink;
 
@@ -405,42 +388,29 @@ impl CsaSink {
         cursor.position() as usize
     }
 
-    /// Send `reply`, with the statistics line of the search it ends: in a
-    /// game that reports its searches, the line goes to the server before the
-    /// move, where a USI host reads it before `bestmove`; otherwise the move
-    /// goes out first, and the line only to the log.
+    /// Send `reply`, then log the statistics line of the search it ends.
     fn answer(&self, reply: Reply, #[cfg(feature = "verbose3")] marks: ReplyMarks) {
+        // The counts are taken before the move goes out, so that the interval
+        // the line reports ends at the move: what this process allocates once
+        // the server has the move belongs to the next reply, however soon this
+        // thread runs again. Writing the line to the log can wait.
         #[cfg(feature = "verbose1")]
         let mut bytes = [0u8; LOG_LINE_BYTES];
         #[cfg(feature = "verbose1")]
-        if WIRE.reporting() {
-            let len = self.stats(
-                &mut bytes,
-                #[cfg(feature = "verbose3")]
-                marks,
-            );
-            WIRE.report(&bytes[..len]);
-            send_reply(reply);
-            LOG.notes(&bytes[..len]);
-            return;
-        }
-        // The move goes out first; what the log says about it can wait.
+        let len = self.stats(
+            &mut bytes,
+            #[cfg(feature = "verbose3")]
+            marks,
+        );
         send_reply(reply);
         #[cfg(feature = "verbose1")]
-        {
-            let len = self.stats(
-                &mut bytes,
-                #[cfg(feature = "verbose3")]
-                marks,
-            );
-            LOG.notes(&bytes[..len]);
-        }
+        LOG.notes(&bytes[..len]);
     }
 
-    /// One PV line of the final block, to the server if the game reports its
-    /// searches, and to the log; the first line is also what the comment on
-    /// the move is composed from. The lines the main worker writes while it
-    /// searches take the same way through the search's [`PvSink`].
+    /// One PV line of the final block, to the log; the first line is also what
+    /// the comment on the move is composed from. The lines the main worker
+    /// writes while it searches take the same way through the search's
+    /// [`PvSink`].
     #[cfg(feature = "verbose2")]
     fn log_pv(&self, info: &PvInfo) {
         if info.multipv == 1 {
@@ -450,7 +420,6 @@ impl CsaSink {
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
         let len = cursor.position() as usize;
-        WIRE.report(&bytes[..len]);
         LOG.notes(&bytes[..len]);
     }
 }
@@ -463,7 +432,6 @@ impl EngineSink for CsaSink {
 
     #[cfg(feature = "verbose1")]
     fn diagnostic(&self, msg: &[u8]) {
-        WIRE.report_parts(&[b"info string ", msg]);
         LOG.note(&[b"info string ", msg]);
     }
 
@@ -475,37 +443,9 @@ impl EngineSink for CsaSink {
         );
     }
 
-    /// A book hit's candidate lines are reported to a server that asks for
-    /// the search; this client's log records the move it chose, which is the
-    /// reply.
-    #[cfg(feature = "verbose2")]
-    fn book_candidates(&self, hit: &BookHit, hashfull: u32, time_ms: u64) {
-        if !WIRE.reporting() {
-            return;
-        }
-        let mut bytes = [0u8; INFO_BYTES];
-        for line in &hit.info_lines {
-            let mut body = TextWriter::new(&mut bytes);
-            book_info::write_candidate(&mut body, line, hashfull, time_ms);
-            WIRE.report_parts(&[b"info ", body.as_bytes()]);
-        }
-    }
-
-    fn book_reply(
-        &self,
-        hit: &BookHit,
-        #[cfg(feature = "verbose2")] hashfull: u32,
-        #[cfg(feature = "verbose2")] time_ms: u64,
-    ) {
+    fn book_reply(&self, hit: &BookHit) {
         #[cfg(feature = "verbose2")]
-        wire::forget_line();
-        #[cfg(feature = "verbose2")]
-        if WIRE.reporting() {
-            let mut bytes = [0u8; INFO_BYTES];
-            let mut body = TextWriter::new(&mut bytes);
-            book_info::write_played(&mut body, hit, hashfull, time_ms);
-            WIRE.report_parts(&[b"info ", body.as_bytes()]);
-        }
+        wire::book_line(hit.source);
         self.answer(
             Reply::BestMove { mv: hit.best },
             #[cfg(feature = "verbose3")]
@@ -520,8 +460,7 @@ impl EngineSink for CsaSink {
         }
     }
 
-    /// The main worker logs its PV lines while it searches, sends them to a
-    /// server that asks for them, and keeps the last first line, which
+    /// The main worker logs its PV lines while it searches, and keeps the last first line, which
     /// [`Self::searched`] hands on to the comment.
     #[cfg(feature = "verbose2")]
     fn pv_sink(&self) -> PvSink {
@@ -535,13 +474,9 @@ impl EngineSink for CsaSink {
         }
     }
 
-    /// Sent to a server that asks for the search, before the statistics line;
-    /// the log has the statistics line alone.
-    #[cfg(all(feature = "dupstats", feature = "verbose3"))]
-    fn breakdown(&self, results: &[yorkie_search::WorkerResult]) {
-        if WIRE.reporting() {
-            crate::stats::breakdown(results, |line| WIRE.report(line));
-        }
+    #[cfg(feature = "verbose2")]
+    fn search_counts(&self, nodes: u64, depth: i32) {
+        wire::report_counts(nodes, depth);
     }
 }
 
@@ -1097,8 +1032,6 @@ impl CsaEngine {
                     self.engine.new_game()?;
                 }
                 let game = self.session.game().expect("an offered game");
-                #[cfg(feature = "verbose1")]
-                WIRE.set_reporting(game.summary.report);
                 let mut bytes = [0u8; 512];
                 let mut agree = TextWriter::new(&mut bytes);
                 agree.bytes(b"AGREE ").bytes(&game.summary.game_id);
@@ -1388,10 +1321,6 @@ impl CsaEngine {
                 out.bytes(b"; every search to depth ").u64(u64::from(d));
             }
             None => {}
-        }
-        #[cfg(feature = "verbose1")]
-        if s.report {
-            out.bytes(b"; every search reported to the server");
         }
         LOG.note(&[out.as_bytes()]);
     }

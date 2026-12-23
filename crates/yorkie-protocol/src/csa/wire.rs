@@ -6,13 +6,16 @@
 //! the line a reply goes out as.
 //!
 //! In a `verbose2` build a move the search chose carries the search's
-//! evaluation and principal variation as a comment on the same line (the
-//! `comment` module beside this one). The comment is composed before the line is
+//! evaluation, principal variation, node count and depth as a comment on the
+//! same line, and a book move the book it came from (the `comment` module
+//! beside this one). The comment is composed before the line is
 //! written, so the move and its comment go out in the one write.
 
 #[cfg(feature = "verbose2")]
 use std::cell::UnsafeCell;
 
+#[cfg(feature = "verbose2")]
+use yorkie_search::book::BookSource;
 pub(crate) use yorkie_search::csa_log::LOG;
 #[cfg(feature = "verbose2")]
 use yorkie_search::csa_wire::REPLY_TEXT_BYTES;
@@ -64,12 +67,22 @@ pub(crate) fn report_line(score: Value, pv: &[Move]) {
     unsafe { (*COMMENTARY.0.get()).report(score, pv) };
 }
 
-/// The reply about to be sent was not searched, and carries no comment. The
-/// search thread calls this before its reply.
+/// The search ended: every worker searched `nodes` nodes, and the worker whose
+/// move is played completed `depth`. The search thread calls this before its
+/// reply.
 #[cfg(feature = "verbose2")]
-pub(crate) fn forget_line() {
+pub(crate) fn report_counts(nodes: u64, depth: i32) {
     // SAFETY: as for `report_line`.
-    unsafe { (*COMMENTARY.0.get()).forget() };
+    unsafe { (*COMMENTARY.0.get()).counts(nodes, depth) };
+}
+
+/// The reply about to be sent was not searched but played from `source`, and
+/// its comment names that book. The search thread calls this before its
+/// reply.
+#[cfg(feature = "verbose2")]
+pub(crate) fn book_line(source: BookSource) {
+    // SAFETY: as for `report_line`.
+    unsafe { (*COMMENTARY.0.get()).book(source) };
 }
 
 /// Send the engine's reply, if a move is owed.
@@ -167,25 +180,30 @@ mod tests {
         let mut c = Commentary::new();
         c.begin(&root);
         c.report(90, &pv);
+        c.counts(4321, 9);
         assert_eq!(
             composed(Reply::BestMove { mv: pv[0] }, &c),
-            b"+7776FU,'* 100 -3334FU +2726FU"
+            b"+7776FU,'* 100 -3334FU +2726FU nodes=4321 depth=9"
         );
     }
 
     #[cfg(feature = "verbose2")]
     #[test]
-    fn resigning_declaring_and_a_book_move_carry_no_comment() {
+    fn resigning_and_declaring_carry_no_comment_and_a_book_move_its_book() {
         let root = Position::startpos();
         let pv = usi_moves(&root, &["7g7f", "3c3d"]);
         let mut c = Commentary::new();
         c.begin(&root);
         c.report(90, &pv);
+        c.counts(1000, 5);
         assert_eq!(composed(Reply::Resign, &c), b"%TORYO");
         assert_eq!(composed(Reply::Win, &c), b"%KACHI");
         // A book move, even one a stale line happens to start with.
-        c.forget();
-        assert_eq!(composed(Reply::BestMove { mv: pv[0] }, &c), b"+7776FU");
+        c.book(BookSource::Ybb);
+        assert_eq!(
+            composed(Reply::BestMove { mv: pv[0] }, &c),
+            b"+7776FU,'book=ybb"
+        );
         // And a move with no line reported since it came to be owed.
         c.report(90, &pv);
         c.begin(&root);
@@ -202,9 +220,12 @@ mod tests {
         let mut c = Commentary::new();
         c.begin(&root);
         c.report(0, &pv);
+        c.counts(u64::MAX, i32::MAX);
         let line = composed(Reply::BestMove { mv: pv[0] }, &c);
         assert!(line.len() <= REPLY_TEXT_BYTES);
         assert!(line.starts_with(b"+2838HI,'* 0 -8272HI +3828HI"));
+        let counts = format!(" nodes={} depth={}", u64::MAX, i32::MAX);
+        assert!(line.ends_with(counts.as_bytes()));
         assert!(!line.contains(&b'\n'));
     }
 }

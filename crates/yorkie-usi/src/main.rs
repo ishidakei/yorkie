@@ -18,15 +18,18 @@ usage:
   yorkie-usi [--engine PATH]   # speak USI on standard input and output
   yorkie-usi [--engine PATH] --print-engine
                                # print the engine binary's path and exit
-The engine is a `yorkie` binary built with at least `verbose1` (with
-`verbose2` for `go nodes`, `go depth`, `go infinite` and `bench`), for example:
+The engine is a `yorkie` binary of any build. Every build plays a `go` on
+the clock and answers it with `bestmove`. A build with `verbose2`, for example
   cargo build --release -p yorkie -F verbose2
-By default it is the `yorkie` beside this binary; --engine, or the environment
-variable YORKIE_USI_ENGINE, names another.
+also gives each searched move one `info` line with its score and principal
+variation, and runs `go nodes`, `go depth`, `go infinite` and `bench`, which
+any other build answers with an error line.
+By default the engine is the `yorkie` beside this binary; --engine, or the
+environment variable YORKIE_USI_ENGINE, names another.
 environment:
   YORKIE_USI_ENGINE  the engine binary
   YORKIE_CSA_LOG     optional: the file the engine's session log, and this
-                     bridge's notes, are appended to
+                     bridge's notes, are appended to; standard error when unset
 ";
 
 fn main() -> ExitCode {
@@ -76,10 +79,10 @@ fn main() -> ExitCode {
     };
     match bridge.run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Fault::Refused(why)) => {
+        Err(Fault::NotStarted(why)) => {
             let path = engine.as_os_str().as_bytes();
-            let _ = write_refusal(&mut io::stdout().lock(), b"info string ", path, why);
-            let _ = write_refusal(&mut io::stderr().lock(), b"error: ", path, why);
+            let _ = write_not_started(&mut io::stdout().lock(), b"info string ", path, why);
+            let _ = write_not_started(&mut io::stderr().lock(), b"error: ", path, why);
             ExitCode::from(1)
         }
         Err(Fault::EngineGone) => {
@@ -95,16 +98,14 @@ fn main() -> ExitCode {
     }
 }
 
-/// The line that says why the engine binary cannot be driven, after `lead`.
-fn write_refusal(out: &mut impl Write, lead: &[u8], path: &[u8], why: &str) -> io::Result<()> {
+/// The line that says the engine binary did not start, after `lead`.
+fn write_not_started(out: &mut impl Write, lead: &[u8], path: &[u8], why: &str) -> io::Result<()> {
     out.write_all(lead)?;
+    out.write_all(b"the engine ")?;
     out.write_all(path)?;
-    out.write_all(b" cannot be driven: ")?;
+    out.write_all(b" ")?;
     out.write_all(why.as_bytes())?;
-    out.write_all(
-        b". The engine must be a `yorkie` built with at least `verbose1`, for example \
-          `cargo build --release -p yorkie -F verbose2`\n",
-    )?;
+    out.write_all(b"\n")?;
     out.flush()
 }
 

@@ -118,8 +118,8 @@ impl Server {
         }
     }
 
-    /// The client's move, without the comment a build that reports its search
-    /// appends; relayed back with its time, as a server does.
+    /// The client's move, without the comment a `verbose2` build appends;
+    /// relayed back with its time, as a server does.
     fn relay_move(&mut self) -> String {
         let line = self.line();
         let mv = line.split(',').next().expect("a move").to_owned();

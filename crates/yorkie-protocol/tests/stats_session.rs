@@ -1,11 +1,11 @@
 //! The per-reply statistics line, from the outside: where it sits in what the
-//! engine reports about a reply and what one reply's number covers.
+//! engine writes about a reply and what one reply's number covers.
 //!
 //! Each test plays the engine's CSA client from the test server in this process
-//! (`common::server`). Every game the server offers asks for its search to be
-//! reported, and the transcript it returns is the report lines followed by the
-//! move as a `bestmove` line: the statistics line is the last report line
-//! before the move.
+//! (`common::server`). The transcript the server returns for a reply is what
+//! the client logged about it — the search's `info` lines, then the
+//! statistics line the client logs once the move is sent — followed by the
+//! move as a `bestmove` line.
 //!
 //! Gated on `verbose1`, which is the feature that installs the counting
 //! allocator and writes the line at all; a build without it is covered by
@@ -134,7 +134,7 @@ fn any_legal_move(pos: &yorkie_state::Position) -> String {
 ///
 /// The `alloc` count is the whole process's: in this test that is the client's
 /// session thread, its search workers, and the test server's own thread, which
-/// allocates as it reads the report lines — so a count of zero is not what a
+/// allocates as it reads the client's log — so a count of zero is not what a
 /// reply can show here, whatever the engine allocates. What the test pins
 /// instead is which interval a block is counted in. Three replies of one game,
 /// each to a second of byoyomi, are compared: the blocks the test allocates

@@ -2,10 +2,12 @@
 //!
 //! The test plays the server's part of the protocol, the way the USI bridge
 //! does: each search is a game it offers, from a position given as the
-//! arguments of a USI `position` command, under a search limit or a clock, and
-//! with the search reported as it runs. What comes back is the client's report
-//! lines — the lines the USI bridge prints for that search — and its move as a
-//! `bestmove` line, so a test reads the same transcript a USI host would.
+//! arguments of a USI `position` command, under a search limit or a clock.
+//! What comes back is a transcript of the search in USI form: the `info` lines
+//! the client logged while it searched — its PV lines and its diagnostic `info
+//! string` lines, in a build that writes them — then the statistics line it
+//! logged for the reply, in a build that writes one, and its move as a
+//! `bestmove` line.
 //!
 //! The client searches with whatever network the test staged
 //! ([`super::stage_configured_eval_dir`] or [`super::stage_engine_eval_root`]),
@@ -33,10 +35,6 @@ use yorkie_usi::usi::{Command, parse_line};
 
 pub use yorkie_usi::usi::Limit;
 
-/// Whether the games offered ask for the search to be reported: in every build
-/// that has a report to send.
-const REPORT: bool = cfg!(feature = "verbose1");
-
 /// How long the server waits for any one line before the test fails.
 const LINE_WAIT: Duration = Duration::from_secs(120);
 
@@ -44,8 +42,22 @@ const LINE_WAIT: Duration = Duration::from_secs(120);
 const LINE_ROOM: usize = 1 << 16;
 
 /// The room taken for one reply's transcript: more than a search of a few
-/// thousand nodes reports.
+/// thousand nodes logs.
 const TRANSCRIPT_ROOM: usize = 1 << 16;
+
+/// How long the server waits for a reply's statistics line to reach the log
+/// in a game it keeps open: the client logs it after its move, and a reply
+/// whose every count is zero writes none.
+const STATS_WAIT: Duration = Duration::from_secs(3);
+
+/// How often the log is read again while the server waits on it.
+const LOG_POLL: Duration = Duration::from_millis(5);
+
+/// Room for what the client logs past a mark while a test waits on it.
+const LOG_ROOM: usize = 1 << 20;
+
+/// What starts a note in the log, after its timestamp.
+const NOTE: &str = " # ";
 
 /// What a test sets on the client before it starts, beside the network.
 #[derive(Default)]
@@ -68,7 +80,7 @@ pub struct Options {
 /// How the client answered a game it was offered.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// It agreed, searched, and the transcript is what it reported and moved.
+    /// It agreed, searched, and the transcript is what it logged and moved.
     Played(String),
     /// It refused the game.
     Rejected,
@@ -191,11 +203,16 @@ impl TestServer {
         self.buf.trim_end_matches(['\r', '\n'])
     }
 
-    /// The next line that is not a keep-alive or a report line.
+    /// The next line that is not a keep-alive. The client sends nothing but
+    /// the lines of the protocol.
     pub fn protocol_line(&mut self) -> String {
         loop {
             let line = self.line();
-            if !line.is_empty() && !line.starts_with('\'') {
+            assert!(
+                !line.starts_with('\''),
+                "a line outside the protocol: {line}"
+            );
+            if !line.is_empty() {
                 return line;
             }
         }
@@ -219,12 +236,10 @@ impl TestServer {
     }
 
     /// Offer a game from the current position, the client to move, under
-    /// `limit` or `clocks` (both `None`: a game with no clock and no limit),
-    /// with its search reported in a build that has a report (`verbose1` and
-    /// up; the tournament build refuses a game that asks for one); play it to
-    /// the client's move and end it.
+    /// `limit` or `clocks` (both `None`: a game with no clock and no limit);
+    /// play it to the client's move and end it.
     pub fn offer(&mut self, limit: Option<Limit>, clocks: Option<&Clocks>) -> Answer {
-        self.offer_with(limit, clocks, REPORT, false)
+        self.offer_with(limit, clocks, false)
     }
 
     /// [`Self::offer`] for a game the client is expected to agree to.
@@ -243,7 +258,7 @@ impl TestServer {
     /// [`Self::search`], with the game kept open after the client's move, so
     /// that [`Self::reply`] carries it on with the opponent's move.
     pub fn search_and_keep(&mut self, limit: Option<Limit>, clocks: Option<&Clocks>) -> String {
-        match self.offer_with(limit, clocks, REPORT, true) {
+        match self.offer_with(limit, clocks, true) {
             Answer::Played(transcript) => transcript,
             Answer::Rejected => panic!("the client refused the game; its log:\n{}", self.log()),
         }
@@ -251,10 +266,11 @@ impl TestServer {
 
     /// In the game kept open, relay the client's move back with `spent_ms`
     /// charged to it, then the opponent's `usi` move with `opponent_ms`
-    /// charged; the client searches again, and its report and move come back
-    /// as from [`Self::search`]. The game stays open.
+    /// charged; the client searches again, and the transcript of that search
+    /// comes back as from [`Self::search`]. The game stays open.
     pub fn reply(&mut self, usi: &str, spent_ms: u64, opponent_ms: u64) -> String {
         let (mut pos, client) = self.open.take().expect("a game kept open");
+        let mark = self.log_len();
         let mut text = Vec::new();
         let last = *self.held.as_ref().expect("the client's move");
         write_move(&mut text, last);
@@ -264,7 +280,7 @@ impl TestServer {
         write_move(&mut text, reply);
         text.extend_from_slice(format!(",T{opponent_ms}\n").as_bytes());
         self.writer.write_all(&text).expect("send");
-        let transcript = self.collect(&mut pos);
+        let transcript = self.collect(&mut pos, mark, None, false);
         self.open = Some((pos, client));
         transcript
     }
@@ -276,85 +292,173 @@ impl TestServer {
         }
     }
 
-    fn offer_with(
-        &mut self,
-        limit: Option<Limit>,
-        clocks: Option<&Clocks>,
-        report: bool,
-        keep: bool,
-    ) -> Answer {
+    fn offer_with(&mut self, limit: Option<Limit>, clocks: Option<&Clocks>, keep: bool) -> Answer {
         self.end_game();
         self.games += 1;
         let spec = self.positions.current();
         let client = spec.pos.side_to_move();
-        let max_moves = match yorkie_protocol::config::MAX_MOVES_TO_DRAW {
-            0 => None,
-            n => Some(n as u64),
-        };
         let terms = Terms {
             id: self.games,
             client,
             clocks,
             limit,
-            max_moves,
-            report,
         };
         let mut summary = Vec::new();
         write_summary(&mut summary, &terms, &spec.start, &spec.moves);
         let mut pos = spec.pos.clone();
+        let mark = self.log_len();
         self.writer.write_all(&summary).expect("send");
         let answer = self.protocol_line();
         if answer.starts_with("REJECT") {
             return Answer::Rejected;
         }
         assert_eq!(answer, format!("AGREE usi-{}", self.games));
-        self.send(&format!("START:usi-{}", self.games));
-        let transcript = self.collect(&mut pos);
+        let start = format!("START:usi-{}", self.games);
+        self.send(&start);
+        let transcript = self.collect(&mut pos, mark, Some(&start), !keep);
         if keep
             && !transcript.ends_with("bestmove resign\n")
             && !transcript.ends_with("bestmove win\n")
         {
             self.open = Some((pos, client));
-        } else {
+        } else if keep {
             self.send("#CHUDAN");
         }
         Answer::Played(transcript)
     }
 
-    /// Read the client's report lines and its move; the move is played on
-    /// `pos` and kept for [`Self::reply`].
-    fn collect(&mut self, pos: &mut Position) -> String {
-        // The report's length varies with its time fields; with its room taken
-        // at once, collecting a reply allocates the same however long it is.
-        let mut transcript = String::with_capacity(TRANSCRIPT_ROOM);
-        loop {
+    /// Read the client's move, and the transcript of the search it ends from
+    /// the log past `mark`; the move is played on `pos` and kept for
+    /// [`Self::reply`]. The search's lines are the `info` notes logged after
+    /// the line `start` was received (from `mark` itself when `None`) and
+    /// before the move was sent; its statistics line is the first logged after
+    /// the move. With `end`, the game is ended once the move is in, and the log
+    /// is read once the client has noted the game over, by which time its
+    /// search has been joined and everything about the reply is in.
+    fn collect(&mut self, pos: &mut Position, mark: u64, start: Option<&str>, end: bool) -> String {
+        let line = loop {
             let line = self.read_into_buf();
             if line.is_empty() {
                 self.send("");
                 continue;
             }
-            if let Some(report) = line.strip_prefix('\'') {
-                transcript.push_str(report);
-                transcript.push('\n');
+            break line.to_owned();
+        };
+        let usi = match line.as_str() {
+            "%TORYO" => "resign".to_owned(),
+            "%KACHI" => "win".to_owned(),
+            _ => {
+                let csa = line.split(',').next().unwrap_or(&line);
+                let m = parse_csa_move(csa.as_bytes(), pos)
+                    .unwrap_or_else(|_| panic!("an illegal move from the client: {line}"));
+                self.held = Some(m);
+                pos.do_move(m);
+                usi_text(m)
+            }
+        };
+        let sent = format!(" > {line}");
+        let log = if end {
+            self.send("#CHUDAN");
+            self.wait_for_log(mark, LINE_WAIT, |tail| tail.contains(" # game over: "))
+                .unwrap_or_else(|| panic!("the client never noted the game over"))
+        } else if cfg!(feature = "verbose1") {
+            let stats = |tail: &str| {
+                tail.split_once(sent.as_str())
+                    .is_some_and(|(_, after)| after.contains(" # info string stats "))
+            };
+            self.wait_for_log(mark, STATS_WAIT, stats)
+                .unwrap_or_else(|| self.log_from(mark))
+        } else {
+            self.log_from(mark)
+        };
+        // The transcript's room is taken at once, so collecting a reply
+        // allocates the same however long it is.
+        let mut transcript = String::with_capacity(TRANSCRIPT_ROOM);
+        let started = start.map(|s| format!(" < {s}"));
+        let mut searching = started.is_none();
+        let mut moved = false;
+        for logged in log.lines() {
+            if !searching {
+                searching = started.as_deref().is_some_and(|s| logged.ends_with(s));
                 continue;
             }
-            let line = line.to_owned();
-            let usi = match line.as_str() {
-                "%TORYO" => "resign".to_owned(),
-                "%KACHI" => "win".to_owned(),
-                _ => {
-                    let csa = line.split(',').next().unwrap_or(&line);
-                    let m = parse_csa_move(csa.as_bytes(), pos)
-                        .unwrap_or_else(|_| panic!("an illegal move from the client: {line}"));
-                    self.held = Some(m);
-                    pos.do_move(m);
-                    usi_text(m)
+            if !moved {
+                if logged.ends_with(sent.as_str()) {
+                    moved = true;
+                } else if let Some((_, note)) = logged.split_once(NOTE)
+                    && note.starts_with("info ")
+                {
+                    transcript.push_str(note);
+                    transcript.push('\n');
                 }
+                continue;
+            }
+            if let Some((_, note)) = logged.split_once(NOTE)
+                && note.starts_with("info string stats ")
+            {
+                transcript.push_str(note);
+                transcript.push('\n');
+                break;
+            }
+        }
+        transcript.push_str("bestmove ");
+        transcript.push_str(&usi);
+        transcript.push('\n');
+        transcript
+    }
+
+    /// How long the client's log is now, in bytes.
+    fn log_len(&self) -> u64 {
+        std::fs::metadata(&self.log).map_or(0, |m| m.len())
+    }
+
+    /// What the client logged past `mark`.
+    fn log_from(&self, mark: u64) -> String {
+        let bytes = std::fs::read(&self.log).unwrap_or_default();
+        let from = (mark as usize).min(bytes.len());
+        String::from_utf8_lossy(&bytes[from..]).into_owned()
+    }
+
+    /// What the client logged past `mark`, once `done` holds of it; `None`
+    /// when it does not within `wait`.
+    ///
+    /// The client counts the whole process's allocations into the reply that
+    /// follows, and how many times this polls depends on how fast the client
+    /// is: the polls read into room taken once, so that they allocate nothing.
+    fn wait_for_log(
+        &self,
+        mark: u64,
+        wait: Duration,
+        done: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let until = std::time::Instant::now() + wait;
+        let mut room = vec![0u8; LOG_ROOM];
+        loop {
+            let mut len = 0;
+            if let Ok(mut file) = std::fs::File::open(&self.log)
+                && file.seek(SeekFrom::Start(mark)).is_ok()
+            {
+                while len < room.len() {
+                    match file.read(&mut room[len..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => len += n,
+                    }
+                }
+            }
+            assert!(len < room.len(), "the client's log outgrew its room");
+            // A line the client is still writing may end mid-character.
+            let tail = match std::str::from_utf8(&room[..len]) {
+                Ok(tail) => tail,
+                Err(e) => std::str::from_utf8(&room[..e.valid_up_to()]).unwrap_or_default(),
             };
-            transcript.push_str("bestmove ");
-            transcript.push_str(&usi);
-            transcript.push('\n');
-            return transcript;
+            if done(tail) {
+                return Some(tail.to_owned());
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(LOG_POLL);
         }
     }
 

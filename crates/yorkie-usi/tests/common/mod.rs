@@ -1,13 +1,13 @@
 //! Shared helpers for the tests that play the engine through the bridge.
 //!
-//! The engine behind the bridge is a `yorkie` built with at least `verbose1`.
 //! The build that made this test binary made the bridge, but not necessarily
-//! such an engine: a build with no feature is the tournament engine, which has
-//! no search report. So the engine is built here, by cargo, into a target
-//! directory of its own under this package's scratch directory: the same
-//! profile as this test binary, the config this test binary was built under,
-//! and the feature the bridge needs (`verbose2`, which every `go` these tests
-//! send takes). The rest of the environment is this test's own, `RUSTFLAGS`
+//! the engine a test needs behind it: most send a `go` with a search limit,
+//! which only a `yorkie` built with `verbose2` takes, and read the `info` line
+//! of the comment that build's moves carry. So the engine is built here, by
+//! cargo, into a target directory of its own under this package's scratch
+//! directory: the same profile as this test binary, the config this test
+//! binary was built under, and the features the test names (`verbose2` unless
+//! it names others, or none for the tournament engine). The rest of the environment is this test's own, `RUSTFLAGS`
 //! included, so the engine is compiled for the machines this test binary is.
 //! After the first test, cargo finds it fresh and the build is a check; tests
 //! that run at once wait on cargo's own lock.
@@ -23,7 +23,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The features of the engine every test plays through the bridge.
+/// The features of the engine a test plays through the bridge unless it names
+/// others.
 const ENGINE_FEATURES: &str = "yorkie/verbose2";
 
 /// The config file named when this test binary was built, if any.
@@ -100,9 +101,8 @@ pub fn engine_with(tag: &str, overrides: &[(&str, &str)]) -> PathBuf {
     build_engine(tag, ENGINE_FEATURES, overrides)
 }
 
-/// [`engine_with`] for an engine built with `features` (a cargo `-F` list,
-/// which names at least the features the bridge needs) in place of the usual
-/// ones.
+/// [`engine_with`] for an engine built with `features` (a cargo `-F` list;
+/// empty for none) in place of the usual ones.
 pub fn engine_with_features(tag: &str, features: &str, overrides: &[(&str, &str)]) -> PathBuf {
     build_engine(tag, features, overrides)
 }
@@ -128,11 +128,14 @@ fn build_engine(tag: &str, features: &str, overrides: &[(&str, &str)]) -> PathBu
     let target = scratch.join("target");
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(&root)
-        .args(["build", "--offline", "-p", "yorkie", "-F", features])
+        .args(["build", "--offline", "-p", "yorkie"])
         .arg("--target-dir")
         .arg(&target)
         .env("YORKIE_CONFIG", &config)
         .env("CARGO_TERM_COLOR", "never");
+    if !features.is_empty() {
+        cmd.args(["-F", features]);
+    }
     if !cfg!(debug_assertions) {
         cmd.arg("--release");
     }

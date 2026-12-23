@@ -21,6 +21,17 @@ use crate::usi::{Limit, Start};
 /// The most moves a `position` may carry: the engine refuses a longer game.
 pub const MAX_POSITION_MOVES: usize = 1024;
 
+// `MAX_MOVES_TO_DRAW`, compiled in from the build configuration.
+include!(concat!(env!("OUT_DIR"), "/bridge_config.rs"));
+
+/// The move limit every summary states, the engine's own: the engine takes it
+/// from the same configuration when it is built, and plays no game whose limit
+/// is longer than its own. `None` states none.
+pub const MAX_MOVES: Option<u64> = match MAX_MOVES_TO_DRAW {
+    0 => None,
+    n => Some(n),
+};
+
 /// Why a `position` was refused, naming what the diagnostic quotes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal<'a> {
@@ -215,10 +226,6 @@ pub struct Terms<'a> {
     pub client: Color,
     pub clocks: Option<&'a Clocks>,
     pub limit: Option<Limit>,
-    /// The move limit to state; `None` states none.
-    pub max_moves: Option<u64>,
-    /// Ask for the search to be reported.
-    pub report: bool,
 }
 
 /// Append the CSA text of `m`.
@@ -249,7 +256,7 @@ pub fn write_summary(out: &mut Vec<u8>, terms: &Terms<'_>, start: &Position, mov
         sign(terms.client),
         sign(start.side_to_move()),
     );
-    if let Some(n) = terms.max_moves {
+    if let Some(n) = MAX_MOVES {
         let _ = writeln!(out, "Max_Moves:{n}");
     }
     match terms.limit {
@@ -260,9 +267,6 @@ pub fn write_summary(out: &mut Vec<u8>, terms: &Terms<'_>, start: &Position, mov
             let _ = writeln!(out, "Yorkie_Search_Limit:depth {d}");
         }
         None => {}
-    }
-    if terms.report {
-        out.extend_from_slice(b"Yorkie_Search_Report:YES\n");
     }
     if let Some(c) = terms.clocks {
         for side in [Color::Black, Color::White] {
@@ -352,8 +356,6 @@ mod tests {
                 client: Color::Black,
                 clocks: Some(&clocks),
                 limit: Some(Limit::Depth(3)),
-                max_moves: Some(512),
-                report: true,
             },
             &s.start,
             &s.moves,
@@ -363,14 +365,17 @@ mod tests {
             "Game_ID:usi-7\n",
             "Your_Turn:+\n",
             "To_Move:+\n",
-            "Max_Moves:512\n",
             "Yorkie_Search_Limit:depth 3\n",
-            "Yorkie_Search_Report:YES\n",
             "BEGIN Time-\nTime_Unit:1msec\nTotal_Time:2000\nByoyomi:0\nIncrement:20\nEND Time-\n",
             "P9+KY+KE+GI+KI+OU+KI+GI+KE+KY\n+\n+7776FU\n-3334FU\nEND Position\n",
         ] {
             assert!(text.contains(want), "{want:?} missing from:\n{text}");
         }
         assert!(text.ends_with("END Game_Summary\n"));
+        match MAX_MOVES {
+            Some(n) => assert!(text.contains(&format!("\nMax_Moves:{n}\n")), "{text}"),
+            None => assert!(!text.contains("Max_Moves"), "{text}"),
+        }
+        assert!(!text.contains("Yorkie_Search_Report"), "{text}");
     }
 }

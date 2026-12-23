@@ -1,9 +1,19 @@
 //! The bridge driven over USI against a stand-in client: this test binary
 //! itself, started by the bridge through a small script, plays the client's
-//! part of the protocol — it logs in, agrees to the games it is offered (or
-//! refuses those that ask for a report, when told to), reports one PV line and
-//! a statistics line, and plays the first legal move — and records every line
-//! it receives, so the tests can read what the bridge sent it.
+//! part of the protocol — it logs in, agrees to the games it is offered, and
+//! plays the first legal move — and records every line it receives, so the
+//! tests can read what the bridge sent it. Its mode says which client it
+//! stands in for:
+//!
+//! - `commented`: a client built with `verbose2`, whose move carries the
+//!   comment with its score, variation, node count and depth, and which takes
+//!   a search limit;
+//! - `book`: as `commented`, every move played from a book, its comment
+//!   naming the book;
+//! - `bare`: a client built without it, whose move is the move alone, and
+//!   which refuses a game whose summary asks for a search limit;
+//! - `silent`: one whose search does not end by itself, and sends no move;
+//! - `slow`: as `commented`, its move sent a moment after the search starts.
 
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::net::TcpStream;
@@ -20,6 +30,12 @@ use yorkie_state::{
 const FAKE_VAR: &str = "YORKIE_USI_TEST_FAKE";
 const RECORD_VAR: &str = "YORKIE_USI_TEST_RECORD";
 const LINE_WAIT: Duration = Duration::from_secs(30);
+
+/// The score, from Black's point of view, the stand-in's comment carries.
+const COMMENT_SCORE: i64 = 12;
+/// The node count and the depth the stand-in's comment carries.
+const COMMENT_NODES: u64 = 1234;
+const COMMENT_DEPTH: u32 = 7;
 
 // --- The stand-in client.
 
@@ -67,17 +83,25 @@ fn stand_in_client() {
     let mut line = String::new();
     let play = |pos: &mut Position, out: &mut TcpStream| {
         let m = first_legal(pos);
-        let text = format!(
-            "'info depth 1 seldepth 1 multipv 1 score cp 0 nodes 1 pv {}\n'info string stats nodes=1\n",
-            usi(m)
-        );
-        out.write_all(text.as_bytes()).unwrap();
-        if mode != "silent" {
-            out.write_all(format!("{}\n", csa(m)).as_bytes()).unwrap();
-            // As the engine does: its log has a line after the move, often
-            // in the same moment, and then nothing until the server answers.
-            eprintln!("2026-01-01T00:00:00.000Z # info string stats nodes=1");
-        }
+        let line = match mode.as_str() {
+            "silent" => return,
+            "bare" => format!("{}\n", csa(m)),
+            "book" => format!("{},'book=yorkie\n", csa(m)),
+            "slow" => {
+                std::thread::sleep(Duration::from_millis(300));
+                format!("{},'* {COMMENT_SCORE}\n", csa(m))
+            }
+            _ => {
+                let mut after = pos.clone();
+                after.do_move(m);
+                let reply = csa(first_legal(&after));
+                format!(
+                    "{},'* {COMMENT_SCORE} {reply} nodes={COMMENT_NODES} depth={COMMENT_DEPTH}\n",
+                    csa(m)
+                )
+            }
+        };
+        out.write_all(line.as_bytes()).unwrap();
     };
     loop {
         line.clear();
@@ -102,8 +126,8 @@ fn stand_in_client() {
                 continue;
             }
             let s = summary.take().unwrap();
-            let reports = s.iter().any(|l| l == "Yorkie_Search_Report:YES");
-            if mode == "no-report" && reports {
+            let limited = s.iter().any(|l| l.starts_with("Yorkie_Search_Limit:"));
+            if mode == "bare" && limited {
                 out.write_all(b"REJECT\n").unwrap();
                 continue;
             }
@@ -292,20 +316,23 @@ fn spec_move(moves: &str, next: &str) -> Move {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_game_on_the_clock_is_one_csa_game_and_the_clocks_follow_each_go() {
-    let mut s = Session::start("normal", "clock");
+    let mut s = Session::start("commented", "clock");
     s.ready();
     s.send("usinewgame");
     s.send("position startpos");
     s.send("go btime 10000 wtime 10000 binc 100 winc 100");
     let lines = s.until(|l| l.starts_with("bestmove"));
+    // The comment's score is Black's, and Black is to move; its variation
+    // follows the move.
     assert_eq!(
-        lines[..2],
+        lines,
         [
-            "info depth 1 seldepth 1 multipv 1 score cp 0 nodes 1 pv 1g1f",
-            "info string stats nodes=1"
+            format!(
+                "info depth {COMMENT_DEPTH} nodes {COMMENT_NODES} score cp {COMMENT_SCORE} pv 1g1f 1a1b"
+            ),
+            "bestmove 1g1f".to_string()
         ]
     );
-    assert_eq!(lines[2], "bestmove 1g1f");
     s.send("position startpos moves 1g1f 1c1d");
     s.send("go btime 9500 wtime 10050 binc 100 winc 100");
     assert_eq!(
@@ -318,19 +345,24 @@ fn a_game_on_the_clock_is_one_csa_game_and_the_clocks_follow_each_go() {
     assert!(status.success());
     let summaries = record.iter().filter(|l| *l == "BEGIN Game_Summary").count();
     assert_eq!(
-        summaries, 3,
-        "two tries at start-up and one game: {record:?}"
+        summaries, 1,
+        "one game, and nothing offered before it: {record:?}"
     );
-    for want in [
-        "Total_Time:10000",
-        "Increment:100",
-        "Time_Unit:1msec",
-        "Yorkie_Search_Report:YES",
-    ] {
+    for want in ["Total_Time:10000", "Increment:100", "Time_Unit:1msec"] {
         assert!(
             record.iter().any(|l| l == want),
             "{want} missing: {record:?}"
         );
+    }
+    assert!(
+        !record
+            .iter()
+            .any(|l| l.starts_with("Yorkie_Search_") || l.starts_with("REJECT")),
+        "a game on the clock asks for nothing of the client's own: {record:?}"
+    );
+    match yorkie_usi::game::MAX_MOVES {
+        Some(n) => assert!(record.contains(&format!("Max_Moves:{n}")), "{record:?}"),
+        None => assert!(!record.iter().any(|l| l.starts_with("Max_Moves:"))),
     }
     // Black's 10000 + 100 - 600 = 9500 and White's 10000 + 100 - 50 = 10050.
     let own = csa_text("", "1g1f");
@@ -350,7 +382,7 @@ fn csa_text(before: &str, mv: &str) -> String {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_position_that_does_not_continue_the_game_starts_another() {
-    let mut s = Session::start("normal", "another");
+    let mut s = Session::start("commented", "another");
     s.ready();
     s.send("position startpos");
     s.send("go btime 1000 wtime 1000");
@@ -365,7 +397,7 @@ fn a_position_that_does_not_continue_the_game_starts_another() {
     s.send("quit");
     let (_, _, record) = s.wait();
     let summaries = record.iter().filter(|l| *l == "BEGIN Game_Summary").count();
-    assert_eq!(summaries, 5, "three games after the two tries: {record:?}");
+    assert_eq!(summaries, 3, "three games: {record:?}");
     // Each game ended before the next was offered. The last one ends as the
     // client is told to exit, which may come before it reads the end.
     let games: Vec<&String> = record
@@ -373,7 +405,7 @@ fn a_position_that_does_not_continue_the_game_starts_another() {
         .filter(|l| *l == "#CHUDAN" || *l == "BEGIN Game_Summary")
         .collect();
     assert_eq!(
-        games[2..6],
+        games[..4],
         [
             "BEGIN Game_Summary",
             "#CHUDAN",
@@ -386,13 +418,20 @@ fn a_position_that_does_not_continue_the_game_starts_another() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn a_limited_search_is_a_game_of_one_move() {
-    let mut s = Session::start("normal", "limit");
+    let mut s = Session::start("commented", "limit");
     s.ready();
     s.send("position startpos moves 7g7f");
     s.send("go nodes 1000");
+    // White is to move: the comment's score is turned to White's.
     assert_eq!(
-        s.until(|l| l.starts_with("bestmove")).last().unwrap(),
-        "bestmove 1a1b"
+        s.until(|l| l.starts_with("bestmove")),
+        [
+            format!(
+                "info depth {COMMENT_DEPTH} nodes {COMMENT_NODES} score cp {} pv 1a1b 1g1f",
+                -COMMENT_SCORE
+            ),
+            "bestmove 1a1b".to_string()
+        ]
     );
     s.send("go depth 3");
     s.until(|l| l.starts_with("bestmove"));
@@ -414,6 +453,67 @@ fn a_limited_search_is_a_game_of_one_move() {
     );
 }
 
+/// A client built without `verbose2` sends its move bare, and refuses a game
+/// that asks for a search limit: a clocked `go` is answered with `bestmove`
+/// alone, and each command that needs a limit with an error line, after which
+/// the bridge goes on serving.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_client_without_limits_or_comment_plays_on_the_clock_and_refuses_the_rest() {
+    let mut s = Session::start("bare", "bare");
+    s.ready();
+    s.send("position startpos");
+    s.send("go btime 1000 wtime 1000 byoyomi 100");
+    assert_eq!(
+        s.until(|l| l.starts_with("bestmove")),
+        ["bestmove 1g1f"],
+        "no info line for a move without the comment"
+    );
+    for (command, error) in [
+        (
+            "go nodes 1000",
+            "info string go error: the engine refused the game; no search started",
+        ),
+        (
+            "go depth 3",
+            "info string go error: the engine refused the game; no search started",
+        ),
+        (
+            "go infinite",
+            "info string go error: the engine refused the game; no search started",
+        ),
+        (
+            "go",
+            "info string go error: the engine refused the game; no search started",
+        ),
+        (
+            "bench 16 1 3 default depth",
+            "info string bench error: the engine refused the game; no search started",
+        ),
+    ] {
+        s.send(command);
+        s.send("isready");
+        let lines = s.until(|l| l == "readyok");
+        assert!(lines.iter().any(|l| l == error), "{command}: {lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("bestmove")),
+            "{command}: {lines:?}"
+        );
+    }
+    // Still serving: a game on the clock again.
+    s.send("position startpos moves 7g7f 3c3d");
+    s.send("go btime 1000 wtime 1000 byoyomi 100");
+    assert_eq!(s.until(|l| l.starts_with("bestmove")), ["bestmove 1g1f"]);
+    s.send("quit");
+    let (status, _, record) = s.wait();
+    assert!(status.success());
+    assert_eq!(
+        record.iter().filter(|l| l.starts_with("START:")).count(),
+        2,
+        "only the two games on the clock started: {record:?}"
+    );
+}
+
 /// A `bench` line the bridge cannot read is refused with a line naming why,
 /// and runs no position: neither a table size that is not a number nor a limit
 /// type that is neither `depth` nor `nodes`. `current` benches the session's
@@ -421,7 +521,7 @@ fn a_limited_search_is_a_game_of_one_move() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn bench_refuses_what_it_cannot_read_and_current_is_one_position() {
-    let mut s = Session::start("normal", "bench-arguments");
+    let mut s = Session::start("commented", "bench-arguments");
     s.ready();
     for (line, want) in [
         (
@@ -463,7 +563,7 @@ fn bench_refuses_what_it_cannot_read_and_current_is_one_position() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn bench_keeps_the_client_on_one_game_from_position_to_position() {
-    let mut s = Session::start("normal", "bench");
+    let mut s = Session::start("commented", "bench");
     s.ready();
     s.send("bench 16 1 1000 default nodes");
     let lines = s.until(|l| l.starts_with("info string bench: positions="));
@@ -472,9 +572,32 @@ fn bench_keeps_the_client_on_one_game_from_position_to_position() {
         4,
         "{lines:?}"
     );
-    assert!(
-        lines.last().unwrap().contains("positions=4 nodes=4 "),
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("info depth "))
+            .count(),
+        4,
         "{lines:?}"
+    );
+    // The summary sums the node counts of the four moves' comments.
+    let summary = lines.last().unwrap();
+    let nodes = 4 * COMMENT_NODES;
+    assert!(
+        summary.starts_with(&format!(
+            "info string bench: positions=4 nodes={nodes} time_ms="
+        )),
+        "{lines:?}"
+    );
+    let time_ms: u64 = summary
+        .split(" time_ms=")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("{summary:?}"));
+    assert!(
+        summary.ends_with(&format!(" nps={}", 1000 * nodes / time_ms)),
+        "{summary:?}"
     );
     // The game's end is sent before the summary line, but `quit` ends the
     // client at once; it is let read the end, on the last position's
@@ -497,87 +620,134 @@ fn bench_keeps_the_client_on_one_game_from_position_to_position() {
     s.send("quit");
     let (status, _, record) = s.wait();
     assert!(status.success());
-    // After the two games offered and refused at start-up.
-    let first = record
-        .iter()
-        .rposition(|l| l.starts_with("REJECT:"))
-        .expect("the start-up tries");
-    let ids: Vec<&String> = record[first..]
+    let ids: Vec<&String> = record
         .iter()
         .filter(|l| l.starts_with("Game_ID:"))
         .collect();
     assert_eq!(ids.len(), 4, "{record:?}");
     assert!(ids.iter().all(|id| *id == ids[0]), "{record:?}");
-    let bench = &record[first..];
     assert_eq!(
-        bench.iter().filter(|l| *l == "reconnected").count(),
+        record.iter().filter(|l| *l == "reconnected").count(),
         3,
         "{record:?}"
     );
     assert_eq!(
-        bench.iter().filter(|l| *l == "#CHUDAN").count(),
+        record.iter().filter(|l| *l == "#CHUDAN").count(),
         1,
         "one end, after the last position: {record:?}"
     );
 }
 
+/// A move played from a book carries the book's name and no search: the
+/// bridge prints the name as an `info string` line before `bestmove`, and a
+/// `bench` of such moves has no node count to sum.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn stop_answers_from_the_last_line_and_ends_the_game() {
+fn a_book_move_is_answered_with_its_book_before_bestmove() {
+    let mut s = Session::start("book", "book");
+    s.ready();
+    s.send("position startpos");
+    s.send("go btime 1000 wtime 1000 byoyomi 100");
+    assert_eq!(
+        s.until(|l| l.starts_with("bestmove")),
+        ["info string book: yorkie", "bestmove 1g1f"]
+    );
+    s.send("bench 16 1 1000 default nodes");
+    let lines = s.until(|l| l.starts_with("info string bench: positions="));
+    let summary = lines.last().unwrap();
+    assert!(
+        summary.starts_with("info string bench: positions=4 time_ms="),
+        "{lines:?}"
+    );
+    assert!(
+        !summary.contains("nodes=") && !summary.contains("nps="),
+        "{summary:?}"
+    );
+    s.send("quit");
+    let (status, _, _) = s.wait();
+    assert!(status.success());
+}
+
+/// `stop` after `go infinite` cannot have the client move: its game is ended
+/// and `bestmove resign` answered at once.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn stop_after_go_infinite_ends_the_game_and_answers_resign() {
     let mut s = Session::start("silent", "stop");
     s.ready();
     s.send("position startpos");
     s.send("go infinite");
-    s.until(|l| l.starts_with("info depth"));
     s.send("stop");
-    assert_eq!(
-        s.until(|l| l.starts_with("bestmove")).last().unwrap(),
-        "bestmove 1g1f"
-    );
-    s.send("go btime 100 wtime 100");
-    s.until(|l| l.starts_with("info string stats"));
-    s.send("stop");
-    assert_eq!(
-        s.until(|l| l.starts_with("bestmove")).last().unwrap(),
-        "bestmove 1g1f"
-    );
+    assert_eq!(s.until(|l| l.starts_with("bestmove")), ["bestmove resign"]);
+    s.send("isready");
+    s.until(|l| l == "readyok");
+    let waited = std::time::Instant::now();
+    while !s.record().iter().any(|l| l == "#CHUDAN") {
+        assert!(waited.elapsed() < LINE_WAIT, "the game was not ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     s.send("quit");
-    let (_, rest, record) = s.wait();
+    let (_, rest, _) = s.wait();
     assert!(rest.iter().all(|l| !l.starts_with("bestmove")), "{rest:?}");
-    // The first game ended before the second was offered; the second ends as
-    // the client is told to exit, which may come before it reads the end.
-    let at = record
-        .iter()
-        .position(|l| l == "#CHUDAN")
-        .expect("the first game ended");
-    assert!(record[at..].iter().any(|l| l == "BEGIN Game_Summary"));
 }
 
+/// `stop` during a search on the clock waits for the move the client sends,
+/// and answers it; the game goes on from it.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn go_ponder_waits_for_ponderhit_and_a_miss_answers_resign() {
-    let mut s = Session::start("normal", "ponder");
+fn stop_on_the_clock_answers_the_move_the_client_sends() {
+    let mut s = Session::start("slow", "stop-clock");
     s.ready();
-    s.send("position startpos moves 1g1f 1c1d");
-    s.send("go ponder btime 1000 wtime 1000");
+    s.send("position startpos");
+    s.send("go btime 10000 wtime 10000");
     s.send("stop");
     assert_eq!(
         s.until(|l| l.starts_with("bestmove")),
-        ["bestmove resign"],
-        "a miss searched nothing"
+        [
+            format!("info score cp {COMMENT_SCORE} pv 1g1f"),
+            "bestmove 1g1f".to_string()
+        ]
     );
-    s.send("go ponder btime 1000 wtime 1000");
-    s.send("ponderhit");
+    s.send("position startpos moves 1g1f 1c1d");
+    s.send("go btime 10000 wtime 10000");
     assert_eq!(
         s.until(|l| l.starts_with("bestmove")).last().unwrap(),
         "bestmove 1f1e"
     );
     s.send("quit");
-    let (_, _, record) = s.wait();
+    let (_, rest, record) = s.wait();
+    assert!(rest.iter().all(|l| !l.starts_with("bestmove")), "{rest:?}");
     assert_eq!(
         record.iter().filter(|l| *l == "BEGIN Game_Summary").count(),
-        3,
-        "the miss offered no game: {record:?}"
+        1,
+        "{record:?}"
+    );
+}
+
+/// The bridge names no ponder move, so a host has nothing to ponder on: `go
+/// ponder` and `ponderhit` are commands it does not know, and start nothing.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn go_ponder_and_ponderhit_are_unknown_commands() {
+    let mut s = Session::start("commented", "ponder");
+    s.ready();
+    s.send("position startpos moves 1g1f 1c1d");
+    s.send("go ponder btime 1000 wtime 1000");
+    assert_eq!(
+        s.until(|l| l.starts_with("info string")),
+        ["info string unknown command: go ponder btime 1000 wtime 1000"]
+    );
+    s.send("ponderhit");
+    assert_eq!(
+        s.until(|l| l.starts_with("info string")),
+        ["info string unknown command: ponderhit"]
+    );
+    s.send("quit");
+    let (_, rest, record) = s.wait();
+    assert!(rest.iter().all(|l| !l.starts_with("bestmove")), "{rest:?}");
+    assert!(
+        !record.iter().any(|l| l == "BEGIN Game_Summary"),
+        "no game was offered: {record:?}"
     );
 }
 
@@ -585,7 +755,7 @@ fn go_ponder_waits_for_ponderhit_and_a_miss_answers_resign() {
 #[cfg_attr(miri, ignore)]
 fn quit_and_the_end_of_input_end_the_client() {
     for how in ["quit", "eof"] {
-        let mut s = Session::start("normal", how);
+        let mut s = Session::start("commented", how);
         s.ready();
         let pid = s.client_pid();
         assert!(alive(pid));
@@ -601,7 +771,7 @@ fn quit_and_the_end_of_input_end_the_client() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn sigterm_ends_the_bridge_and_the_client() {
-    let mut s = Session::start("normal", "term");
+    let mut s = Session::start("commented", "term");
     s.ready();
     let pid = s.client_pid();
     // SAFETY: a signal to the bridge this test started, which has not been
@@ -612,18 +782,6 @@ fn sigterm_ends_the_bridge_and_the_client() {
     let (status, _, _) = s.wait();
     assert!(status.success());
     assert!(!alive(pid), "the client outlived the bridge");
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn a_client_that_does_not_report_is_refused_with_how_to_build_one() {
-    let mut s = Session::start("no-report", "refuse");
-    s.send("isready");
-    let lines = s.until(|l| l.starts_with("info string"));
-    assert!(lines.last().unwrap().contains("-F verbose2"), "{lines:?}");
-    let (status, rest, _) = s.wait();
-    assert_eq!(status.code(), Some(1));
-    assert!(!rest.iter().any(|l| l == "readyok"));
 }
 
 #[test]

@@ -10,8 +10,8 @@
 //! when that value has nothing to show.
 //!
 //! Gated on `verbose2`: a search limit is what a build without that feature
-//! refuses, and MultiPV is observed through the `info … multipv <i>` lines of
-//! the search report, which only a `verbose2` build emits.
+//! refuses, and MultiPV is observed through the `info … multipv <i>` lines the
+//! search writes to the client's log, which only a `verbose2` build emits.
 
 #![cfg(feature = "verbose2")]
 
