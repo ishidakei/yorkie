@@ -9,7 +9,9 @@
 //! probed ahead of every `.ybb`. Its path-dependent entries apply only when
 //! certain earlier positions have occurred in the game, so its probe takes the
 //! game's positions as well as the current one ([`GAME_PATH`]). A hit there
-//! answers the position; a miss falls through to the `.ybb` probe unchanged.
+//! answers the position; a miss falls through to the `.ybb` probe, unless an
+//! entry's `ybb_stop` value has stopped the engine consulting the `.ybb` book
+//! for the rest of the game ([`YBB_STOPPED`]).
 //! Of the book settings, only `USI_OwnBook` (the caller's gate),
 //! `BookIgnoreRate` and `BookPvMoves` apply to it: it has no mirrored probe and
 //! no ply in its key, so it is consulted at any ply and no `.ybb` filter
@@ -24,13 +26,14 @@
 //! consumes an already-parsed [`BookConfig`] snapshot and an injectable
 //! [`Prng`] so selection is deterministic under test.
 
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 #[cfg(feature = "verbose1")]
 use yorkie_state::TextWriter;
 use yorkie_state::{
     Color, HistoryIndex, Move, PackedSfen, Piece, PieceKind, Position, RepetitionState, Square,
     flip_move16, sfen_pack,
 };
-use yorkie_storage::{Book, BookMove, YorkieBook};
+use yorkie_storage::{Book, BookMove, YbbStop, YorkieBook};
 
 /// Moves one game handed to the engine may carry. A shogi game reaches its
 /// result in a few hundred plies — a build that sets a draw ply cap stops one
@@ -61,6 +64,62 @@ pub static mut GAME_PATH: [PackedSfen; GAME_PATH_CAPACITY] =
 /// How many of [`GAME_PATH`]'s entries are the game: at most
 /// [`GAME_PATH_CAPACITY`], written and read on the terms the path is.
 pub static mut GAME_PATH_LEN: usize = 0;
+
+/// The `ybb_stop` value of the yorkie-book entry the engine's last reply in
+/// this game came from, as a [`YbbStop`] discriminant; meaningful only while
+/// [`REPLIED_FROM_YORKIE`] is set.
+///
+/// This and the two flags below belong to the game, as [`GAME_PATH`] does:
+/// the command thread clears them ([`clear_ybb_fallback`]) while no search
+/// runs, and otherwise only the probing coordinator reads and writes them.
+/// Starting and joining that thread is what orders the accesses, so they are
+/// relaxed.
+pub static YORKIE_LAST_STOP: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the engine's previous reply in this game came from the yorkie book.
+pub static REPLIED_FROM_YORKIE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the engine has stopped consulting the `.ybb` book for the rest of
+/// this game. Set when the game leaves the yorkie book and either the entry
+/// the engine last answered from has `ybb_stop` 1 (the side to move there, the
+/// engine, stops), or the entry for the position one ply back — the opponent
+/// to move — has `ybb_stop` 2 (the side not to move there, the engine, stops).
+/// Once set it stays set until the game's recorded positions are cleared.
+pub static YBB_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Clear the game's `.ybb` fallback state: the game consults the `.ybb` book
+/// behind the yorkie book, and no reply of it came from the yorkie book.
+/// Called wherever the game's recorded positions are cleared, while no search
+/// runs.
+pub fn clear_ybb_fallback() {
+    YORKIE_LAST_STOP.store(0, Relaxed);
+    REPLIED_FROM_YORKIE.store(false, Relaxed);
+    YBB_STOPPED.store(false, Relaxed);
+}
+
+/// Whether the game, just out of the yorkie book on the engine's turn, stops
+/// the engine consulting the `.ybb` book: the entry the engine last answered
+/// from has `ybb_stop` 1, or the position one ply back, the opponent to move,
+/// has an entry — its support judged against [`GAME_PATH`] — with `ybb_stop`
+/// 2. The move the opponent played from that entry is not looked at.
+fn left_yorkie_stops_ybb(yorkie: &YorkieBook) -> bool {
+    if YORKIE_LAST_STOP.load(Relaxed) == YbbStop::SideToMove as u8 {
+        return true;
+    }
+    // SAFETY: the path is read only by the probing coordinator, after the
+    // command thread's last write to it (see `GAME_PATH`).
+    let len = unsafe { GAME_PATH_LEN };
+    if len < 2 {
+        return false;
+    }
+    // SAFETY: the writer never records more than the path's room.
+    unsafe { std::hint::assert_unchecked(len <= GAME_PATH_CAPACITY) };
+    // SAFETY: as for the length above.
+    let before = unsafe { GAME_PATH[len - 2] };
+    yorkie
+        .probe(&before, on_game_path)
+        .is_some_and(|entry| entry.ybb_stop == YbbStop::SideNotToMove)
+}
 
 /// Whether `key` is one of the positions of [`GAME_PATH`].
 fn on_game_path(key: &PackedSfen) -> bool {
@@ -481,7 +540,8 @@ struct Candidate {
 ///
 /// `yorkie`, when given, is consulted first and at any ply, its path-dependent
 /// entries against the game in [`GAME_PATH`]; a hit there is the answer. The
-/// caller has written that path for this probe. `books` is the Multiple Book priority list; every lookup goes
+/// caller has written that path for this probe. Once [`YBB_STOPPED`] is set in
+/// the game, a miss there is a miss: `books` is not probed. `books` is the Multiple Book priority list; every lookup goes
 /// through `find_in_books`, which returns the first non-empty hit and never
 /// merges across books.
 ///
@@ -500,15 +560,18 @@ pub fn probe_book(
     let mut result = BookProbeResult::default();
 
     // Random skip (`BookIgnoreRate`). Rate 0 never skips; rate 100 always does.
+    // The reply is then not the yorkie book's.
     if config.ignore_rate > 0 && (prng.rand(100) as i64) < config.ignore_rate {
+        REPLIED_FROM_YORKIE.store(false, Relaxed);
         return result;
     }
 
     // The yorkie book draws nothing from `prng`, so a build without a yorkie
     // book, or a position it lacks, selects among the `.ybb` moves exactly as
-    // it would with no yorkie book at all.
-    if let Some(yorkie) = yorkie
-        && let Some(hit) = probe_yorkie(
+    // it would with no yorkie book at all — until an entry's `ybb_stop` value
+    // stops the `.ybb` book for the rest of the game.
+    if let Some(yorkie) = yorkie {
+        if let Some((hit, stop)) = probe_yorkie(
             yorkie,
             #[cfg(feature = "verbose2")]
             books,
@@ -519,10 +582,21 @@ pub fn probe_book(
             config,
             #[cfg(feature = "verbose1")]
             &mut result,
-        )
-    {
-        result.hit = Some(hit);
-        return result;
+        ) {
+            YORKIE_LAST_STOP.store(stop as u8, Relaxed);
+            REPLIED_FROM_YORKIE.store(true, Relaxed);
+            result.hit = Some(hit);
+            return result;
+        }
+        if REPLIED_FROM_YORKIE.swap(false, Relaxed)
+            && !YBB_STOPPED.load(Relaxed)
+            && left_yorkie_stops_ybb(yorkie)
+        {
+            YBB_STOPPED.store(true, Relaxed);
+        }
+        if YBB_STOPPED.load(Relaxed) {
+            return result;
+        }
     }
 
     // Past the book horizon (`game_ply > BookMoves`).
@@ -759,7 +833,7 @@ pub fn probe_book(
 ///
 /// `None` when no entry applies, or when the decided move is not legal here — a
 /// book that is not a subset of what the position allows is reported and
-/// passed over rather than trusted.
+/// passed over rather than trusted. A hit comes with its entry's `ybb_stop`.
 ///
 /// The `.ybb` books and the config only shape the hit's PV, and the result only
 /// collects diagnostics, so each is passed only to a build that prints those.
@@ -770,7 +844,7 @@ fn probe_yorkie(
     pos: &Position,
     #[cfg(feature = "verbose2")] config: &BookConfig,
     #[cfg(feature = "verbose1")] result: &mut BookProbeResult,
-) -> Option<BookHit> {
+) -> Option<(BookHit, YbbStop)> {
     let key = sfen_pack(pos);
     let entry = yorkie.probe(&key, on_game_path)?;
 
@@ -805,6 +879,7 @@ fn probe_yorkie(
                 pos,
                 config.flipped_book,
                 mv,
+                entry.ybb_stop,
                 pv_moves,
             ),
         })
@@ -817,29 +892,42 @@ fn probe_yorkie(
         pos,
         config.flipped_book,
         best,
+        entry.ybb_stop,
         2,
     )
     .get(1)
     .copied();
 
-    Some(BookHit {
-        best,
-        #[cfg(feature = "verbose2")]
-        ponder,
-        value,
-        #[cfg(feature = "verbose2")]
-        info_lines,
-        #[cfg(feature = "verbose1")]
-        source: BookSource::Yorkie,
-    })
+    Some((
+        BookHit {
+            best,
+            #[cfg(feature = "verbose2")]
+            ponder,
+            value,
+            #[cfg(feature = "verbose2")]
+            info_lines,
+            #[cfg(feature = "verbose1")]
+            source: BookSource::Yorkie,
+        },
+        entry.ybb_stop,
+    ))
 }
 
-/// A book PV from a yorkie-book hit, starting with `first`: each following
-/// position is probed with the game path extended by the moves walked so far,
-/// taking the yorkie book's first (heaviest) move, or on a miss there the first
-/// sorted `.ybb` move — the same two-stage order the root probe uses. Its
-/// second move is the hit's ponder move.
+/// A book PV from a yorkie-book hit, starting with `first`, a move of the
+/// root's entry, whose `ybb_stop` is `stop`: each following position is probed
+/// with the game path extended by the moves walked so far, taking the yorkie
+/// book's first (heaviest) move, or on a miss there the first sorted `.ybb`
+/// move — the same two-stage order the root probe uses. Its second move is the
+/// hit's ponder move.
+///
+/// The line consults the `.ybb` book only where the game would: where it
+/// leaves the yorkie book with the root's side to move, that side's last move
+/// having come from the yorkie book, that side's last entry having `ybb_stop`
+/// 1 or the entry one ply back having `ybb_stop` 2 stops the `.ybb` book, and
+/// from then on — or from the root, when [`YBB_STOPPED`] is already set — the
+/// line ends at its next yorkie-book miss.
 #[cfg(feature = "verbose2")]
+#[expect(clippy::too_many_arguments)]
 fn build_yorkie_pv(
     yorkie: &YorkieBook,
     books: &[Book],
@@ -847,8 +935,16 @@ fn build_yorkie_pv(
     pos: &Position,
     flipped: bool,
     first: Move,
+    stop: YbbStop,
     pv_moves: usize,
 ) -> Vec<Move> {
+    let engine = pos.side_to_move();
+    let mut stopped = YBB_STOPPED.load(Relaxed);
+    // The `ybb_stop` of the root side's last entry along the line, while that
+    // side's last move came from the yorkie book; and that of the entry of the
+    // position one ply back, when it had one.
+    let mut own_last = Some(stop);
+    let mut one_back = Some(stop);
     let mut line = Vec::with_capacity(pv_moves);
     let mut pv = vec![first];
     let mut work = pos.clone();
@@ -856,10 +952,29 @@ fn build_yorkie_pv(
     line.push(sfen_pack(&work));
     while pv.len() < pv_moves {
         let key = sfen_pack(&work);
+        let own = work.side_to_move() == engine;
         let next = match yorkie.probe(&key, |k| on_game_path(k) || line.contains(k)) {
-            Some(entry) => entry.moves().next(),
-            None => find_in_books(books, ignore_book_ply, &work, flipped)
-                .and_then(|moves| moves.first().map(|m| m.move16)),
+            Some(entry) => {
+                if own {
+                    own_last = Some(entry.ybb_stop);
+                }
+                one_back = Some(entry.ybb_stop);
+                entry.moves().next()
+            }
+            None => {
+                if own
+                    && let Some(last) = own_last.take()
+                    && (last == YbbStop::SideToMove || one_back == Some(YbbStop::SideNotToMove))
+                {
+                    stopped = true;
+                }
+                one_back = None;
+                if stopped {
+                    break;
+                }
+                find_in_books(books, ignore_book_ply, &work, flipped)
+                    .and_then(|moves| moves.first().map(|m| m.move16))
+            }
         };
         let Some(m16) = next else {
             break;
@@ -1900,9 +2015,20 @@ mod tests {
     /// entries. Each section is sorted by key; the sort is stable, so
     /// path-dependent entries sharing a key keep the order given.
     fn build_ykb(shared: &[YkEntry], pathdep: &[YkEntry]) -> YorkieBook {
+        build_ykb_version(3, shared, pathdep, |_| 0)
+    }
+
+    /// [`build_ykb`] as a file of format `version`, each entry's `ybb_stop`
+    /// (version 4 only) the value `stop` gives for its key.
+    fn build_ykb_version(
+        version: u16,
+        shared: &[YkEntry],
+        pathdep: &[YkEntry],
+        stop: impl Fn(&PackedSfen) -> u16,
+    ) -> YorkieBook {
         let mut out = vec![0u8; 40];
         out[..8].copy_from_slice(b"YKBOOK01");
-        out[8..10].copy_from_slice(&3u16.to_le_bytes());
+        out[8..10].copy_from_slice(&version.to_le_bytes());
         out[16..24].copy_from_slice(&(shared.len() as u64).to_le_bytes());
         out[24..32].copy_from_slice(&(pathdep.len() as u64).to_le_bytes());
         for (is_pathdep, entries) in [(false, shared), (true, pathdep)] {
@@ -1917,7 +2043,8 @@ mod tests {
                 let off = out.len() as u64;
                 out[table + i * 8..table + i * 8 + 8].copy_from_slice(&off.to_le_bytes());
                 out.extend_from_slice(key);
-                out.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+                let n_moves = moves.len() as u16 | (stop(key) << 14);
+                out.extend_from_slice(&n_moves.to_le_bytes());
                 out.extend_from_slice(&(support.len() as u16).to_le_bytes());
                 for (m, w) in moves {
                     out.extend_from_slice(&m.to_le_bytes());
@@ -1949,10 +2076,13 @@ mod tests {
 
     /// What every test that writes the game path holds for its whole run:
     /// the path is one static, and `cargo test` runs this binary's tests as
-    /// threads of one process.
+    /// threads of one process. The game's `.ybb` fallback state is as static,
+    /// so each holder starts a fresh game.
     fn game_path_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_ybb_fallback();
+        guard
     }
 
     /// `book`, probed for the game `path`: the path written where a probe
@@ -2122,6 +2252,251 @@ mod tests {
         assert_eq!(usi(hit.best), "5g5f");
         #[cfg(feature = "verbose2")]
         assert_eq!(hit.info_lines.len(), 1, "the .ybb moves are not merged in");
+    }
+
+    // --- A yorkie-book entry's `ybb_stop` value. ---
+
+    /// A game the engine plays as Black: its turns are the positions after 0,
+    /// 2, 4 and 6 of these moves (P0, P2, P4, P6).
+    const STOP_GAME: [&str; 6] = ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"];
+
+    /// The position after the first `n` moves of [`STOP_GAME`], and the game
+    /// path to it.
+    fn stop_game(n: usize) -> (Position, Vec<PackedSfen>) {
+        walk(STARTPOS_B, &STOP_GAME[..n])
+    }
+
+    /// The move of [`STOP_GAME`] played from its position `n`, as a book move.
+    fn stop_game_move(n: usize) -> u16 {
+        let (here, _) = stop_game(n);
+        parse_usi_move(STOP_GAME[n], &here).unwrap().move16()
+    }
+
+    /// A `.ybb` book answering the engine's two later turns: 2f2e at P4 and
+    /// 6i7h at P6, and 8c8d at P3, a position of the opponent's.
+    fn stop_game_ybb() -> Book {
+        let rec = |n: usize, usi: &str| {
+            let (here, _) = stop_game(n);
+            let mv = parse_usi_move(usi, &here).unwrap().move16();
+            (sfen_pack(&here), here.ply(), vec![(mv, 0, 0)])
+        };
+        let recs = vec![rec(3, "8c8d"), rec(4, "2f2e"), rec(6, "6i7h")];
+        Book::from_memory(build_ybb(&recs)).expect("valid ybb")
+    }
+
+    /// A yorkie-book entry for position `n` of [`STOP_GAME`] playing the game's
+    /// move there, with `support`.
+    fn stop_entry(n: usize, support: Vec<PackedSfen>) -> YkEntry {
+        let (_, path) = stop_game(n);
+        (path[n], vec![(stop_game_move(n), 0)], support)
+    }
+
+    /// The key of position `n` of [`STOP_GAME`].
+    fn stop_key(n: usize) -> PackedSfen {
+        stop_game(n).1[n]
+    }
+
+    /// The engine's replies at P0, P2, P4 and P6 of one game of [`STOP_GAME`]
+    /// from `book` and [`stop_game_ybb`]: each book move, or `None` where the
+    /// engine searches. The caller holds [`game_path_lock`] and has started
+    /// the game.
+    fn play_stop_game(book: &YorkieBook) -> Vec<Option<String>> {
+        let ybb = stop_game_ybb();
+        [0, 2, 4, 6]
+            .into_iter()
+            .map(|n| {
+                let (here, path) = stop_game(n);
+                let mut prng = Prng::new(1);
+                probe_book(
+                    Some(yprobe(book, &path)),
+                    one(&ybb),
+                    false,
+                    &here,
+                    &cfg(),
+                    &mut prng,
+                )
+                .hit
+                .map(|hit| usi(hit.best))
+            })
+            .collect()
+    }
+
+    /// `Some` of each of `moves`, a reply; `None` for `"-"`, a search.
+    fn replies(moves: &[&str]) -> Vec<Option<String>> {
+        moves
+            .iter()
+            .map(|m| (*m != "-").then(|| (*m).to_string()))
+            .collect()
+    }
+
+    /// A version-4 book with entries for P0 and P2, the stop of each key the
+    /// value `stops` gives, and `extra` entries in the sections given.
+    fn stop_book(
+        stops: &[(usize, u16)],
+        shared_extra: &[YkEntry],
+        pathdep_extra: &[YkEntry],
+    ) -> YorkieBook {
+        let mut shared = vec![stop_entry(0, vec![]), stop_entry(2, vec![])];
+        shared.extend_from_slice(shared_extra);
+        let stops: Vec<(PackedSfen, u16)> = stops.iter().map(|&(n, s)| (stop_key(n), s)).collect();
+        build_ykb_version(4, &shared, pathdep_extra, |key| {
+            stops.iter().find(|(k, _)| k == key).map_or(0, |&(_, s)| s)
+        })
+    }
+
+    #[test]
+    fn a_side_to_move_stop_ends_the_ybb_for_the_rest_of_the_game() {
+        let _path = game_path_lock();
+        let book = stop_book(&[(2, 1)], &[], &[]);
+        assert_eq!(
+            play_stop_game(&book),
+            replies(&["7g7f", "2g2f", "-", "-"]),
+            "the .ybb book answers neither later turn"
+        );
+
+        // The next game consults the `.ybb` book again.
+        clear_ybb_fallback();
+        let (here, path) = stop_game(4);
+        let ybb = stop_game_ybb();
+        let mut prng = Prng::new(1);
+        let hit = probe_book(
+            Some(yprobe(&book, &path)),
+            one(&ybb),
+            false,
+            &here,
+            &cfg(),
+            &mut prng,
+        )
+        .hit
+        .expect("ybb hit");
+        assert_eq!(usi(hit.best), "2f2e");
+    }
+
+    #[test]
+    fn a_stopped_ybb_leaves_the_yorkie_book_answering() {
+        let _path = game_path_lock();
+        let (p6, _) = stop_game(6);
+        let at_p6 = (
+            sfen_pack(&p6),
+            vec![(parse_usi_move("3i4h", &p6).unwrap().move16(), 0)],
+            vec![],
+        );
+        let book = stop_book(&[(2, 1)], &[at_p6], &[]);
+        assert_eq!(
+            play_stop_game(&book),
+            replies(&["7g7f", "2g2f", "-", "3i4h"]),
+            "the yorkie book answers a later turn, the .ybb book none"
+        );
+    }
+
+    #[test]
+    fn a_side_not_to_move_stop_one_ply_back_ends_the_ybb() {
+        let _path = game_path_lock();
+        let shared = stop_book(&[(3, 2)], &[stop_entry(3, vec![])], &[]);
+        assert_eq!(
+            play_stop_game(&shared),
+            replies(&["7g7f", "2g2f", "-", "-"]),
+            "shared entry"
+        );
+
+        clear_ybb_fallback();
+        let after_7g7f = stop_key(1);
+        let seen = stop_book(&[(3, 2)], &[], &[stop_entry(3, vec![after_7g7f])]);
+        assert_eq!(
+            play_stop_game(&seen),
+            replies(&["7g7f", "2g2f", "-", "-"]),
+            "path-dependent entry, support seen"
+        );
+
+        clear_ybb_fallback();
+        let never_seen = sfen_pack(&pos(STARTPOS_W));
+        let unseen = stop_book(&[(3, 2)], &[], &[stop_entry(3, vec![never_seen])]);
+        assert_eq!(
+            play_stop_game(&unseen),
+            replies(&["7g7f", "2g2f", "2f2e", "6i7h"]),
+            "path-dependent entry, support not seen"
+        );
+    }
+
+    #[test]
+    fn no_stop_on_leaving_the_yorkie_book_keeps_the_ybb() {
+        let _path = game_path_lock();
+        let today = replies(&["7g7f", "2g2f", "2f2e", "6i7h"]);
+        assert_eq!(
+            play_stop_game(&stop_book(&[], &[], &[])),
+            today,
+            "no entry one ply back"
+        );
+        for one_back in [0, 1] {
+            clear_ybb_fallback();
+            let book = stop_book(&[(3, one_back)], &[stop_entry(3, vec![])], &[]);
+            assert_eq!(
+                play_stop_game(&book),
+                today,
+                "value {one_back} one ply back"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_last_entry_before_the_miss_counts() {
+        let _path = game_path_lock();
+        let book = stop_book(&[(0, 1), (2, 0)], &[], &[]);
+        assert_eq!(
+            play_stop_game(&book),
+            replies(&["7g7f", "2g2f", "2f2e", "6i7h"])
+        );
+    }
+
+    #[test]
+    fn a_version_3_file_and_an_all_zero_version_4_file_play_alike() {
+        let _path = game_path_lock();
+        let entries = [
+            stop_entry(0, vec![]),
+            stop_entry(2, vec![]),
+            stop_entry(3, vec![]),
+        ];
+        let v3 = build_ykb(&entries, &[]);
+        let v3_replies = play_stop_game(&v3);
+        assert_eq!(v3_replies, replies(&["7g7f", "2g2f", "2f2e", "6i7h"]));
+        clear_ybb_fallback();
+        let v4 = build_ykb_version(4, &entries, &[], |_| 0);
+        assert_eq!(play_stop_game(&v4), v3_replies);
+    }
+
+    /// The PV of the yorkie-book hit at P2: the `.ybb` move at P3, the
+    /// opponent's, then the line ends at P4 when the stop has ended the `.ybb`
+    /// book there, and goes on with the `.ybb` move otherwise.
+    #[cfg(feature = "verbose2")]
+    #[test]
+    fn the_yorkie_pv_obeys_the_stop() {
+        let _path = game_path_lock();
+        let ybb = stop_game_ybb();
+        let pv_at_p2 = |book: &YorkieBook| {
+            clear_ybb_fallback();
+            let (here, path) = stop_game(2);
+            let mut prng = Prng::new(1);
+            let hit = probe_book(
+                Some(yprobe(book, &path)),
+                one(&ybb),
+                false,
+                &here,
+                &cfg(),
+                &mut prng,
+            )
+            .hit
+            .expect("yorkie hit");
+            hit.info_lines[0]
+                .pv
+                .iter()
+                .map(|&m| usi(m))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pv_at_p2(&stop_book(&[(2, 1)], &[], &[])), ["2g2f", "8c8d"]);
+        assert_eq!(
+            pv_at_p2(&stop_book(&[(2, 0)], &[], &[])),
+            ["2g2f", "8c8d", "2f2e"]
+        );
     }
 
     /// Startpos with three weighted moves.

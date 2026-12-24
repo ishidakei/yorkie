@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
-use yorkie_search::book::{GAME_PATH, GAME_PATH_LEN};
+use yorkie_search::book::{GAME_PATH, GAME_PATH_LEN, clear_ybb_fallback};
 // The engine waits on a clock in two places: a `verbose2` build's PV interval,
 // and the bounded wait for a low-priority worker.
 #[cfg(any(feature = "verbose2", low_priority_worker))]
@@ -1678,6 +1678,9 @@ impl<P: EngineSink> Engine<P> {
         self.pos_mut().reserve_moves(MAX_POSITION_MOVES);
         self.moves_played = 0;
         self.game_path.clear();
+        // A game set afresh, a resumed one included, has not yet left the
+        // yorkie book; no search runs to read the state.
+        clear_ybb_fallback();
         if self.yorkie_books.is_some() && self.settings.usi_own_book() {
             let packed = sfen_pack(self.pos());
             self.game_path.push(packed);
@@ -1783,6 +1786,7 @@ impl<P: EngineSink> Engine<P> {
         self.last_game_ply = 0;
         self.moves_played = 0;
         self.game_path.clear();
+        clear_ybb_fallback();
         // Reset the helper workers' game-scoped histories too.
         // The reference `search_clear` clears every worker; here the helper
         // histories live in the pool threads, so recreating the pool gives them
