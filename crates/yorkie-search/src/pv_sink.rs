@@ -39,6 +39,10 @@ pub struct PvSink {
     /// The score and moves of the last `multipv 1` line handed over, once
     /// there is one.
     first_line: Option<(Value, Vec<Move>)>,
+    /// Test-only: every line handed over, in order, for the tests that read
+    /// what a search printed.
+    #[cfg(test)]
+    lines: Vec<PvInfo>,
 }
 
 impl PvSink {
@@ -50,6 +54,8 @@ impl PvSink {
             pv.clear();
             pv.extend_from_slice(&info.pv);
         }
+        #[cfg(test)]
+        self.lines.push(info.clone());
         let mut bytes = [0u8; INFO_BYTES + 64];
         let mut cursor = io::Cursor::new(&mut bytes[..]);
         let _ = write_pv_info(&mut cursor, info);
@@ -146,7 +152,7 @@ pub fn write_pv_info<W: Write + ?Sized>(w: &mut W, info: &PvInfo) -> io::Result<
 }
 
 /// How a test reads back what a sink wrote: the sink writes to the client's
-/// log and keeps its first line itself.
+/// log, and in a test build keeps every line it was handed as well.
 #[cfg(test)]
 pub(crate) struct Capture;
 
@@ -157,13 +163,9 @@ impl Capture {
         PvSink::default()
     }
 
-    /// The first move of the last `multipv 1` line `sink` was handed.
-    pub(crate) fn last_first_move(
-        &self,
-        sink: &PvSink,
-        _root: &yorkie_state::Position,
-    ) -> Option<yorkie_state::Move> {
-        sink.first_line().and_then(|(_, pv)| pv.first().copied())
+    /// Every line `sink` was handed, in order.
+    pub(crate) fn lines<'a>(&self, sink: &'a PvSink) -> &'a [PvInfo] {
+        &sink.lines
     }
 }
 

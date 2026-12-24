@@ -1152,6 +1152,11 @@ pub struct QSearch<N: NetworkParams> {
     /// `pv_config` is `None`.
     #[cfg(feature = "verbose2")]
     last_pv_info_time: Instant,
+    /// How many times [`Self::emit_pv`] has printed, counted from the worker's
+    /// creation and wrapping: whether any line went out between two points is
+    /// whether the count moved.
+    #[cfg(feature = "verbose2")]
+    pv_emits: u64,
 
     /// The value marks carried on the return path: on return from
     /// [`Self::search`] or [`Self::qsearch`] they are the marks of the value
@@ -1335,13 +1340,15 @@ pub struct WorkerResult {
     /// statistics line.
     #[cfg(all(lazy_smp_defer, feature = "verbose1"))]
     pub defer: crate::defer::DeferCounts,
-    /// Whether this worker (only meaningful for the main worker) already
-    /// emitted the last completed iteration's final PV during iterative
-    /// deepening — the reference `uciPvSent` return of `iterative_deepening`.
-    /// The coordinator's final-PV fallback keys off this so a fully throttled
-    /// search still emits one PV before `bestmove`. Always `false` for a helper
-    /// (helpers never emit), and for a worker stopped inside an iteration,
-    /// which prints none of that iteration's lines.
+    /// Whether the last PV lines this worker (only meaningful for the main
+    /// worker) printed are the last completed iteration's final ones, so that
+    /// they already describe [`Self::best`] — the reference `uciPvSent` return
+    /// of `iterative_deepening`. The coordinator's final PV keys off this: it
+    /// prints the result's lines when they were throttled, when a later
+    /// iteration printed a line of its own (a fail high or low, an earlier line
+    /// of several) before it was stopped, or when the result is not the
+    /// iteration's own move, and does not print them a second time otherwise.
+    /// Always `false` for a helper (helpers never emit).
     #[cfg(feature = "verbose2")]
     pub uci_pv_sent: bool,
     /// The last completed iteration's top-`multiPV` root moves, in score order —
@@ -1703,6 +1710,8 @@ impl<N: NetworkParams> QSearch<N> {
             pv_config: None,
             #[cfg(feature = "verbose2")]
             last_pv_info_time: Instant::now(),
+            #[cfg(feature = "verbose2")]
+            pv_emits: 0,
             #[cfg(feature = "verbose3")]
             marks: ValueMarks::NONE,
             #[cfg(feature = "verbose3")]
@@ -3536,9 +3545,11 @@ impl<N: NetworkParams> QSearch<N> {
         #[cfg(feature = "verbose2")]
         let mut completed_lines: Vec<RootMove> = Vec::new();
         let mut completed_depth = 0;
-        // Whether the current iteration's final PV was emitted to the GUI.
+        // The emit count right after the last completed iteration printed its
+        // final lines, when it did and they describe `completed_best`. Those
+        // lines are the last ones printed while the count stays there.
         #[cfg(feature = "verbose2")]
-        let mut uci_pv_sent = false;
+        let mut result_lines_at: Option<u64> = None;
 
         let mut root_depth = 0;
         // The reference guards on the *post-increment* depth
@@ -3574,10 +3585,9 @@ impl<N: NetworkParams> QSearch<N> {
                 self.snapshot_previous_pvs(root_moves);
             }
 
+            // Whether this iteration printed its final lines.
             #[cfg(feature = "verbose2")]
-            {
-                uci_pv_sent = false;
-            }
+            let mut iteration_sent = false;
 
             // The iteration's last search value, read by the early-mate break
             // below.
@@ -3627,7 +3637,7 @@ impl<N: NetworkParams> QSearch<N> {
                 {
                     self.emit_pv(sink, root_pos, root_moves, pv_idx, root_depth, multi_pv);
                     self.last_pv_info_time = Instant::now();
-                    uci_pv_sent = pv_idx + 1 == multi_pv;
+                    iteration_sent = pv_idx + 1 == multi_pv;
                 }
 
                 if self.stopped {
@@ -3680,10 +3690,11 @@ impl<N: NetworkParams> QSearch<N> {
             if forgotten_mate {
                 let best = completed_best.as_ref().expect("a mate to keep");
                 restore_root_move(root_moves, best);
-                #[cfg(feature = "verbose2")]
-                {
-                    uci_pv_sent = false;
-                }
+            }
+            // A kept mate is not the move the printed lines name.
+            #[cfg(feature = "verbose2")]
+            {
+                result_lines_at = (iteration_sent && !forgotten_mate).then_some(self.pv_emits);
             }
             match completed_best.as_mut() {
                 Some(slot) => slot.clone_from(&root_moves[0]),
@@ -3870,8 +3881,11 @@ impl<N: NetworkParams> QSearch<N> {
             spread: self.spread.counts(),
             #[cfg(all(lazy_smp_defer, feature = "verbose1"))]
             defer: self.defer.counts(),
+            // A stopped iteration prints no final lines, but it may have
+            // printed a fail high or low, or an earlier line of several, after
+            // the completed iteration's.
             #[cfg(feature = "verbose2")]
-            uci_pv_sent,
+            uci_pv_sent: result_lines_at == Some(self.pv_emits),
             #[cfg(feature = "verbose2")]
             pv_lines: completed_lines,
             time_reduction,
@@ -4153,6 +4167,7 @@ impl<N: NetworkParams> QSearch<N> {
         for info in &infos {
             sink.emit(info);
         }
+        self.pv_emits = self.pv_emits.wrapping_add(1);
     }
 
     /// Assemble the `info` lines for `pv()`: one per PV index, carrying the
@@ -7559,12 +7574,65 @@ mod tests {
         assert!(out.score_proved);
     }
 
+    /// Every PV line a search with `config` prints, in order: the main worker's
+    /// own, then the final block the coordinator prints before the reply when
+    /// the worker's last lines are not its result's.
+    #[cfg(feature = "verbose2")]
+    fn printed_lines<N: NetworkParams>(
+        q: &mut QSearch<N>,
+        p: &Position,
+        config: PvOutputConfig,
+        limit_depth: i32,
+    ) -> (WorkerResult, Vec<PvInfo>) {
+        q.set_pv_output(config);
+        let capture = crate::pv_sink::Capture;
+        let mut sink = capture.sink();
+        let out = q.run_worker_with_pv(p, generate_root_moves(p), limit_depth, &mut sink);
+        let mut printed = capture.lines(&sink).to_vec();
+        if !out.uci_pv_sent {
+            let mut lines = out.pv_lines.clone();
+            lines[0] = out.best.clone();
+            let n = lines.len();
+            let depth = out.completed_depth.max(1);
+            printed.extend(q.build_pv_infos(p, &lines, n, depth, n, out.nodes));
+        }
+        (out, printed)
+    }
+
+    /// The last `multipv 1` line of `printed` is the result's own: its move,
+    /// score, completed depth and PV, with no bound.
+    #[cfg(feature = "verbose2")]
+    fn assert_last_line_is_the_result(out: &WorkerResult, printed: &[PvInfo], what: &str) {
+        let last = printed
+            .iter()
+            .rev()
+            .find(|info| info.multipv == 1)
+            .expect("a line 1 is printed");
+        assert_eq!(last.pv[0], out.best.mv, "{what}: move");
+        assert_eq!(last.pv, out.best.pv, "{what}: PV");
+        assert_eq!(last.score, out.best.uci_score, "{what}: score");
+        assert_eq!(last.depth, out.completed_depth, "{what}: depth");
+        assert_eq!(last.bound, PvBound::Exact, "{what}: bound");
+    }
+
+    /// No line follows a line identical to it in depth, line number, score,
+    /// bound and PV.
+    #[cfg(feature = "verbose2")]
+    fn assert_nothing_printed_twice(printed: &[PvInfo], what: &str) {
+        let key = |i: &PvInfo| (i.depth, i.multipv, i.score, i.bound, i.pv.clone());
+        for pair in printed.windows(2) {
+            assert_ne!(key(&pair[0]), key(&pair[1]), "{what}: a line printed twice");
+        }
+    }
+
     /// A search stopped inside an iteration answers with the last completed
-    /// iteration's move, so the PV the GUI sees last names that move: the
-    /// stopped iteration prints no PV, and the end of the search prints the
-    /// completed lines when the iteration printed nothing. Checked at stop points
-    /// spread over the first iterations, some of which stop after the partial
-    /// iteration has put another move first.
+    /// iteration's move, so the PV line printed last describes that move: its
+    /// score, its depth and its PV. The stopped iteration prints no line of its
+    /// own result, and the end of the search prints the result's lines unless
+    /// they are already the last ones printed, which it does not print again.
+    /// Checked at stop points spread over the first iterations, some of which
+    /// stop after the partial iteration has put another move first, and with
+    /// and without the fail-high and fail-low lines.
     #[cfg(feature = "verbose2")]
     #[cfg_attr(miri, ignore)]
     #[test]
@@ -7576,46 +7644,82 @@ mod tests {
         let p = pos(BEST_MOVE_CHANGES);
         let net = zero_net();
         let mut stopped_on_another_move = 0;
-        for checkpoint in (1..1200).step_by(11) {
-            let _tt = fresh_tt();
-            let mut q = crate::worker_block::turns::search(net.network());
-            q.set_control(SearchControl {
-                stop: Some(&STOP),
-                ..SearchControl::default()
-            });
-            q.set_pv_output(PvOutputConfig {
-                pv_interval: Duration::ZERO,
-                consideration_mode: false,
-                output_fail_lh_pv: true,
-                start_time: Instant::now(),
-            });
-            q.first_checkpoint = Some(checkpoint);
-            let capture = crate::pv_sink::Capture;
-            let mut sink = capture.sink();
-            let out = q.run_worker_with_pv(&p, generate_root_moves(&p), MAX_PLY, &mut sink);
-            if out.completed_depth == 0 {
-                continue;
+        let mut not_printed_again = 0;
+        for (output_fail_lh_pv, step) in [(true, 11), (false, 31)] {
+            for checkpoint in (1..1200).step_by(step) {
+                let _tt = fresh_tt();
+                let mut q = crate::worker_block::turns::search(net.network());
+                q.set_control(SearchControl {
+                    stop: Some(&STOP),
+                    ..SearchControl::default()
+                });
+                q.first_checkpoint = Some(checkpoint);
+                let config = PvOutputConfig {
+                    pv_interval: Duration::ZERO,
+                    consideration_mode: false,
+                    output_fail_lh_pv,
+                    start_time: Instant::now(),
+                };
+                let (out, printed) = printed_lines(&mut q, &p, config, MAX_PLY);
+                if out.completed_depth == 0 {
+                    continue;
+                }
+                assert!(q.stopped, "stopped inside an iteration");
+                if q.last_root_moves[0].mv != out.best.mv {
+                    stopped_on_another_move += 1;
+                }
+                if out.uci_pv_sent {
+                    not_printed_again += 1;
+                }
+                let what = format!(
+                    "fail lines {output_fail_lh_pv}, stopped at checkpoint {checkpoint}, \
+                     depth {} completed",
+                    out.completed_depth
+                );
+                assert_last_line_is_the_result(&out, &printed, &what);
+                assert_nothing_printed_twice(&printed, &what);
             }
-            if q.last_root_moves[0].mv != out.best.mv {
-                stopped_on_another_move += 1;
-            }
-            // What the end of the search prints last: the worker's own line
-            // when it reports one sent, else the result's.
-            let last_pv_move = if out.uci_pv_sent {
-                capture.last_first_move(&sink, &p).expect("a sent line 1")
-            } else {
-                out.best.mv
-            };
-            assert_eq!(
-                last_pv_move, out.best.mv,
-                "stopped at checkpoint {checkpoint}, depth {} completed",
-                out.completed_depth
-            );
         }
         assert!(
             stopped_on_another_move > 0,
             "some stop leaves the partial iteration on another move"
         );
+        assert!(
+            not_printed_again > 0,
+            "some stop leaves the completed iteration's line the last one printed"
+        );
+    }
+
+    /// A search that completes its depth prints each line once: the last
+    /// iteration's line when the interval lets it out, and not again after it;
+    /// the result's line at the end alone when the interval held every line
+    /// back.
+    #[cfg(feature = "verbose2")]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_completed_search_prints_its_last_line_once() {
+        const BEST_MOVE_CHANGES: &str = "7nl/7k1/9/7P1/9/9/9/9/K8 b GS 1";
+        let p = pos(BEST_MOVE_CHANGES);
+        let net = zero_net();
+        for (pv_interval, sent) in [(Duration::ZERO, true), (Duration::from_secs(3600), false)] {
+            let _tt = fresh_tt();
+            let mut q = crate::worker_block::turns::search(net.network());
+            let config = PvOutputConfig {
+                pv_interval,
+                consideration_mode: false,
+                output_fail_lh_pv: true,
+                start_time: Instant::now(),
+            };
+            let (out, printed) = printed_lines(&mut q, &p, config, 6);
+            let what = format!("interval {pv_interval:?}");
+            assert_eq!(out.completed_depth, 6, "{what}");
+            assert_eq!(out.uci_pv_sent, sent, "{what}");
+            if !sent {
+                assert_eq!(printed.len(), 1, "{what}: the final line alone");
+            }
+            assert_last_line_is_the_result(&out, &printed, &what);
+            assert_nothing_printed_twice(&printed, &what);
+        }
     }
 
     /// A reduction takes depth off, down to one ply; a negative one adds at most

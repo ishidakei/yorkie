@@ -246,9 +246,15 @@ fn a_searched_reply_reports_its_nodes_and_table_updates() {
 }
 
 /// With one search thread, the reply's `nodes` is the count the search's own
-/// last `info` line reported: the line before it reports the whole search, and
-/// the statistics line reports every search of the interval, which here is
-/// that one.
+/// last `info` line reported: a search that completes its depth prints its
+/// last line when it has searched every node, and the statistics line reports
+/// every search of the interval, which here is that one. A search stopped
+/// inside an iteration prints that iteration no line, and does not print the
+/// completed iteration's line a second time, so its last line can carry fewer
+/// nodes than the search. The search here is one ply deep, which completes in
+/// a few hundred nodes with the three PVs of `configs/test-limits.toml`, inside
+/// that config's cap of 3000 (`config::NODES_LIMIT`); two plies with three PVs
+/// do not.
 #[cfg(feature = "verbose2")]
 #[cfg_attr(miri, ignore)]
 #[test]
@@ -260,7 +266,7 @@ fn a_single_threaded_replys_nodes_are_its_last_info_lines() {
 
     assert_eq!(config::THREADS, 1, "this pins a single-threaded search");
     let _session = common::serial_session();
-    let out = searched("startpos moves 7g7f 3c3d", Some(Limit::Depth(4)));
+    let out = searched("startpos moves 7g7f 3c3d", Some(Limit::Depth(1)));
 
     let info_nodes = out
         .lines()
