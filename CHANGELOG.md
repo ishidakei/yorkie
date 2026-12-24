@@ -8,6 +8,17 @@ as its minimum (`rust-version`), and
 cargo refuses to build the workspace
 with an older toolchain.
 
+The yorkie book is read in its version 4
+layout as well as version 3, specified
+in `specs/yorkie-book-format.md`. In
+version 4 the top 2 bits of an entry's
+move count name which side, once the
+game leaves the yorkie book from that
+entry, stops consulting the `.ybb` book
+for the rest of the game; a file whose
+entry holds 3 there is refused. The
+engine does not yet act on the value.
+
 ## 3.4.0
 
 A build speaks one protocol: the `csa`

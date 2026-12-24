@@ -358,7 +358,7 @@ fn a_version_1_yorkie_book_is_refused_by_its_version() {
     let line = refusal_of(path);
     assert!(line.contains("v1.ykb"), "the file is named: {line}");
     assert!(
-        line.contains("unsupported version 1 (this reader parses version 3)"),
+        line.contains("unsupported version 1 (this reader parses versions 3 and 4)"),
         "{line}"
     );
 }
@@ -386,7 +386,7 @@ fn a_version_2_yorkie_book_is_refused_by_its_version() {
     let line = refusal_of(path);
     assert!(line.contains("v2.ykb"), "the file is named: {line}");
     assert!(
-        line.contains("unsupported version 2 (this reader parses version 3)"),
+        line.contains("unsupported version 2 (this reader parses versions 3 and 4)"),
         "{line}"
     );
 }
@@ -402,7 +402,7 @@ fn a_faulty_yorkie_book_refuses_the_start() {
         ("missing.ykb", "i/o error"),
         ("magic.ykb", "bad magic"),
         ("trailer.ykb", "bad trailer magic"),
-        ("version.ykb", "unsupported version 4"),
+        ("version.ykb", "unsupported version 5"),
         ("checksum.ykb", "SHA-256 mismatch"),
         ("offsets.ykb", "outside the file"),
         ("order.ykb", "keys out of order"),
@@ -427,7 +427,7 @@ fn a_faulty_yorkie_book_refuses_the_start() {
     let n = bad_trailer.len();
     bad_trailer[n - 1] = b'X';
     let mut version = good.clone();
-    version[8] = 4;
+    version[8] = 5;
     let mut checksum = good.clone();
     checksum[70] ^= 1;
     let mut offsets = good.clone();

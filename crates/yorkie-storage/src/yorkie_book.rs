@@ -17,7 +17,7 @@
 //! is a raw `[u8; 32]` and a move is its 16-bit fragment. Packing a position and
 //! widening a fragment into a legal move both live above.
 //!
-//! # Layout (version 3)
+//! # Layout (version 4)
 //!
 //! `specs/yorkie-book-format.md` is the full specification;
 //! this is its outline. All integers little-endian, offsets from the start of the file: a 40-byte
@@ -28,13 +28,18 @@
 //! sorted by key with equal keys contiguous; a 40-byte trailer holding the
 //! SHA-256 of every byte before it and the ASCII `YKBOOKED`.
 //!
-//! An entry is its key (a packed position), `n_moves: u16` and `n_support:
-//! u16`, then `n_moves` × `{ move16: u16, weight: u16 }` in descending weight,
+//! An entry is its key (a packed position), a `u16` whose low 14 bits are
+//! `n_moves` and whose top 2 are the entry's [`YbbStop`], `n_support: u16`,
+//! then `n_moves` × `{ move16: u16, weight: u16 }` in descending weight,
 //! then `n_support` packed positions — none in the shared section, at least
 //! one in the path-dependent one. The weights are parts of 65,536: an entry of
 //! two or more moves holds weights from 1 to 65,535 summing to exactly 65,536,
 //! and the one move of a single-move entry is written with weight 0, which
 //! stands for the whole 65,536.
+//!
+//! Version 3 is the same layout with the whole `u16` as `n_moves` and no
+//! [`YbbStop`]; this reader accepts it as well, each of its entries
+//! [`YbbStop::Neither`].
 //!
 //! # The decided move
 //!
@@ -43,9 +48,10 @@
 //! more moves, and a probe hands back that move as
 //! [`YorkieEntry::decided`]. The decisions are kept beside the file's bytes,
 //! not in them, so the weights stay as read and the next game decides again
-//! from them: each entry's 64-bit index word holds its byte offset and, in its
-//! top 16 bits, its decided move. The probe's search reads that word to find
-//! the entry, so the move comes with it at no extra memory access. A
+//! from them: each entry's 64-bit index word holds its byte offset in the low
+//! 46 bits, its [`YbbStop`] in bits 46 and 47, and its decided move in the top
+//! 16. The probe's search reads that word to find the entry, so the move and
+//! the stop come with it at no extra memory access. A
 //! single-move entry's word holds its one move from open on; a multi-move
 //! entry's holds its heaviest move until the first decision.
 
@@ -60,8 +66,11 @@ use std::sync::atomic::{AtomicU64, Ordering as MemoryOrdering};
 const MAGIC: &[u8; 8] = b"YKBOOK01";
 /// The trailer's closing magic.
 const TRAILER_MAGIC: &[u8; 8] = b"YKBOOKED";
-/// The only format version this reader parses.
-const VERSION: u16 = 3;
+/// The format version this reader parses.
+const VERSION: u16 = 4;
+/// The previous format version, also parsed: an entry's whole `n_moves` field
+/// is its count, and no entry stops the `.ybb` book.
+const VERSION_3: u16 = 3;
 /// Header size in bytes; the shared offset table starts here.
 const HEADER_LEN: usize = 40;
 /// Trailer size: the SHA-256 digest, then the closing magic.
@@ -76,9 +85,18 @@ const N_SUPPORT_AT: usize = 34;
 const KEY_LEN: usize = 32;
 /// One `{ move16, weight }` record.
 const MOVE_LEN: usize = 4;
-/// The bits of an index word that hold the entry's byte offset; the decided
-/// move sits above them.
-const OFFSET_MASK: u64 = (1 << DECIDED_SHIFT) - 1;
+/// The bits of an index word that hold the entry's byte offset; the stop and
+/// the decided move sit above them.
+const OFFSET_MASK: u64 = (1 << STOP_SHIFT) - 1;
+/// Where an index word's [`YbbStop`] starts: two bits, below the decided move.
+const STOP_SHIFT: u32 = 46;
+/// The bits of an index word that hold its [`YbbStop`].
+const STOP_MASK: u64 = 0b11 << STOP_SHIFT;
+/// The bits of a version 4 entry's `n_moves` field that hold the count; the
+/// two above them are its [`YbbStop`].
+const N_MOVES_COUNT_MASK: u16 = (1 << N_MOVES_STOP_SHIFT) - 1;
+/// Where a version 4 entry's [`YbbStop`] starts in its `n_moves` field.
+const N_MOVES_STOP_SHIFT: u32 = 14;
 /// Where an index word's decided move starts.
 const DECIDED_SHIFT: u32 = 48;
 /// What the weights of one entry sum to: 2^16, so a uniform 16-bit value
@@ -105,7 +123,7 @@ pub enum YorkieBookError {
     /// An entry's own counts or weights break the format: no moves, a
     /// single move whose weight is not 0, a weight of 0 among two or more
     /// moves, weights that do not sum to 65,536, a support list in the shared
-    /// section or none in the path-dependent one.
+    /// section or none in the path-dependent one, a stop value of 3.
     MalformedEntry,
     /// The shared keys are not strictly increasing, or the path-dependent keys
     /// decrease.
@@ -131,12 +149,12 @@ impl YorkieBookError {
             Self::UnsupportedVersion(v) => {
                 push(b"unsupported version ");
                 push_decimal(&mut push, u64::from(*v));
-                push(b" (this reader parses version 3)");
+                push(b" (this reader parses versions 3 and 4)");
             }
             Self::ChecksumMismatch => push(b"SHA-256 mismatch"),
             Self::OffsetOutOfRange => push(b"an offset points outside the file"),
             Self::MalformedEntry => {
-                push(b"an entry's move or support counts or its weights are malformed");
+                push(b"an entry's move or support counts, its weights or its stop value are malformed");
             }
             Self::KeysOutOfOrder => push(b"keys out of order"),
         }
@@ -165,11 +183,40 @@ fn push_decimal(push: &mut impl FnMut(&[u8]), value: u64) {
     push(&bytes[start..]);
 }
 
+/// Which side, once the game leaves the yorkie book from an entry, stops
+/// consulting the `.ybb` book for the rest of the game: the top 2 bits of a
+/// version 4 entry's `n_moves` field, 0 to 2 (3 is refused at open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YbbStop {
+    /// 0: neither side stops.
+    Neither,
+    /// 1: the side to move in the entry's position stops.
+    SideToMove,
+    /// 2: the side not to move in the entry's position stops.
+    SideNotToMove,
+}
+
+impl YbbStop {
+    /// The stop a value of 0 to 2 names; 3, which validation refuses, is
+    /// never passed.
+    fn from_bits(bits: u64) -> Self {
+        debug_assert!(bits < 3);
+        match bits {
+            0 => Self::Neither,
+            1 => Self::SideToMove,
+            _ => Self::SideNotToMove,
+        }
+    }
+}
+
 /// An entry the probe found applicable.
 #[derive(Debug, Clone, Copy)]
 pub struct YorkieEntry<'a> {
     /// Whether the entry came from the path-dependent section.
     pub path_dependent: bool,
+    /// Which side stops consulting the `.ybb` book for the rest of the game
+    /// once the game leaves the yorkie book from this entry.
+    pub ybb_stop: YbbStop,
     /// The move fragment this entry plays: the move the last
     /// [`YorkieBook::decide`] drew for it, or its only move.
     pub decided: u16,
@@ -202,8 +249,9 @@ pub struct YorkieBook {
     pathdep_index_off: usize,
     /// One word per entry, the shared entries first and the path-dependent
     /// ones after them, each section in its file order: the entry's byte
-    /// offset in the low 48 bits and the move it plays in the top 16. The
-    /// probe reads this in place of the file's offset tables.
+    /// offset in the low 46 bits, its [`YbbStop`] (0 to 2) in bits 46 and 47,
+    /// and the move it plays in the top 16. The probe reads this in place of
+    /// the file's offset tables.
     ///
     /// Atomic so that a book shared with a searching thread is decided anew
     /// in place: [`Self::decide`] writes it while no search runs, and the
@@ -219,6 +267,10 @@ impl YorkieBook {
     }
 
     /// Validate an already-loaded byte image.
+    ///
+    /// The image is kept with every version 4 entry's stop bits cleared from
+    /// its `n_moves` field once they are in the index, so every later read of
+    /// that field is the count alone, whichever version the file is.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, YorkieBookError> {
         if data.len() < HEADER_LEN + TRAILER_LEN {
             return Err(YorkieBookError::Truncated);
@@ -231,9 +283,11 @@ impl YorkieBook {
             return Err(YorkieBookError::BadTrailerMagic);
         }
         let version = u16_at(&data, 8);
-        if version != VERSION {
-            return Err(YorkieBookError::UnsupportedVersion(version));
-        }
+        let stop_bits = match version {
+            VERSION => true,
+            VERSION_3 => false,
+            _ => return Err(YorkieBookError::UnsupportedVersion(version)),
+        };
         if sha256(&data[..body_end])[..] != data[body_end..body_end + 32] {
             return Err(YorkieBookError::ChecksumMismatch);
         }
@@ -249,23 +303,10 @@ impl YorkieBook {
             n_shared,
             n_pathdep,
             pathdep_index_off: pathdep_index_off as usize,
-            index: Vec::new(),
+            index: Vec::with_capacity(n_shared + n_pathdep),
         };
-        book.validate_section(false, body_end)?;
-        book.validate_section(true, body_end)?;
-        // Validated, every offset lies inside the image, far below 2^48, and
-        // every entry holds at least one move, the heaviest first.
-        let entries = [false, true]
-            .into_iter()
-            .flat_map(|pathdep| (0..book.count(pathdep)).map(move |i| (pathdep, i)));
-        let index = entries
-            .map(|(pathdep, i)| {
-                let off = book.file_entry_off(pathdep, i);
-                let first = u16_at(&book.data, off + ENTRY_PREFIX_LEN);
-                AtomicU64::new(index_word(off, first))
-            })
-            .collect();
-        book.index = index;
+        book.validate_section(false, body_end, stop_bits)?;
+        book.validate_section(true, body_end, stop_bits)?;
         Ok(book)
     }
 
@@ -276,7 +317,8 @@ impl YorkieBook {
     /// draw. Called while no search reads the book.
     pub fn decide(&self, mut draw: impl FnMut() -> u16) {
         for slot in 0..self.index.len() {
-            let off = (self.index[slot].load(MemoryOrdering::Relaxed) & OFFSET_MASK) as usize;
+            let word = self.index[slot].load(MemoryOrdering::Relaxed);
+            let off = (word & OFFSET_MASK) as usize;
             let n_moves = usize::from(u16_at(&self.data, off + N_MOVES_AT));
             if n_moves < 2 {
                 continue;
@@ -288,7 +330,10 @@ impl YorkieBook {
                     .0,
                 draw(),
             );
-            self.index[slot].store(index_word(off, decided), MemoryOrdering::Relaxed);
+            self.index[slot].store(
+                index_word(off, decided) | word & STOP_MASK,
+                MemoryOrdering::Relaxed,
+            );
         }
     }
 
@@ -379,6 +424,7 @@ impl YorkieBook {
         let word = self.word(pathdep, i);
         YorkieEntry {
             path_dependent: pathdep,
+            ybb_stop: YbbStop::from_bits((word & STOP_MASK) >> STOP_SHIFT),
             decided: (word >> DECIDED_SHIFT) as u16,
             #[cfg(feature = "verbose2")]
             moves: self.move_records((word & OFFSET_MASK) as usize),
@@ -408,9 +454,17 @@ impl YorkieBook {
     }
 
     /// Check every entry of a section lies inside the body, carries a
-    /// well-formed move set and support count, and follows its predecessor in
-    /// key order.
-    fn validate_section(&self, pathdep: bool, body_end: usize) -> Result<(), YorkieBookError> {
+    /// well-formed move set, support count and stop value, and follows its
+    /// predecessor in key order; then append its index word, holding its
+    /// heaviest move, and clear its stop bits from the image. `stop_bits`
+    /// says the top 2 bits of `n_moves` are the stop (version 4) rather than
+    /// part of the count (version 3).
+    fn validate_section(
+        &mut self,
+        pathdep: bool,
+        body_end: usize,
+        stop_bits: bool,
+    ) -> Result<(), YorkieBookError> {
         // The offset of the previous entry, whose key leads it. An entry lies
         // past the header, so its offset is never zero.
         let mut previous: Option<NonZeroUsize> = None;
@@ -420,7 +474,17 @@ impl YorkieBook {
                 .checked_add(ENTRY_PREFIX_LEN)
                 .filter(|&end| off >= HEADER_LEN && end <= body_end)
                 .ok_or(YorkieBookError::OffsetOutOfRange)?;
-            let n_moves = usize::from(u16_at(&self.data, off + N_MOVES_AT));
+            let mut n_moves = u16_at(&self.data, off + N_MOVES_AT);
+            let mut stop = 0;
+            if stop_bits {
+                stop = n_moves >> N_MOVES_STOP_SHIFT;
+                n_moves &= N_MOVES_COUNT_MASK;
+            }
+            if stop == 3 {
+                return Err(YorkieBookError::MalformedEntry);
+            }
+            let n_moves_field = n_moves;
+            let n_moves = usize::from(n_moves);
             let n_support = usize::from(u16_at(&self.data, off + N_SUPPORT_AT));
             let end = header_end + n_moves * MOVE_LEN + n_support * KEY_LEN;
             if end > body_end {
@@ -450,6 +514,15 @@ impl YorkieBook {
                 }
             }
             previous = NonZeroUsize::new(off);
+
+            // Validated, the offset lies inside the image, far below 2^46, and
+            // the entry holds at least one move, the heaviest first.
+            let first = u16_at(&self.data, header_end);
+            self.index.push(AtomicU64::new(
+                index_word(off, first) | u64::from(stop) << STOP_SHIFT,
+            ));
+            self.data[off + N_MOVES_AT..off + N_MOVES_AT + 2]
+                .copy_from_slice(&n_moves_field.to_le_bytes());
         }
         Ok(())
     }
@@ -468,7 +541,8 @@ fn index_table(count: u64, off: u64, body_end: usize) -> Result<usize, YorkieBoo
     Ok(count as usize)
 }
 
-/// An index word: `off` (below 2^48) in the low bits, `decided` above them.
+/// An index word with no stop: `off` (below 2^46) in the low bits, `decided`
+/// in the top 16.
 fn index_word(off: usize, decided: u16) -> u64 {
     debug_assert!(off as u64 <= OFFSET_MASK);
     off as u64 | u64::from(decided) << DECIDED_SHIFT
@@ -739,7 +813,7 @@ mod tests {
         b[n - 1] = b'X';
         assert!(matches!(reject(b), YorkieBookError::BadTrailerMagic));
 
-        for version in [1u8, 2, 4] {
+        for version in [1u8, 2, 5] {
             let mut b = sample();
             b[8] = version;
             assert!(matches!(
@@ -977,8 +1051,123 @@ mod tests {
         err.write_message(|part| message.extend_from_slice(part));
         assert_eq!(
             message,
-            b"unsupported version 2 (this reader parses version 3)"
+            b"unsupported version 2 (this reader parses versions 3 and 4)"
         );
+    }
+
+    /// `image` relabelled as `version` and resealed.
+    fn with_version(mut image: Vec<u8>, version: u16) -> Vec<u8> {
+        image[8..10].copy_from_slice(&version.to_le_bytes());
+        reseal(image)
+    }
+
+    /// `image` with `stop` written into the top 2 bits of the `n_moves`
+    /// field of entry `i` of a section, resealed.
+    fn with_stop(mut image: Vec<u8>, pathdep: bool, i: usize, stop: u16) -> Vec<u8> {
+        let table = if pathdep {
+            u64_at(&image, 32) as usize
+        } else {
+            HEADER_LEN
+        };
+        let at = u64_at(&image, table + i * 8) as usize + N_MOVES_AT;
+        let field = u16_at(&image, at) | stop << N_MOVES_STOP_SHIFT;
+        image[at..at + 2].copy_from_slice(&field.to_le_bytes());
+        reseal(image)
+    }
+
+    /// What a book answers for `sample()`'s keys under every `seen`, and the
+    /// moves it decides for a fixed draw sequence.
+    fn behaviour(book: &YorkieBook) -> Vec<Option<(bool, u16, YbbStop)>> {
+        let mut out = Vec::new();
+        let seens: [fn(&[u8; 32]) -> bool; 3] = [|_| false, |_| true, |k| *k == key(8)];
+        for k in 0..10 {
+            for seen in seens {
+                out.push(
+                    book.probe(&key(k), seen)
+                        .map(|e| (e.path_dependent, e.decided, e.ybb_stop)),
+                );
+            }
+        }
+        let mut draws = [50_000u16, 1, 2].into_iter();
+        book.decide(|| draws.next().unwrap_or(0));
+        out.push(
+            book.probe(&key(3), |_| false)
+                .map(|e| (false, e.decided, e.ybb_stop)),
+        );
+        out
+    }
+
+    #[test]
+    fn a_version_3_image_reads_as_a_version_4_one_whose_stops_are_all_0() {
+        let v4 = sample();
+        let v3 = with_version(sample(), VERSION_3);
+        let v4 = YorkieBook::from_bytes(v4).expect("valid version 4");
+        let v3 = YorkieBook::from_bytes(v3).expect("valid version 3");
+        let expected = behaviour(&v4);
+        assert_eq!(behaviour(&v3), expected);
+        assert!(expected.iter().flatten().all(|e| e.2 == YbbStop::Neither));
+        assert!(expected.iter().flatten().count() > 0);
+    }
+
+    #[test]
+    fn a_stop_value_of_3_is_refused_in_either_section() {
+        for (pathdep, i) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            assert!(
+                matches!(
+                    reject(with_stop(sample(), pathdep, i, 3)),
+                    YorkieBookError::MalformedEntry
+                ),
+                "path-dependent: {pathdep}, entry {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_hands_back_each_entrys_stop_with_its_count_from_the_low_14_bits() {
+        let mut image = sample();
+        for (pathdep, i, stop) in [(false, 0, 1), (false, 1, 2), (true, 0, 2), (true, 1, 1)] {
+            image = with_stop(image, pathdep, i, stop);
+        }
+        let book = YorkieBook::from_bytes(image).expect("valid");
+
+        let hit = book.probe(&key(1), |_| false).expect("shared hit");
+        assert_eq!((hit.decided, hit.ybb_stop), (0x11, YbbStop::SideToMove));
+        let hit = book.probe(&key(3), |_| false).expect("shared hit");
+        assert_eq!((hit.decided, hit.ybb_stop), (0x31, YbbStop::SideNotToMove));
+        assert_eq!(
+            records(&book, false, 1),
+            vec![(0x31, 45_875), (0x32, 19_661)]
+        );
+        #[cfg(feature = "verbose2")]
+        assert_eq!(hit.moves().collect::<Vec<_>>(), vec![0x31, 0x32]);
+        let hit = book.probe(&key(5), |_| true).expect("path-dependent hit");
+        assert_eq!((hit.decided, hit.ybb_stop), (0x51, YbbStop::SideNotToMove));
+        let hit = book.probe(&key(5), |k| *k == key(8)).expect("second entry");
+        assert_eq!((hit.decided, hit.ybb_stop), (0x52, YbbStop::SideToMove));
+
+        // Deciding keeps each entry's stop.
+        let mut draws = [65_535u16].into_iter();
+        book.decide(|| draws.next().expect("one multi-move entry"));
+        let hit = book.probe(&key(3), |_| false).expect("shared hit");
+        assert_eq!((hit.decided, hit.ybb_stop), (0x32, YbbStop::SideNotToMove));
+        let hit = book.probe(&key(1), |_| false).expect("shared hit");
+        assert_eq!((hit.decided, hit.ybb_stop), (0x11, YbbStop::SideToMove));
+    }
+
+    /// A count of 16,384 moves: the whole field in version 3, while the same
+    /// bytes in version 4 are a stop of 1 over a count of 0.
+    #[test]
+    fn the_top_2_bits_are_part_of_the_count_in_version_3_only() {
+        let moves: Vec<(u16, u16)> = (0..16_384).map(|m| (m, 4)).collect();
+        let image = build(&[(key(1), moves, vec![])], &[]);
+        assert!(matches!(
+            reject(image.clone()),
+            YorkieBookError::MalformedEntry
+        ));
+        let book = YorkieBook::from_bytes(with_version(image, VERSION_3)).expect("valid version 3");
+        let hit = book.probe(&key(1), |_| false).expect("hit");
+        assert_eq!((hit.decided, hit.ybb_stop), (0, YbbStop::Neither));
+        assert_eq!(records(&book, false, 0).len(), 16_384);
     }
 
     #[test]
@@ -1046,10 +1235,23 @@ mod tests {
         0x22, 0x0c,
     ];
 
-    /// The specification's example, as the builder writes it: `7g7f` and
-    /// `2g2f` at the start position; `8c8d` at `EXAMPLE_P` once the position
-    /// after `2g2f` has occurred, else `4a3b` once the one after `7g7f` has.
+    /// The specification's version 4 example, as the builder writes it: the
+    /// version 3 one's entries, the first path-dependent one stopping the
+    /// side to move and the second the side not to move.
     fn example() -> Vec<u8> {
+        with_stop(with_stop(example_v3_entries(), true, 0, 1), true, 1, 2)
+    }
+
+    /// The specification's version 3 example, as the builder writes it.
+    fn example_v3() -> Vec<u8> {
+        with_version(example_v3_entries(), VERSION_3)
+    }
+
+    /// The entries of the specification's examples, in a version 4 image
+    /// with no stops: `7g7f` and `2g2f` at the start position; `8c8d` at
+    /// `EXAMPLE_P` once the position after `2g2f` has occurred, else `4a3b`
+    /// once the one after `7g7f` has.
+    fn example_v3_entries() -> Vec<u8> {
         build(
             &[(
                 EXAMPLE_START,
@@ -1064,30 +1266,48 @@ mod tests {
     }
 
     #[test]
-    fn the_documented_example_is_byte_for_byte_the_builder_output() {
-        let expected = example();
-        let documented = documented_example(FORMAT_DOC, VERSION);
-        let dump: String = expected
-            .chunks(16)
-            .enumerate()
-            .map(|(i, row)| {
-                let bytes: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
-                format!("{:08x}  {}\n", i * 16, bytes.join(" "))
-            })
-            .collect();
-        assert_eq!(documented, expected, "the dump should read:\n{dump}");
+    fn the_documented_examples_are_byte_for_byte_the_builder_output() {
+        for (version, expected) in [(VERSION, example()), (VERSION_3, example_v3())] {
+            let documented = documented_example(FORMAT_DOC, version);
+            let dump: String = expected
+                .chunks(16)
+                .enumerate()
+                .map(|(i, row)| {
+                    let bytes: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("{:08x}  {}\n", i * 16, bytes.join(" "))
+                })
+                .collect();
+            assert_eq!(
+                documented, expected,
+                "version {version}: the dump should read:\n{dump}"
+            );
+        }
     }
 
     #[test]
-    fn the_documented_example_answers_as_its_entries_describe() {
-        let book = YorkieBook::from_bytes(documented_example(FORMAT_DOC, VERSION)).expect("valid");
+    fn the_documented_examples_answer_as_their_entries_describe() {
+        let stops = [
+            (VERSION, [YbbStop::SideToMove, YbbStop::SideNotToMove]),
+            (VERSION_3, [YbbStop::Neither, YbbStop::Neither]),
+        ];
+        for (version, [first, second]) in stops {
+            let book =
+                YorkieBook::from_bytes(documented_example(FORMAT_DOC, version)).expect("valid");
+            documented_example_answers(&book, first, second);
+        }
+    }
+
+    /// The example's entries answer as described, its path-dependent ones
+    /// carrying the stops `first` and `second`.
+    fn documented_example_answers(book: &YorkieBook, first: YbbStop, second: YbbStop) {
         assert_eq!((book.shared_count(), book.path_dependent_count()), (1, 2));
 
         let start = book.probe(&EXAMPLE_START, |_| false).expect("shared hit");
         assert!(!start.path_dependent);
         assert_eq!(start.decided, 0x1e3b);
+        assert_eq!(start.ybb_stop, YbbStop::Neither);
         assert_eq!(
-            records(&book, false, 0),
+            records(book, false, 0),
             vec![(0x1e3b, 39_322), (0x078e, 26_214)]
         );
 
@@ -1096,25 +1316,27 @@ mod tests {
             .probe(&EXAMPLE_P, |k| via_2g2f.contains(k))
             .expect("first entry applies");
         assert!(hit.path_dependent);
-        assert_eq!(hit.decided, 0x20c2);
+        assert_eq!((hit.decided, hit.ybb_stop), (0x20c2, first));
 
         let via_7g7f = [EXAMPLE_START, EXAMPLE_AFTER_7G7F, EXAMPLE_P];
         let hit = book
             .probe(&EXAMPLE_P, |k| via_7g7f.contains(k))
             .expect("second entry applies");
-        assert_eq!(hit.decided, 0x0d93);
+        assert_eq!((hit.decided, hit.ybb_stop), (0x0d93, second));
 
         assert!(book.probe(&EXAMPLE_P, |k| *k == EXAMPLE_P).is_none());
         assert!(book.probe(&EXAMPLE_AFTER_7G7F, |_| true).is_none());
     }
 
     #[test]
-    fn the_format_document_has_a_section_for_the_version_read() {
-        let heading = format!("## `YKBOOK01` バージョン {VERSION}");
-        assert!(
-            FORMAT_DOC.lines().any(|l| l == heading),
-            "specs/yorkie-book-format.md has no heading {heading:?}"
-        );
+    fn the_format_document_has_a_section_for_each_version_read() {
+        for version in [VERSION, VERSION_3] {
+            let heading = format!("## `YKBOOK01` バージョン {version}");
+            assert!(
+                FORMAT_DOC.lines().any(|l| l == heading),
+                "specs/yorkie-book-format.md has no heading {heading:?}"
+            );
+        }
     }
 
     #[test]

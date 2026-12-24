@@ -43,4 +43,4 @@ pub use tt::{
     Bound, CLUSTER_COUNT, DEPTH_NONE, Depth, REPLACE_DEPTH_MARGIN, TABLE_BYTES, TT_ALIGN, TTData,
     TTWriter, TranspositionTable, TtSlot, VALUE_NONE, Value,
 };
-pub use yorkie_book::{YorkieBook, YorkieBookError, YorkieEntry};
+pub use yorkie_book::{YbbStop, YorkieBook, YorkieBookError, YorkieEntry};
